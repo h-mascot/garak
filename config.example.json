@@ -1,0 +1,19 @@
+{
+  "home_dir": "~/.garak",
+  "listeners": [
+    { "host": "127.0.0.1", "port": 18110 }
+  ],
+  "allowed_peers": ["127.0.0.1"],
+  "vault_url": "https://127.0.0.1:8443",
+  "vault_account": "you@example.com",
+  "vault_ca_cert": null,
+  "bw_binary": "bw",
+  "master_source": "keychain",
+  "keychain_service": "garak",
+  "keychain_account": "you@example.com",
+  "keychain_helper": null,
+  "master_file": null,
+  "rate_limit_max_requests": 60,
+  "rate_limit_window_seconds": 60.0,
+  "audit_max_bytes": 10485760
+}

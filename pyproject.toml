@@ -1,0 +1,32 @@
+[project]
+name = "garak"
+version = "1.0.0"
+description = "Local read-only secrets broker for agent runtimes, fronting Vaultwarden with scoped keys, rate limits, audit, and alerts."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Garak contributors" }]
+keywords = ["secrets", "vaultwarden", "bitwarden", "broker", "agents", "security"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.scripts]
+garak = "garak.cli:main"
+garakd = "garak.server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
