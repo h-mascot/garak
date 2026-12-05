@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import plistlib
+import re
 import stat
 import subprocess
 import sys
@@ -1611,7 +1612,389 @@ def test_doctor_cli_uses_selected_supervisor_label_and_rejects_full_mismatch(
     )
     assert rc == 1, err
     assert _check_rows(_doctor_json(out))["deploy_plist"]["detail"] == (
-        "platform supervisor definition differs from the install plan"
+        "platform supervisor definition differs from the install plan (KeepAlive); "
+        "regenerate it with: garak install --config <home>/config.json "
+        "--home <home> --launch-agent"
+    )
+
+
+def _install_launch_agent_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, label: str = "garak"
+) -> tuple[Path, Path, Path]:
+    """Install the synthetic fixture with a LaunchAgent; return config, home, plist path."""
+    config, home, _profile, _bw_log = _prepare_doctor_fixture(tmp_path, status="locked")
+    user_home = tmp_path / "synthetic-user-home"
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setattr(sys, "platform", "darwin")
+    plan = install_module.build_install_plan(
+        config, home=home, launch_agent=True, service_label=label
+    )
+    install_module.apply_install_plan(plan)
+    return config, home, user_home / "Library" / "LaunchAgents" / f"{label}.plist"
+
+
+def _rewrite_plist(plist_path: Path, mutate: Any) -> None:
+    definition = plistlib.loads(plist_path.read_bytes())
+    assert isinstance(definition, dict)
+    mutate(definition)
+    plist_path.write_bytes(plistlib.dumps(definition, fmt=plistlib.FMT_XML, sort_keys=False))
+    _chmod(plist_path, 0o600)
+
+
+def _run_plist_doctor(
+    home: Path, capsys: pytest.CaptureFixture[str]
+) -> tuple[int, Any, str]:
+    """Run the doctor through the CLI; return its exit status, the supervisor row and stdout."""
+    rc, out, err = _invoke(
+        ["doctor", "--home", str(home), "--config", str(home / "config.json"), "--json"],
+        capsys,
+    )
+    return rc, _check_rows(_doctor_json(out))["deploy_plist"], out
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_status"),
+    [
+        (0o400, "ok"),
+        (0o700, "ok"),
+        (0o640, "fail"),
+        (0o604, "fail"),
+        (0o644, "fail"),
+        (0o200, "fail"),
+    ],
+)
+def test_doctor_holds_a_supervisor_definition_to_owner_only_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: int,
+    expected_status: str,
+):
+    _config, home, plist_path = _install_launch_agent_fixture(tmp_path, monkeypatch)
+    _chmod(plist_path, mode)
+
+    rc, row, out = _run_plist_doctor(home, capsys)
+
+    assert row["status"] == expected_status, out
+    assert (rc == 0) == (expected_status == "ok")
+    # The fix names the file the way an operator types it, never a real path.
+    assert str(tmp_path) not in out
+    assert str(Path.home()) not in out
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_detail"),
+    [
+        (
+            0o644,
+            "platform supervisor definition is unsafe (mode 0644; expected 0600, owner-only); "
+            "fix with: chmod 600 ~/Library/LaunchAgents/garak.plist",
+        ),
+        (
+            0o200,
+            "platform supervisor definition is unsafe (mode 0200; the owner cannot read it); "
+            "fix with: chmod 600 ~/Library/LaunchAgents/garak.plist",
+        ),
+    ],
+)
+def test_doctor_names_the_mode_and_fix_for_an_unsafe_supervisor_definition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: int,
+    expected_detail: str,
+):
+    _config, home, plist_path = _install_launch_agent_fixture(tmp_path, monkeypatch)
+    _chmod(plist_path, mode)
+
+    rc, row, out = _run_plist_doctor(home, capsys)
+
+    assert rc == 1
+    assert row["status"] == "fail"
+    assert row["detail"] == expected_detail
+    assert str(tmp_path) not in out
+
+
+def _interpreter_alias(tmp_path: Path) -> Path:
+    """A second spelling of the interpreter running the tests."""
+    alias = tmp_path / "python-alias"
+    os.symlink(sys.executable, alias)
+    return alias
+
+
+def test_doctor_treats_an_interpreter_symlink_alias_as_the_install_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    _config, home, plist_path = _install_launch_agent_fixture(tmp_path, monkeypatch)
+    alias = _interpreter_alias(tmp_path)
+    _rewrite_plist(plist_path, lambda definition: definition["ProgramArguments"].__setitem__(0, str(alias)))
+
+    rc, row, out = _run_plist_doctor(home, capsys)
+
+    assert rc == 0, out
+    assert row["status"] == "ok"
+
+
+def test_doctor_still_rejects_a_different_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    _config, home, plist_path = _install_launch_agent_fixture(tmp_path, monkeypatch)
+    _rewrite_plist(
+        plist_path,
+        lambda definition: definition["ProgramArguments"].__setitem__(0, "/synthetic/other/python3"),
+    )
+
+    rc, row, out = _run_plist_doctor(home, capsys)
+
+    assert rc == 1
+    assert row["status"] == "fail"
+    assert row["detail"] == (
+        "platform supervisor definition differs from the install plan (ProgramArguments); "
+        "regenerate it with: garak install --config <home>/config.json "
+        "--home <home> --launch-agent"
+    )
+    assert str(tmp_path) not in out
+
+
+def test_doctor_names_a_missing_supervisor_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    _config, home, plist_path = _install_launch_agent_fixture(tmp_path, monkeypatch)
+    _rewrite_plist(plist_path, lambda definition: definition.pop("KeepAlive"))
+
+    rc, row, _out = _run_plist_doctor(home, capsys)
+
+    assert rc == 1
+    assert row["detail"] == (
+        "platform supervisor definition differs from the install plan (KeepAlive missing); "
+        "regenerate it with: garak install --config <home>/config.json "
+        "--home <home> --launch-agent"
+    )
+
+
+def test_doctor_rejects_a_relative_interpreter_token_even_when_the_doctor_could_resolve_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """launchd and systemd do not resolve a relative interpreter through the doctor's directory."""
+    _config, home, plist_path = _install_launch_agent_fixture(tmp_path, monkeypatch)
+    (tmp_path / "python3").symlink_to(sys.executable)
+    monkeypatch.chdir(tmp_path)
+    _rewrite_plist(
+        plist_path, lambda definition: definition["ProgramArguments"].__setitem__(0, "python3")
+    )
+
+    rc, row, _out = _run_plist_doctor(home, capsys)
+
+    assert rc == 1
+    assert row["detail"] == (
+        "platform supervisor definition differs from the install plan (ProgramArguments); "
+        "regenerate it with: garak install --config <home>/config.json "
+        "--home <home> --launch-agent"
+    )
+
+
+@pytest.mark.parametrize("extra_count", [1, 2])
+def test_doctor_does_not_echo_keys_the_installer_does_not_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra_count: int,
+):
+    _config, home, plist_path = _install_launch_agent_fixture(tmp_path, monkeypatch)
+    private_marker = str(tmp_path / "private-marker")
+
+    def add_keys(definition: dict[str, Any]) -> None:
+        for index in range(extra_count):
+            definition[f"{private_marker}/{index}"] = "x"
+
+    _rewrite_plist(plist_path, add_keys)
+
+    rc, row, out = _run_plist_doctor(home, capsys)
+
+    assert rc == 1
+    listed = "1 unexpected key" if extra_count == 1 else "2 unexpected keys"
+    assert row["detail"] == (
+        "platform supervisor definition differs from the install plan "
+        f"({listed}); regenerate it with: garak install --config <home>/config.json "
+        "--home <home> --launch-agent"
+    )
+    assert "private-marker" not in out
+
+
+@pytest.mark.parametrize("suffix", ["/", "/."])
+def test_doctor_rejects_an_interpreter_token_that_resolves_to_the_file_but_cannot_be_executed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    suffix: str,
+):
+    """A trailing slash or dot still resolves to the file; exec fails on it."""
+    _config, home, plist_path = _install_launch_agent_fixture(tmp_path, monkeypatch)
+    _rewrite_plist(
+        plist_path,
+        lambda definition: definition["ProgramArguments"].__setitem__(0, sys.executable + suffix),
+    )
+
+    rc, row, _out = _run_plist_doctor(home, capsys)
+
+    assert rc == 1
+    assert row["detail"] == (
+        "platform supervisor definition differs from the install plan (ProgramArguments); "
+        "regenerate it with: garak install --config <home>/config.json "
+        "--home <home> --launch-agent"
+    )
+
+
+def _install_systemd_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, Path]:
+    """Write the installer's systemd user unit for the synthetic fixture; return config, home, unit."""
+    config, home, _profile, _bw_log = _prepare_doctor_fixture(tmp_path, status="locked")
+    user_home = tmp_path / "synthetic-user-home"
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setattr(sys, "platform", "linux")
+    plan = install_module.build_install_plan(config, home=home, launch_agent=True)
+    assert plan.systemd_unit is not None
+    user_home.mkdir(mode=0o700)
+    for directory in (
+        user_home / ".config",
+        user_home / ".config" / "systemd",
+        user_home / ".config" / "systemd" / "user",
+    ):
+        directory.mkdir(mode=0o700)
+        _chmod(directory, 0o700)
+    unit_path = user_home / ".config" / "systemd" / "user" / "garak.service"
+    unit_path.write_text(plan.systemd_unit, encoding="utf-8")
+    _chmod(unit_path, 0o600)
+    return config, home, unit_path
+
+
+def _unit_interpreter(unit: str) -> str:
+    match = re.search(r'^ExecStart="((?:[^"\\]|\\.)*)"', unit, flags=re.MULTILINE)
+    assert match is not None, unit
+    return match.group(1)
+
+
+def _unit_doctor(config: Path, home: Path) -> Any:
+    return doctor_module._plist_check(config, home, service_label="garak")
+
+
+def test_doctor_systemd_unit_names_the_mode_and_fix_for_a_readable_definition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config, home, unit_path = _install_systemd_fixture(tmp_path, monkeypatch)
+    assert _unit_doctor(config, home).status == "ok"
+    _chmod(unit_path, 0o644)
+
+    row = _unit_doctor(config, home)
+
+    assert row.status == "fail"
+    assert row.detail == (
+        "platform supervisor definition is unsafe (mode 0644; expected 0600, owner-only); "
+        "fix with: chmod 600 ~/.config/systemd/user/garak.service"
+    )
+
+
+def test_doctor_systemd_unit_accepts_an_interpreter_symlink_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config, home, unit_path = _install_systemd_fixture(tmp_path, monkeypatch)
+    alias = _interpreter_alias(tmp_path)
+    unit = unit_path.read_text(encoding="utf-8")
+    interpreter = _unit_interpreter(unit)
+    assert f'ExecStart="{interpreter}"' in unit
+    unit_path.write_text(unit.replace(f'ExecStart="{interpreter}"', f'ExecStart="{alias}"', 1), encoding="utf-8")
+    _chmod(unit_path, 0o600)
+
+    row = _unit_doctor(config, home)
+
+    assert row.status == "ok", row
+    assert row.detail == "platform supervisor definition is valid"
+
+
+def test_doctor_systemd_unit_names_the_key_that_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config, home, unit_path = _install_systemd_fixture(tmp_path, monkeypatch)
+    unit = unit_path.read_text(encoding="utf-8")
+    assert "Restart=on-failure\n" in unit
+    unit_path.write_text(unit.replace("Restart=on-failure\n", "Restart=no\n", 1), encoding="utf-8")
+    _chmod(unit_path, 0o600)
+
+    row = _unit_doctor(config, home)
+
+    assert row.status == "fail"
+    assert row.detail == (
+        "platform supervisor definition differs from the install plan (Restart); "
+        "regenerate it with: garak install --config <path> --home <home> --launch-agent"
+    )
+
+
+def test_doctor_systemd_unit_does_not_echo_keys_the_installer_does_not_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config, home, unit_path = _install_systemd_fixture(tmp_path, monkeypatch)
+    unit_path.write_text(unit_path.read_text(encoding="utf-8") + f"{tmp_path}/private-marker=1\n", encoding="utf-8")
+    _chmod(unit_path, 0o600)
+
+    row = _unit_doctor(config, home)
+
+    assert row.status == "fail"
+    assert row.detail == (
+        "platform supervisor definition differs from the install plan (1 unexpected key); "
+        "regenerate it with: garak install --config <path> --home <home> --launch-agent"
+    )
+
+
+def test_doctor_systemd_unit_names_a_duplicated_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    config, home, unit_path = _install_systemd_fixture(tmp_path, monkeypatch)
+    unit_path.write_text(unit_path.read_text(encoding="utf-8") + "Restart=no\n", encoding="utf-8")
+    _chmod(unit_path, 0o600)
+
+    row = _unit_doctor(config, home)
+
+    assert row.status == "fail"
+    assert row.detail == (
+        "platform supervisor definition differs from the install plan (Restart); "
+        "regenerate it with: garak install --config <path> --home <home> --launch-agent"
+    )
+
+
+def test_doctor_systemd_unit_rejects_a_relative_interpreter_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config, home, unit_path = _install_systemd_fixture(tmp_path, monkeypatch)
+    (tmp_path / "python3").symlink_to(sys.executable)
+    monkeypatch.chdir(tmp_path)
+    unit = unit_path.read_text(encoding="utf-8")
+    interpreter = _unit_interpreter(unit)
+    unit_path.write_text(unit.replace(f'ExecStart="{interpreter}"', 'ExecStart="python3"', 1), encoding="utf-8")
+    _chmod(unit_path, 0o600)
+
+    row = _unit_doctor(config, home)
+
+    assert row.status == "fail"
+    assert row.detail == (
+        "platform supervisor definition differs from the install plan (ExecStart); "
+        "regenerate it with: garak install --config <path> --home <home> --launch-agent"
+    )
+
+
+def test_doctor_systemd_unit_rejects_an_interpreter_token_that_cannot_be_executed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config, home, unit_path = _install_systemd_fixture(tmp_path, monkeypatch)
+    unit = unit_path.read_text(encoding="utf-8")
+    interpreter = _unit_interpreter(unit)
+    unit_path.write_text(unit.replace(f'ExecStart="{interpreter}"', f'ExecStart="{interpreter}/"', 1), encoding="utf-8")
+    _chmod(unit_path, 0o600)
+
+    row = _unit_doctor(config, home)
+
+    assert row.status == "fail"
+    assert row.detail == (
+        "platform supervisor definition differs from the install plan (ExecStart); "
+        "regenerate it with: garak install --config <path> --home <home> --launch-agent"
     )
 
 

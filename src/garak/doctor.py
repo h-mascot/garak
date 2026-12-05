@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 import plistlib
+import re
 import selectors
 import shutil
 import ssl
@@ -693,9 +694,196 @@ def _display_path(path: Path, home: Path) -> str:
     return "<home>/" + relative.name
 
 
-def _supervisor_hint(config_path: Path, home: Path) -> str:
+def _install_command(config_path: Path, home: Path) -> str:
+    """The installer command that writes the supervisor definition; no real paths."""
     config_arg = _display_path(config_path, home)
-    return f"generate one with: garak install --config {config_arg} --home <home> --launch-agent"
+    return f"garak install --config {config_arg} --home <home> --launch-agent"
+
+
+def _supervisor_hint(config_path: Path, home: Path) -> str:
+    return f"generate one with: {_install_command(config_path, home)}"
+
+
+def _supervisor_location(path: Path | None, home: Path, label: str) -> str:
+    """Name the supervisor definition the way an operator types it, never as a real path."""
+    if path is not None:
+        return _display_path(path, home)
+    if sys.platform == "darwin":
+        return f"~/Library/LaunchAgents/{label}.plist"
+    return f"~/.config/systemd/user/{label}.service"
+
+
+def _supervisor_file_status(path: Path) -> str:
+    """Classify the supervisor definition file.
+
+    The definition holds no secret, but the installer writes it for the owner
+    only and the doctor holds a hand-managed file to the same rule. The
+    owner's own write and execute bits are theirs to choose; what fails is
+    access for group or other, and a file the owner cannot read.
+    """
+    status = _private_file_status(path)
+    if status != "ok":
+        return status
+    info = _lstat(path)
+    if info is None:
+        return "missing"
+    if not stat.S_IMODE(info.st_mode) & stat.S_IREAD:
+        return "owner_cannot_read"
+    return "ok"
+
+
+def _unsafe_supervisor_detail(path: Path, status: str, location: str) -> str:
+    """Say what is unsafe about the definition and the command that repairs it."""
+    prefix = "platform supervisor definition is unsafe"
+    if status == "wrong_owner":
+        return (
+            f"{prefix} (owned by another user; expected uid {os.geteuid()}); "
+            f"fix with: chown {os.geteuid()} {location}"
+        )
+    if status == "symlink":
+        return f"{prefix} (it is a symbolic link; expected a regular file)"
+    if status == "not_regular":
+        return f"{prefix} (not a regular file)"
+    info = _lstat(path)
+    mode = stat.S_IMODE(info.st_mode) if info is not None else None
+    shown = f"mode {mode:04o}" if mode is not None else "mode unknown"
+    if status == "owner_cannot_read":
+        return f"{prefix} ({shown}; the owner cannot read it); fix with: chmod 600 {location}"
+    return f"{prefix} ({shown}; expected 0600, owner-only); fix with: chmod 600 {location}"
+
+
+def _differs_detail(names: list[str], config_path: Path, home: Path) -> str:
+    listed = ", ".join(names) if names else "content"
+    return (
+        "platform supervisor definition differs from the install plan "
+        f"({listed}); regenerate it with: {_install_command(config_path, home)}"
+    )
+
+
+def _same_interpreter(actual: object, expected: object) -> bool:
+    """True when two supervisor command lines differ only by an alias of the interpreter.
+
+    An install may name the interpreter through a symlink (``python3`` beside
+    ``python3.15``); that is the same program the installer records through
+    ``sys.executable``. Every other token must match exactly. An alias counts
+    only when both interpreter tokens are absolute, already in normal form and
+    resolving to the same file: the supervisor does not resolve a relative path
+    through the doctor's working directory, and a path with a trailing slash or
+    dot resolves to the file but cannot be executed.
+    """
+    if not (
+        isinstance(actual, list)
+        and isinstance(expected, list)
+        and actual
+        and expected
+        and all(isinstance(item, str) for item in (*actual, *expected))
+        and actual[1:] == expected[1:]
+    ):
+        return False
+    try:
+        if any(
+            not os.path.isabs(token) or os.path.normpath(token) != token
+            for token in (actual[0], expected[0])
+        ):
+            return False
+        return os.path.realpath(actual[0]) == os.path.realpath(expected[0])
+    except (OSError, ValueError):
+        return False
+
+
+def _unexpected_keys(count: int) -> str:
+    """How a supervisor definition's extra keys are reported: counted, never echoed."""
+    return "1 unexpected key" if count == 1 else f"{count} unexpected keys"
+
+
+def _plist_differences(actual: Any, expected: Any) -> list[str]:
+    """Top-level keys of a property list that differ from the installer's definition.
+
+    Only keys the installer writes are named. Any other key is text from the
+    file under inspection, so it is counted and never echoed.
+    """
+    names: list[str] = []
+    unexpected = 0
+    for key in sorted(set(actual) | set(expected), key=str):
+        if key not in actual:
+            names.append(f"{key} missing")
+        elif key not in expected:
+            unexpected += 1
+        elif actual[key] != expected[key] and not (
+            key == "ProgramArguments" and _same_interpreter(actual[key], expected[key])
+        ):
+            names.append(str(key))
+    if unexpected:
+        names.append(_unexpected_keys(unexpected))
+    return names
+
+
+def _systemd_unescape(value: str) -> str:
+    return (
+        value.replace("%%", "%")
+        .replace("$$", "$")
+        .replace("\\\\", "\\")
+        .replace('\\"', '"')
+    )
+
+
+_EXEC_START_INTERPRETER = re.compile(r'^ExecStart="((?:[^"\\]|\\.)*)"')
+
+
+def _unit_interpreter(unit: str) -> tuple[str | None, str]:
+    """The quoted interpreter of the ExecStart line, and the unit with it blanked."""
+    found: str | None = None
+    lines: list[str] = []
+    for line in unit.splitlines():
+        match = _EXEC_START_INTERPRETER.match(line) if found is None else None
+        if match is not None:
+            found = match.group(1)
+            line = 'ExecStart=""' + line[match.end() :]
+        lines.append(line)
+    return found, "\n".join(lines)
+
+
+def _same_unit_interpreter(actual_unit: str, expected_unit: str) -> bool:
+    """True when two units differ only by an alias of the ExecStart interpreter."""
+    actual_interpreter, actual_rest = _unit_interpreter(actual_unit)
+    expected_interpreter, expected_rest = _unit_interpreter(expected_unit)
+    if actual_interpreter is None or expected_interpreter is None:
+        return False
+    if actual_interpreter == expected_interpreter:
+        return False
+    return actual_rest == expected_rest and _same_interpreter(
+        [_systemd_unescape(actual_interpreter)], [_systemd_unescape(expected_interpreter)]
+    )
+
+
+def _unit_differences(actual_unit: str, expected_unit: str) -> list[str]:
+    """Keys of a systemd unit whose lines differ from the installer's definition.
+
+    Only keys the installer writes are named; any other key is counted, never
+    echoed. A key given twice is compared by all of its lines, so a second line
+    that overrides the installer's first is still reported under that key.
+    """
+    def keyed(unit: str) -> dict[str, list[str]]:
+        table: dict[str, list[str]] = {}
+        for line in unit.splitlines():
+            key, separator, _ = line.partition("=")
+            if separator and not key.startswith(("#", "[")):
+                table.setdefault(key, []).append(line)
+        return table
+
+    actual, expected = keyed(actual_unit), keyed(expected_unit)
+    names: list[str] = []
+    unexpected = 0
+    for key in sorted(set(actual) | set(expected)):
+        if key not in actual:
+            names.append(f"{key} missing")
+        elif key not in expected:
+            unexpected += 1
+        elif actual[key] != expected[key]:
+            names.append(key)
+    if unexpected:
+        names.append(_unexpected_keys(unexpected))
+    return names
 
 
 def _supervisor_definition(
@@ -744,15 +932,20 @@ def _plist_check(
     selected_label = service_label
     if supervisor_path is not None and supervisor_path.stem:
         selected_label = supervisor_path.stem
+    location = _supervisor_location(supervisor_path, home, selected_label)
     if sys.platform == "darwin":
         path = supervisor_path or (
             Path.home() / "Library" / "LaunchAgents" / f"{selected_label}.plist"
         )
-        status = _private_file_status(path, exact_mode=0o600)
+        status = _supervisor_file_status(path)
         if status == "missing":
             return _check("deploy_plist", "warn", f"platform supervisor definition is absent; {hint}")
         if status != "ok":
-            return _check("deploy_plist", "fail", "platform supervisor definition is unsafe")
+            return _check(
+                "deploy_plist",
+                "fail",
+                _unsafe_supervisor_detail(path, status, location),
+            )
         try:
             actual = _read_bounded(path, _MAX_STATUS_BYTES)
             definition = plistlib.loads(actual)
@@ -776,24 +969,38 @@ def _plist_check(
                 service_label=selected_label,
                 service_path=effective_path,
             )
+        if expected is None:
+            return _check(
+                "deploy_plist",
+                "fail",
+                "platform supervisor definition differs from the install plan "
+                "(the installer could not render a plan for this configuration and home)",
+            )
         if not isinstance(definition, dict) or not isinstance(expected, bytes):
-            return _check("deploy_plist", "fail", "platform supervisor definition differs from the install plan")
+            return _check("deploy_plist", "fail", _differs_detail(["definition"], config_path, home))
         try:
             expected_definition = plistlib.loads(expected)
         except (ValueError, plistlib.InvalidFileException):
-            return _check("deploy_plist", "fail", "platform supervisor definition differs from the install plan")
-        if not isinstance(expected_definition, dict) or definition != expected_definition:
-            return _check("deploy_plist", "fail", "platform supervisor definition differs from the install plan")
+            return _check("deploy_plist", "fail", _differs_detail(["definition"], config_path, home))
+        if not isinstance(expected_definition, dict):
+            return _check("deploy_plist", "fail", _differs_detail(["definition"], config_path, home))
+        differences = _plist_differences(definition, expected_definition)
+        if differences:
+            return _check("deploy_plist", "fail", _differs_detail(differences, config_path, home))
         return _check("deploy_plist", "ok", "platform supervisor definition is valid")
 
     unit_path = supervisor_path or (
         Path.home() / ".config" / "systemd" / "user" / f"{selected_label}.service"
     )
-    status = _private_file_status(unit_path, exact_mode=0o600)
+    status = _supervisor_file_status(unit_path)
     if status == "missing":
         return _check("deploy_plist", "warn", f"platform supervisor definition is absent; {hint}")
     if status != "ok":
-        return _check("deploy_plist", "fail", "platform supervisor definition is unsafe")
+        return _check(
+            "deploy_plist",
+            "fail",
+            _unsafe_supervisor_detail(unit_path, status, location),
+        )
     try:
         actual_unit = _read_bounded(unit_path, _MAX_STATUS_BYTES).decode("utf-8")
     except (_ReadLimitExceeded, OSError, UnicodeError):
@@ -804,13 +1011,7 @@ def _plist_check(
         prefix = 'Environment="PATH='
         for line in actual_unit.splitlines():
             if line.startswith(prefix) and line.endswith('"'):
-                effective_path = line[len(prefix) : -1]
-                effective_path = (
-                    effective_path.replace("%%", "%")
-                    .replace("$$", "$")
-                    .replace("\\\\", "\\")
-                    .replace('\\"', '"')
-                )
+                effective_path = _systemd_unescape(line[len(prefix) : -1])
                 break
         expected = _supervisor_definition(
             config_path,
@@ -818,8 +1019,21 @@ def _plist_check(
             service_label=selected_label,
             service_path=effective_path,
         )
-    if not isinstance(expected, str) or actual_unit != expected:
-        return _check("deploy_plist", "fail", "platform supervisor definition differs from the install plan")
+    if expected is None:
+        return _check(
+            "deploy_plist",
+            "fail",
+            "platform supervisor definition differs from the install plan "
+            "(the installer could not render a plan for this configuration and home)",
+        )
+    if not isinstance(expected, str):
+        return _check("deploy_plist", "fail", _differs_detail(["definition"], config_path, home))
+    if actual_unit != expected and not _same_unit_interpreter(actual_unit, expected):
+        return _check(
+            "deploy_plist",
+            "fail",
+            _differs_detail(_unit_differences(actual_unit, expected), config_path, home),
+        )
     return _check("deploy_plist", "ok", "platform supervisor definition is valid")
 
 

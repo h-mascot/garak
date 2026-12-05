@@ -4,6 +4,19 @@
 Vaultwarden/Bitwarden-compatible vault through the `bw` CLI with per-agent
 scoped keys, bounded reads, a durable audit log, and local anomaly alerts.
 
+## Version 1.1.2
+
+Patch release. `garak doctor` now explains the supervisor check (the
+LaunchAgent or systemd unit that keeps `garakd` running). A definition that
+other users can read fails with its mode and the `chmod 600` command that
+fixes it. One that differs from the installer's plan names the keys that
+differ; any other key in the file is counted, never echoed. An interpreter
+reached through a symlink (`python3` beside
+`python3.15`) now counts as the interpreter the installer records, and an
+owner-only read-only definition (mode 0400) passes. 1.1.1 reported only
+`unsafe` or `differs from the install plan`, which sent the operator to
+replace a service definition that was correct.
+
 ## Version 1.1.1
 
 Patch release. `garak status`, `/health`, and `garak doctor` now name a
@@ -155,6 +168,11 @@ check fails. Pass `--service-label` to check a supervisor installed with a
 custom label. Doctor checks the selected label and uses the persisted PATH
 from the supervisor definition. It checks the executable and working directory
 against current defaults unless an install plan explicitly selects them.
+The supervisor definition must be readable by its owner only: one that other
+users can read fails with its mode and the `chmod 600` command that fixes it,
+one that differs from the installer's plan names the keys that differ (other
+keys in the file are counted, never echoed), and an
+interpreter reached through a symlink counts as the installer's interpreter.
 A malformed alert delivery status fails the pending-alert check. Invalid
 configuration produces a fixed diagnostic and exit 2.
 
