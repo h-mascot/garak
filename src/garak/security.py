@@ -7,17 +7,23 @@ import ctypes
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import socket
 import stat
 import struct
 import sys
 from pathlib import Path
+from typing import Callable
 
 from garak.errors import SecurityPathError
 
 KEY_ID_PREFIX = "gk_"
 KEY_SECRET_BYTES = 32  # 256-bit cryptographically random secret
+
+
+class AtomicWritePostReplaceError(OSError):
+    """The destination was replaced, but the directory sync failed afterward."""
 
 
 def apply_private_umask() -> None:
@@ -28,7 +34,7 @@ def apply_private_umask() -> None:
 def _check_no_symlink_components(path: Path, stop_at: Path | None = None) -> None:
     """Reject symlinks at the target path (and within stop_at if provided)."""
     if path.is_symlink():
-        raise SecurityPathError(f"Symlink rejected for sensitive path: {path}")
+        raise SecurityPathError("path", "symlink")
     if stop_at is not None:
         try:
             rel = path.relative_to(stop_at)
@@ -36,11 +42,11 @@ def _check_no_symlink_components(path: Path, stop_at: Path | None = None) -> Non
             return
         cur = stop_at
         if cur.is_symlink():
-            raise SecurityPathError(f"Symlink rejected for sensitive root: {cur}")
+            raise SecurityPathError("path", "symlink")
         for part in rel.parts:
             cur = cur / part
             if cur.is_symlink():
-                raise SecurityPathError(f"Symlink rejected in sensitive path: {cur}")
+                raise SecurityPathError("path", "symlink")
 
 
 def ensure_private_dir(path: Path, root: Path | None = None) -> Path:
@@ -59,20 +65,16 @@ def validate_private_dir(path: Path, root: Path | None = None) -> None:
     try:
         st = os.lstat(path)
     except OSError as exc:
-        raise SecurityPathError(f"Cannot stat directory {path}: {exc}") from exc
+        raise SecurityPathError("path", "unavailable") from exc
     if stat.S_ISLNK(st.st_mode):
-        raise SecurityPathError(f"Symlink rejected for directory: {path}")
+        raise SecurityPathError("path", "symlink")
     if not stat.S_ISDIR(st.st_mode):
-        raise SecurityPathError(f"Expected directory at {path}")
+        raise SecurityPathError("path", "not_directory")
     if st.st_uid != os.geteuid():
-        raise SecurityPathError(
-            f"Directory {path} owned by uid {st.st_uid}, expected {os.geteuid()}"
-        )
+        raise SecurityPathError("path", "wrong_owner")
     perms = stat.S_IMODE(st.st_mode)
     if perms & 0o077:
-        raise SecurityPathError(
-            f"Directory {path} has permissive mode {oct(perms)}, expected 0700"
-        )
+        raise SecurityPathError("path", "unsafe_permissions")
 
 
 def validate_private_file(
@@ -86,24 +88,20 @@ def validate_private_file(
     try:
         st = os.lstat(path)
     except OSError as exc:
-        raise SecurityPathError(f"Cannot stat file {path}: {exc}") from exc
+        raise SecurityPathError("path", "unavailable") from exc
     if stat.S_ISLNK(st.st_mode):
-        raise SecurityPathError(f"Symlink rejected for file: {path}")
+        raise SecurityPathError("path", "symlink")
     if allow_socket:
         if not (stat.S_ISREG(st.st_mode) or stat.S_ISSOCK(st.st_mode)):
-            raise SecurityPathError(f"Expected regular file or socket at {path}")
+            raise SecurityPathError("path", "not_regular_or_socket")
     else:
         if not stat.S_ISREG(st.st_mode):
-            raise SecurityPathError(f"Expected regular file at {path}")
+            raise SecurityPathError("path", "not_regular")
     if st.st_uid != os.geteuid():
-        raise SecurityPathError(
-            f"File {path} owned by uid {st.st_uid}, expected {os.geteuid()}"
-        )
+        raise SecurityPathError("path", "wrong_owner")
     perms = stat.S_IMODE(st.st_mode)
     if perms & 0o077:
-        raise SecurityPathError(
-            f"File {path} has permissive mode {oct(perms)}, expected 0600"
-        )
+        raise SecurityPathError("path", "unsafe_permissions")
 
 
 def open_private_append(path: Path, root: Path | None = None) -> int:
@@ -116,18 +114,24 @@ def open_private_append(path: Path, root: Path | None = None) -> int:
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise SecurityPathError(f"Not a regular file: {path}")
+            raise SecurityPathError("path", "not_regular")
         if st.st_uid != os.geteuid():
-            raise SecurityPathError(f"Wrong owner for {path}")
+            raise SecurityPathError("path", "wrong_owner")
         if stat.S_IMODE(st.st_mode) & 0o077:
-            raise SecurityPathError(f"Permissive mode on {path}")
+            raise SecurityPathError("path", "unsafe_permissions")
     except Exception:
         os.close(fd)
         raise
     return fd
 
 
-def atomic_write_private_file(path: Path, data: bytes, root: Path | None = None) -> None:
+def atomic_write_private_file(
+    path: Path,
+    data: bytes,
+    root: Path | None = None,
+    *,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
     """Atomically write data to a 0600 file using temp file + fsync + rename."""
     validate_private_dir(path.parent, root=root)
     if path.exists() or path.is_symlink():
@@ -152,12 +156,38 @@ def atomic_write_private_file(path: Path, data: bytes, root: Path | None = None)
             pass
         raise
     os.close(fd)
-    os.replace(tmp_path, path)
-    dir_fd = os.open(str(path.parent), os.O_RDONLY)
+    replaced = False
     try:
-        os.fsync(dir_fd)
+        if before_replace is not None:
+            before_replace()
+        os.replace(tmp_path, path)
+        replaced = True
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    try:
+        dir_fd = os.open(str(path.parent), os.O_RDONLY)
+    except OSError as exc:
+        if replaced:
+            raise AtomicWritePostReplaceError("post_replace_dir_open_failed") from exc
+        raise
+    try:
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if replaced:
+                raise AtomicWritePostReplaceError("post_replace_sync_failed") from exc
+            raise
     finally:
-        os.close(dir_fd)
+        try:
+            os.close(dir_fd)
+        except OSError as exc:
+            if replaced:
+                raise AtomicWritePostReplaceError("post_replace_dir_close_failed") from exc
+            raise
 
 
 def generate_agent_key() -> tuple[str, bytes, str]:
@@ -171,7 +201,7 @@ def generate_agent_key() -> tuple[str, bytes, str]:
 
 def parse_bearer_token(token: str) -> tuple[str, bytes] | None:
     """Parse '<key_id>.<base64url_secret>' into (key_id, secret_bytes) or None."""
-    if not token or len(token) > 256:
+    if not isinstance(token, str) or not token or len(token) > 256:
         return None
     parts = token.split(".")
     if len(parts) != 2:
@@ -183,7 +213,10 @@ def parse_bearer_token(token: str) -> tuple[str, bytes] | None:
         int(key_id[len(KEY_ID_PREFIX) :], 16)
     except ValueError:
         return None
-    if not secret_b64 or any(c.isspace() for c in secret_b64):
+    # The generated form is 43 unpadded URL-safe base64 characters. Accept a
+    # single canonical trailing '=' for clients that preserve base64 padding,
+    # but reject ignored punctuation and embedded padding before decoding.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}={0,1}", secret_b64):
         return None
     pad = "=" * ((4 - len(secret_b64) % 4) % 4)
     try:

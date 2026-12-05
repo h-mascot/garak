@@ -1,0 +1,58 @@
+#!/bin/sh
+
+# Run the release checks from the repository root, regardless of the caller's cwd.
+set -u
+
+repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 1
+cd "$repo_dir" || exit 1
+
+overall_status=0
+
+run_step() {
+    step_name=$1
+    shift
+    "$@"
+    step_status=$?
+    printf '%s: exit status %s\n' "$step_name" "$step_status"
+    if [ "$step_status" -ne 0 ]; then
+        overall_status=1
+    fi
+}
+
+run_step "python3 -m compileall -q src bin tests" \
+    python3 -m compileall -q src bin tests
+
+shell_list=$(mktemp "${TMPDIR:-/tmp}/garak-check.XXXXXX")
+if [ -z "$shell_list" ]; then
+    printf '%s\n' 'sh -n shipped .sh files: exit status 1 (could not create file list)' >&2
+    overall_status=1
+else
+    trap 'rm -f "$shell_list"' 0 1 2 3 15
+    find . \
+        \( -type d -name .git -o -type d -name scratch -o -type d -name venv \) -prune \
+        -o -type f -name '*.sh' -print >"$shell_list"
+    find_status=$?
+    shell_status=0
+    if [ "$find_status" -ne 0 ]; then
+        shell_status=1
+    else
+        while IFS= read -r shell_path; do
+            [ -n "$shell_path" ] || continue
+            sh -n "$shell_path"
+            one_status=$?
+            printf 'sh -n %s: exit status %s\n' "$shell_path" "$one_status"
+            if [ "$one_status" -ne 0 ]; then
+                shell_status=1
+            fi
+        done <"$shell_list"
+    fi
+    printf 'sh -n shipped .sh files: exit status %s\n' "$shell_status"
+    if [ "$shell_status" -ne 0 ]; then
+        overall_status=1
+    fi
+fi
+
+run_step "python3 -m pytest tests/ -q -o addopts=" \
+    python3 -m pytest tests/ -q -o addopts=
+
+exit "$overall_status"

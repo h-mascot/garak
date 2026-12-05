@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import ctypes
+import inspect
+import math
 import os
+import selectors
 import signal
 import stat
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -15,12 +20,241 @@ from garak.errors import MasterUnavailableError, SecurityPathError
 from garak.security import validate_private_file
 
 DEFAULT_HELPER_TIMEOUT_SECONDS = 10.0
+HELPER_MAX_STDOUT_BYTES = 64 * 1024
+HELPER_MAX_STDERR_BYTES = 64 * 1024
+
+
+class _ChildOutputLimit(Exception):
+    """The bounded child reader observed more output than its contract allows."""
+
+
+def _communicate_bounded(
+    process: subprocess.Popen[bytes],
+    *,
+    deadline: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+) -> tuple[int | None, bytes, bytes]:
+    """Read both child pipes incrementally until an absolute deadline.
+
+    Capturing with ``communicate`` is unsafe for a noisy helper because output
+    grows without bound while the child is running.  This reader caps each
+    stream, kills the process group on timeout/overflow, and bounds reaping.
+    """
+    selector = selectors.DefaultSelector()
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stdout_size = 0
+    stderr_size = 0
+    timed_out = False
+    overflowed = False
+
+    def stop_child() -> None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            # Reaping is cleanup, not a fresh grace period.  Do not spend
+            # another second after the caller's absolute deadline has fired.
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    try:
+        assert process.stdout is not None
+        assert process.stderr is not None
+        selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = selector.select(remaining)
+            if not events:
+                timed_out = True
+                break
+            for key, _ in events:
+                try:
+                    data = os.read(key.fileobj.fileno(), 65536)
+                except (BlockingIOError, OSError):
+                    data = b""
+                if not data:
+                    try:
+                        selector.unregister(key.fileobj)
+                    except (KeyError, ValueError):
+                        pass
+                    try:
+                        key.fileobj.close()
+                    except OSError:
+                        pass
+                    continue
+                if key.data == "stdout":
+                    stdout_size += len(data)
+                    if stdout_size > max_stdout_bytes:
+                        overflowed = True
+                        break
+                    stdout_chunks.append(data)
+                else:
+                    stderr_size += len(data)
+                    if stderr_size > max_stderr_bytes:
+                        overflowed = True
+                        break
+                    stderr_chunks.append(data)
+            if timed_out or overflowed:
+                break
+    except (OSError, ValueError):
+        timed_out = True
+    finally:
+        if timed_out or overflowed:
+            stop_child()
+        elif process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                stop_child()
+            else:
+                try:
+                    process.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    stop_child()
+        for key in list(selector.get_map().values()):
+            try:
+                selector.unregister(key.fileobj)
+            except (KeyError, ValueError):
+                pass
+            try:
+                key.fileobj.close()
+            except OSError:
+                pass
+        selector.close()
+
+    if overflowed:
+        del stdout_chunks, stderr_chunks
+        raise _ChildOutputLimit from None
+    if timed_out:
+        del stdout_chunks, stderr_chunks
+        raise subprocess.TimeoutExpired(process.args, 0) from None
+    return process.returncode, b"".join(stdout_chunks), b"".join(stderr_chunks)
 
 
 class MasterProvider(Protocol):
     """Provides the vault master password without ever logging or searching alternates."""
 
-    def get_master(self) -> str: ...
+    def get_master(self, *, timeout: float | None = None) -> str: ...
+
+
+def _call_master_provider(
+    provider: MasterProvider,
+    timeout: float,
+    *,
+    getter_override: Any | None = None,
+    release_gate: threading.Lock | None = None,
+) -> str:
+    """Run one provider call behind a bounded compatibility boundary."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        if release_gate is not None:
+            release_gate.release()
+        raise MasterUnavailableError("master_provider_timeout")
+
+    call_deadline = time.monotonic() + timeout
+    getter = getter_override or getattr(provider, "get_master", None)
+    if not callable(getter):
+        if release_gate is not None:
+            release_gate.release()
+        raise MasterUnavailableError("master_provider_invalid")
+
+    try:
+        parameters = inspect.signature(getter).parameters.values()
+    except (TypeError, ValueError):
+        # Opaque/builtin callables cannot be inspected safely.  Calling the
+        # legacy shape avoids a speculative first call and is still bounded.
+        accepts_timeout = False
+        timeout_positional = False
+    else:
+        timeout_parameter = next(
+            (item for item in parameters if item.name == "timeout"), None
+        )
+        accepts_timeout = timeout_parameter is not None and (
+            timeout_parameter.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        timeout_positional = timeout_parameter is not None and (
+            timeout_parameter.kind == inspect.Parameter.POSITIONAL_ONLY
+        )
+        if not accepts_timeout and not timeout_positional:
+            accepts_timeout = any(
+                item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters
+            )
+
+    result: list[str] = []
+    failure: list[BaseException] = []
+    done = threading.Event()
+
+    def invoke() -> None:
+        try:
+            if timeout_positional:
+                value = getter(timeout)
+            elif accepts_timeout:
+                value = getter(timeout=timeout)
+            else:
+                value = getter()
+            if not isinstance(value, str) or not value:
+                raise MasterUnavailableError("master_provider_invalid_result")
+            result.append(value)
+        except BaseException as exc:
+            # The boundary must relay provider-specific VaultError reasons,
+            # while still preserving unexpected failures for the caller.
+            failure.append(exc)
+        finally:
+            if release_gate is not None:
+                release_gate.release()
+            done.set()
+
+    thread = threading.Thread(target=invoke, name="garak-master-provider", daemon=True)
+    try:
+        thread.start()
+    except BaseException:
+        if release_gate is not None:
+            release_gate.release()
+        raise
+    remaining = call_deadline - time.monotonic()
+    if remaining <= 0 or not done.wait(remaining):
+        raise MasterUnavailableError("master_provider_timeout")
+    if failure:
+        raise failure[0]
+    if not result:
+        raise MasterUnavailableError("master_provider_invalid_result")
+    return result[0]
+
+
+class BoundedMasterProvider:
+    """Serialize bounded provider calls so timed-out calls cannot pile up."""
+
+    def __init__(self, provider: MasterProvider) -> None:
+        self._provider = provider
+        self._inflight = threading.Lock()
+
+    def get_master(self, *, timeout: float | None = None) -> str:
+        effective_timeout = (
+            DEFAULT_HELPER_TIMEOUT_SECONDS if timeout is None else timeout
+        )
+        if not math.isfinite(effective_timeout) or effective_timeout <= 0:
+            raise MasterUnavailableError("master_provider_timeout")
+        if not self._inflight.acquire(blocking=False):
+            raise MasterUnavailableError("master_provider_busy")
+        return _call_master_provider(
+            self._provider,
+            effective_timeout,
+            release_gate=self._inflight,
+        )
 
 
 def validate_keychain_helper_path(helper_path: Path) -> None:
@@ -77,9 +311,25 @@ class KeychainHelperMasterProvider:
         self._service = service
         self._account = account
         self._timeout = timeout
+        self._inflight = threading.Lock()
 
-    def get_master(self) -> str:
+    def get_master(self, *, timeout: float | None = None) -> str:
+        effective_timeout = self._timeout if timeout is None else timeout
+        if not self._inflight.acquire(blocking=False):
+            raise MasterUnavailableError("keychain_helper_busy")
+        return _call_master_provider(
+            self,
+            effective_timeout,
+            getter_override=self._get_master_unbounded,
+            release_gate=self._inflight,
+        )
+
+    def _get_master_unbounded(self, timeout: float) -> str:
         validate_keychain_helper_path(self._helper_path)
+
+        helper_timeout = min(self._timeout, timeout)
+        if helper_timeout <= 0:
+            raise MasterUnavailableError("keychain_helper_timeout")
 
         cmd = [
             str(self._helper_path),
@@ -89,6 +339,7 @@ class KeychainHelperMasterProvider:
             self._account,
         ]
         env = {"PATH": "/usr/bin:/bin"}
+        helper_deadline = time.monotonic() + helper_timeout
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -103,38 +354,16 @@ class KeychainHelperMasterProvider:
             raise MasterUnavailableError("keychain_helper_exec_failed") from exc
 
         try:
-            stdout, stderr = proc.communicate(timeout=self._timeout)
-        except subprocess.TimeoutExpired as exc:
-            exc.output = None
-            exc.stderr = None
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-            try:
-                for pipe in (proc.stdout, proc.stderr):
-                    if pipe is not None:
-                        try:
-                            while pipe.read(65536):
-                                pass
-                        except OSError:
-                            pass
-                        finally:
-                            try:
-                                pipe.close()
-                            except OSError:
-                                pass
-            finally:
-                try:
-                    proc.wait(timeout=5.0)
-                except Exception:
-                    pass
+            _rc, stdout, stderr = _communicate_bounded(
+                proc,
+                deadline=helper_deadline,
+                max_stdout_bytes=HELPER_MAX_STDOUT_BYTES,
+                max_stderr_bytes=HELPER_MAX_STDERR_BYTES,
+            )
+        except subprocess.TimeoutExpired:
             raise MasterUnavailableError("keychain_helper_timeout") from None
+        except _ChildOutputLimit:
+            raise MasterUnavailableError("keychain_helper_output_too_large") from None
 
         # Discard stderr immediately (never log or include in exceptions).
         del stderr
@@ -180,6 +409,7 @@ class KeychainMasterProvider:
         self._service = service
         self._account = account
         self._security_lib = security_lib
+        self._inflight = threading.Lock()
 
     def _load_lib(self) -> Any:
         if self._security_lib is not None:
@@ -217,7 +447,20 @@ class KeychainMasterProvider:
         self._security_lib = lib
         return lib
 
-    def get_master(self) -> str:
+    def get_master(self, *, timeout: float | None = None) -> str:
+        effective_timeout = (
+            DEFAULT_HELPER_TIMEOUT_SECONDS if timeout is None else timeout
+        )
+        if not self._inflight.acquire(blocking=False):
+            raise MasterUnavailableError("keychain_busy")
+        return _call_master_provider(
+            self,
+            effective_timeout,
+            getter_override=self._get_master_unbounded,
+            release_gate=self._inflight,
+        )
+
+    def _get_master_unbounded(self) -> str:
         lib = self._load_lib()
         # Prevent interactive Keychain prompts in unattended LaunchAgent runs.
         try:
@@ -269,8 +512,22 @@ class PasswordFileMasterProvider:
     def __init__(self, path: Path, *, root: Path | None = None) -> None:
         self._path = path
         self._root = root
+        self._inflight = threading.Lock()
 
-    def get_master(self) -> str:
+    def get_master(self, *, timeout: float | None = None) -> str:
+        effective_timeout = (
+            DEFAULT_HELPER_TIMEOUT_SECONDS if timeout is None else timeout
+        )
+        if not self._inflight.acquire(blocking=False):
+            raise MasterUnavailableError("master_file_busy")
+        return _call_master_provider(
+            self,
+            effective_timeout,
+            getter_override=self._get_master_unbounded,
+            release_gate=self._inflight,
+        )
+
+    def _get_master_unbounded(self) -> str:
         try:
             validate_private_file(self._path, root=self._root)
         except SecurityPathError as exc:
@@ -309,7 +566,9 @@ class FakeMasterProvider:
         self.fail_reason = fail_reason
         self.call_count = 0
 
-    def get_master(self) -> str:
+    def get_master(self, *, timeout: float | None = None) -> str:
+        if timeout is not None and timeout <= 0:
+            raise MasterUnavailableError("master_timeout")
         self.call_count += 1
         if self.fail_reason is not None:
             raise MasterUnavailableError(self.fail_reason)

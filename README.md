@@ -1,85 +1,328 @@
 # Garak
 
 **Garak is a local, read-only secrets broker for agent runtimes.** It fronts a
-Vaultwarden/Bitwarden vault (via the `bw` CLI) with per-agent scoped API keys,
-rate limits, an append-only audit log, and an owner-only Unix-socket admin
-interface — so automated agents can fetch exactly the secrets they are scoped
-to, and nothing else.
+Vaultwarden/Bitwarden-compatible vault through the `bw` CLI with per-agent
+scoped keys, bounded reads, a durable audit log, and local anomaly alerts.
 
-```
-agent ──HTTP──▶ garakd ──bw CLI──▶ Vaultwarden (self-hosted or bitwarden.com)
+## Version 1.1.0
+
+This release includes durable health monitoring and delivery, health/key
+lifecycle records, p50/p95 latency metrics, bounded sanitized reports, local
+doctor/install diagnostics, and Hermes helper wrappers.
+
+~~~
+agent ──HTTP──▶ `garakd` ──`bw` CLI──▶ Vaultwarden/Bitwarden-compatible vault
                  │
                  ├── keystore: per-agent keys + item-name scopes
                  ├── ratelimit: bounded request rates per key
-                 ├── audit: append-only JSONL, name digests (never values)
-                 └── alerts: rapid-read / repeated-denial detection
-```
+                 ├── audit: append-only JSONL, never fetched values
+                 └── alerts: rapid-read / denial / source detection
+~~~
 
 ## Design invariants
 
-- **Read-only.** Garak can fetch existing vault items; it cannot create,
-  modify, or delete anything upstream.
-- **Scoped keys.** Every consumer gets its own key (`gk_...`). A key is bound
-  to an explicit allowlist of vault item names (`--scope`, or `--empty-scope`
-  for a key that permits nothing yet). Out-of-scope requests are
-  indistinguishable from missing items (404), so scopes don't leak.
-- **No values on disk, no values in logs.** Audit records store item-name
-  digests and key ids, never secret values. Master-password retrieval goes
-  through a dedicated Keychain helper binary (or an opt-in file source), never
-  plaintext config.
-- **Bounded everything.** Request body size, item/field name sizes, value
-  size, queued reads, request rate, read timeouts — all capped in config.
-- **Timeout layering.** Server read deadline stays strictly below the client
-  wait, so a cold upstream timeout returns a clean 503 instead of a dropped
-  connection.
+- **Read-only.** Garak fetches existing vault items; it cannot create, modify,
+  or delete anything upstream.
+- **Scoped keys.** Each consumer gets a key (`gk_...`) with explicit item-name
+  scopes, `*` for all names, or an empty scope that permits nothing. Scope
+  denials and missing items both return 404. Key creation requires an explicit
+  `--scope` or `--empty-scope`.
+- **No values in audit or process logs.** Successful audit records may contain
+  operation metadata and item names/digests, never fetched values or raw keys.
+  Raw key output is refused on a TTY. Interrupted key delivery triggers an
+  attempt to revoke the issued key when the daemon detects a failed reply.
+  New agent IDs and display names reject credential-shaped values. Public
+  key metadata redacts credential-shaped values from legacy records.
+- **Bounded pipeline.** At the defaults, request lines are capped at 2048 bytes,
+  headers at 64 lines/32 KiB (8 KiB per line), bodies at 4096 bytes, item names
+  at 512 bytes, custom fields at 128 bytes, values at 64 KiB, and queued reads
+  at 8. A key admits 60 requests per rolling 60 seconds. The server read
+  deadline is 105 seconds, below the 120-second client default. The read
+  deadline budgets provider calls, release lock acquisition, and the
+  condition wait. Initial authentication, queue admission, and final key
+  lookup use locks that do not honour the remaining budget. Queue-full
+  auditing runs inside queue admission.
+  Synchronous audit fsync and alert writes under the release lock have no
+  deadline. Cleanup also reacquires the condition lock without a deadline.
+- **Explicit network policy.** Listeners and allowed peers use explicit IPv4
+  addresses; wildcard binds are rejected. The vault URL is an explicit
+  loopback IPv4 origin.
+
+## Health, alerts, and recovery
+
+`/health` checks the private keystore, audit store, and vault. `garak status`
+uses the latest health observation and reports pending health before the first
+observation. Healthy responses are `ready` or, when the configured stale-sync
+grace applies, `ready_stale_sync`. Failures identify states such as `state_unavailable`,
+`audit_unavailable`, `locked`, `wrong_server`, `unauthenticated`,
+`vault_unavailable`, or `shutting_down`. The daemon records broker start/stop
+events and durable health transitions. After an alerted not-ready incident
+recovers, the alert stream records a `health_recovered` event. Health probes use
+a 10-second budget, 5-second cache, and 60-second sync-freshness window by
+default. A failed vault recovery backs off for 30 seconds by default.
+
+The daemon reopens audit segments after an outage, records the outage gap, and
+on restart flushes pending admin events and rebuilds alert windows from recent
+audit records. Invalid sessions are discarded and recovered once within the
+bounded request deadline. After a failed delivery attempt, the worker waits
+about 5, 15, 45, 120, then 300 seconds, with up to 20% jitter per delay. It
+makes at most six autonomous attempts per event. At that cap, a failed event
+remains pending for explicit `garak alert retry`. For newly emitted alerts,
+retention considers exhausted events first when the pending queue fills.
+Queueing a recovery durably closes its incident. Both scheduled and explicit
+delivery require a recorded attempt on the outage alert. That prerequisite
+survives retention of the outage alert. A ready restart keeps the same pending
+recovery and its event ID. A new outage after restart can open its own incident
+while an earlier recovery remains pending. An incident that resolves before
+an outage alert is recorded closes without a recovery alert.
+
+A legacy alert snapshot above 4 MiB is preserved. Status reports
+`alert_maintenance_error` as `snapshot_too_large` and sets
+`alert_state_writes_blocked` while the queue is unavailable for writes.
+If the migrated snapshot would exceed that limit, Garak keeps the original and
+holds writes with the same status.
+Upgrading preserves valid pending and completed events within the snapshot
+byte bound, including snapshots already above the count caps. The count caps
+limit newly emitted alerts to 500 pending and 1,000 completed events.
+The daemon counts new alerts as dropped while the queue is full and retention
+cannot free a slot. If the legacy grouping salt is invalid, unreadable, or
+cannot be persisted, the daemon holds alert writes and continues serving
+secrets. The alert startup lock has no wait deadline.
+
+Alerts are kept in private local state. The detectors cover the first request
+from an unknown peer (critical), five auth/scope denials in 60 seconds
+(critical), ten distinct successful reads by one agent in 60 seconds (warning),
+and health not-ready incidents after the configured grace (300 seconds by
+default). Coalescing is 60 seconds by default. A live delivery worker queues up
+to 64 events. Each route has a 10-second default timeout. Explicit retry queues
+selected attempts and reports `attempted` separately from `delivered`. A queued
+attempt may still fail or remain pending. To give an operator an external notice,
+configure alerts.delivery as command (metadata JSON on stdin) or webhook
+(metadata JSON POST). Webhooks require `https://`. Plaintext `http://` is
+accepted only for loopback receivers (`127.0.0.0/8` or `::1`). Delivery
+payloads contain typed alert metadata. Unknown-source and repeated-denial alerts
+include a validated `peer_ip` when available. Outage and recovery alerts include
+`health_state` and `downtime_seconds`. Delivery uses at-least-once semantics
+within the retry limits. A receiver may accept an event before Garak can save
+the result, so receivers should deduplicate by `event_id`. HTTP errors and
+redirects use `receiver_failed`, connection failures use
+`receiver_unreachable`, and timeouts use `receiver_timeout`. An unclassified
+webhook child exit uses `delivery_failed`.
+
+**A stopped process cannot report its own death.** If the `garakd` process is
+stopped, health polling and delivery stop with it; use the generated supervisor
+plan to restart it. Vault shutdown can wait for the profile lock without a
+deadline. `garak install --config garak.json --launch-agent --dry-run`
+previews the launchd plist location and bootstrap command on macOS, or the
+systemd user unit elsewhere. The launchd plan uses RunAtLoad, KeepAlive.SuccessfulExit=false,
+ThrottleInterval=10, and Umask=077; the systemd unit uses Restart=on-failure
+and UMask=0077. Supervisor restart and operator notification are separate:
+configure an independent platform supervisor/state monitor for process-down
+notices. `alerts.delivery` reports live daemon alerts only. On macOS, `--apply`
+runs `launchctl bootstrap` for the generated plist; on Linux, Garak prints the
+systemd user unit but does not install or enable it.
+
+## Configuration and requirements
+
+Python `3.11+`, the `bw` CLI on `PATH`, and a reachable vault account are
+required. On macOS, the default master source is Keychain (optionally through
+the helper); on Linux, use the explicit `master_source: "file"` with a private
+`master_file`. File master mode ignores Keychain settings. A Keychain helper
+must be an absolute, regular non-symlink file owned by the running UID,
+owner-executable, and writable only by the owner.
+`garak doctor` is a bounded local capability check for configuration,
+private directories, listener status, the vault profile, helper/TLS state,
+alert delivery, runtime, and pending alerts. Its TLS check parses local
+certificate metadata. Doctor itself uses no network and performs no vault
+login. It stages a temporary owner-only vault profile copy. Configure only
+trusted status and helper executables. These child processes run with the
+operator's permissions and control their own filesystem and network activity.
+Config, CA, profile, listener, pending-alert, and status-output reads are
+bounded. Listener status uses the daemon's private listener snapshot and a PID
+check. Doctor emits human or JSON diagnostics and exits 1 when a capability
+check fails. Pass `--service-label` to check a supervisor installed with a
+custom label. Doctor checks the selected label and uses the persisted PATH
+from the supervisor definition. It checks the executable and working directory
+against current defaults unless an install plan explicitly selects them.
+A malformed alert delivery status fails the pending-alert check. Invalid
+configuration produces a fixed diagnostic and exit 2.
+
+The local admin socket uses a 5-second wire deadline, caps replies at 1 MiB,
+and serves at most 32 concurrent connections. Excess connections receive a
+fixed error. A timed-out request can still occupy a backend dispatch slot
+until the work returns. Status shares those slots with mutations and can wait
+on synchronous storage. Key mutations, handoff acknowledgement, and alert
+acknowledgement check for cancellation before committing. A timeout or reply
+failure after commit can leave the outcome unconfirmed to the client.
+
+The daemon records issuance pending handoff. The CLI acknowledges handoff
+after writing the credential to the output descriptor. If the acknowledgement
+is unconfirmed, the CLI directs the operator to list and revoke the issued key
+before retrying. Keys issued by an older client remain usable within their
+scope and stay pending until an upgraded client acknowledges the handoff or
+an operator revokes the key.
+Pending keys cannot be used as rotation replacements. Clients that repeat
+`AdminClient.key_create` with the same `idempotency_key` receive the original
+key ID. The replay omits the raw token. An explicit revoke ends a pending
+handoff in the same transaction as revocation. If the create audit is still
+pending, Garak retains an audit-only record without a handoff receipt or key
+material and replays it after audit recovers. A known credential reply failure
+triggers an attempt at compensating revocation. If the compensating revocation
+fails before committing, the key stays active and its handoff remains pending.
+The key can authorize requests within its scope before acknowledgement. List
+the issued key and explicitly revoke it before retrying issuance. A failure
+before commit produces no compensating revocation audit record.
+
+`config.example.json` contains accepted `GarakConfig` fields with deliberately
+nonworking `.invalid` account placeholders and a loopback example origin.
+Replace those values before use. JSON configuration covers `home_dir`,
+`listeners`, `allowed_peers`, vault and master settings, queue/rate limits,
+timeouts and freshness/recovery controls, audit rotation, alert thresholds, and
+`alerts` delivery. Environment defaults include `GARAK_HOME`, the
+`GARAK_BIND_PORT`/`GARAK_VAULT_*`/`GARAK_KEYCHAIN_*` overrides, `GARAK_BW_BINARY`,
+and `GARAK_CA_CERT`.
+
+When upgrading from 1.0.0, the implicit loopback vault port moves from `18223`
+to `8443`. The formerly empty vault and Keychain account defaults now use the
+placeholder `you@example.com`. Set `vault_url` and `vault_account` explicitly,
+and set `keychain_account` when using Keychain. Those settings also have
+`GARAK_VAULT_URL`, `GARAK_VAULT_ACCOUNT`, and `GARAK_KEYCHAIN_ACCOUNT` environment
+overrides. All configuration readers use the same strict UTF-8 JSON parser
+with a 1 MiB file limit and up to 64 levels of nesting. Configuration errors
+print two lines to stderr with a field name, a reason code, and a fixed hint,
+then exit 2.
+
+The daemon starts in degraded alert-delivery mode when a valid configuration
+document has a notifier-only validation error, such as an out-of-range
+notifier timeout. Document-wide encoding, syntax, size and depth checks still
+apply. `garak status` shows
+`metrics.alert_delivery_config_error` as `invalid_delivery_configuration`.
+Alerts are recorded and stay pending, with no delivery attempts. The malformed
+value is never written. `garak doctor`, `garak report`, and `garak install`
+return the configuration error and exit 2. Install leaves the malformed
+configuration unstaged.
 
 ## Quick start
 
-```bash
-# 1. Requirements: python3.10+, `bw` CLI on PATH, a Vaultwarden account.
-#    The Vaultwarden server must be reachable on loopback (e.g. via an SSH
-#    tunnel or local reverse proxy) — vault_url accepts 127.x.x.x origins only.
-
-# 2. Configure (JSON) — see config.example.json
+~~~bash
+# 1. Copy the example, then replace its nonworking vault/account placeholders.
 cp config.example.json garak.json
+chmod 600 garak.json
+# On Linux, set master_source to file and provide a private master_file.
 
-# 3. Start the daemon
-./bin/garakd --config garak.json
+# 2. Create the private runtime; install also runs doctor.
+./bin/garak install --config garak.json
 
-# 4. Create a scoped key for an agent (owner-only, via admin socket)
-./bin/garak key create --agent my-agent --scope "Prod DB password"
+# 3. Check the local capability results again when the runtime is installed.
+./bin/garak doctor --config garak.json --json
 
-# 5. Fetch (agent side, with the key it was issued)
+# 4. Start the daemon with the materialized private config.
+./bin/garakd --config ~/.garak/config.json
+
+# 5. Create a key on a protected non-TTY descriptor.
+umask 077
+./bin/garak key create --agent example-agent --scope "Example DB password" \
+  --key-fd 3 3>garak.key
+
+# 6. Check availability/scope interactively without printing a secret.
 GARAK_URL=http://127.0.0.1:18110 GARAK_API_KEY=gk_... \
-  ./bin/garak get "Prod DB password"
-```
+  ./bin/garak get --check "Example DB password"
+~~~
 
-Environment overrides for the built-in defaults (all also settable in the
-config file): `GARAK_BIND_PORT`, `GARAK_VAULT_URL`, `GARAK_VAULT_ACCOUNT`,
-`GARAK_BW_BINARY`, `GARAK_CA_CERT`, `GARAK_KEYCHAIN_SERVICE`,
-`GARAK_KEYCHAIN_ACCOUNT`, `GARAK_KEYCHAIN_HELPER`.
+A non-dry install writes the private runtime before running doctor or applying
+a supervisor plan. If a later step fails, it exits 1 and leaves the partial
+install in place for inspection or re-application. Re-applying a macOS launch
+agent treats an already-loaded service as success. Both install modes validate
+the exact configuration bytes planned for the destination. `--dry-run`
+performs no writes.
+Use canonical paths for the source config, runtime destination, and `HOME`
+when installing a LaunchAgent. Symlinks are rejected anywhere in these paths,
+including standard macOS temporary-directory aliases and symlinked home
+directories. Use paths without `..` components. Apply verifies the directory
+chains again and anchors its writes to the verified directories.
+
+```sh
+garak install --dry-run --config "$(python3 -c 'from pathlib import Path; print(Path("config.json").resolve())')"
+```
 
 ## CLI surface
 
 | Command | What it does |
 |---|---|
-| `garak get NAME [--field F] [--check]` | Fetch an item's password or custom field; `--check` verifies availability/scope without returning a value |
-| `garak key create --agent A --scope ITEM` | Mint a scoped key; raw key goes to a protected fd, never the terminal log |
-| `garak key list / revoke / status` | Manage keys via the admin socket |
-| `garak alert list / ack / retry` | Inspect and acknowledge anomaly alerts |
-| `garakd` | Run the broker daemon |
+| `garak get NAME [--field F] [--check] [--timeout S] [--receipt-fd FD]` | Fetch the login password or an exact custom field; `--check` returns only `ok`/an error label. |
+| `garak key create --agent A (--scope ITEM ... \| --empty-scope) [--key-fd FD]` | Mint a scoped key and write raw key material once to a protected non-TTY descriptor. |
+| `garak key list [--limit N] [--offset N]` | List key metadata and scopes. Supply either option to request a page. |
+| `garak key revoke KEY_ID [--replaced-by ID]` | Revoke a key, optionally recording its rotation replacement. |
+| `garak status` | Show health, listener, queue, latency (including p50/p95), vault, audit, and alert metrics. |
+| `garak alert list [--pending]` | List local anomaly alerts. |
+| `garak alert ack EVENT_ID` | Acknowledge one local alert as `local-operator`. |
+| `garak alert retry` | Retry delivery of pending alerts. |
+| `garak report [--config PATH] [--from ISO] [--to ISO] [--agent ID] [--result LABEL] [--limit N] [--json]` | Read a bounded, sanitized report from private audit and alert state. |
+| `garak doctor [--home PATH] [--config PATH] [--service-label LABEL] [--json]` | Run local installation diagnostics. |
+| `garak install --config PATH [--launch-agent] [--dry-run\|--apply]` | Preview or install a private runtime and optional supervisor definition. |
+| `garakd [--config PATH]` | Run the broker daemon. |
 
-## Deployment notes
+Bare `key list` uses the legacy unpaged response contract within the admin
+reply cap. Request a page if the full list exceeds the cap. A page starts at
+offset 0 with a default limit of 100. Page limits must be positive. When
+`truncated` is true, use `next_offset` to request the next page. A page counts
+the continuation cursor toward the reply cap.
 
-- Bind additional listener interfaces in the config file (the default binds
-  loopback only). Restrict `allowed_peers` to the exact client IPs you expect.
-- Put TLS in front (or use the built-in CA-cert option against a local
-  Vaultwarden) — keys travel as bearer headers.
-- The Keychain helper path (`keychain_helper`) must be an absolute path to a
-  regular file owned by the running UID, non-symlink, not group/world
-  writable — the daemon refuses anything else.
-- Schema version 1; the key DB, audit log, alerts and state live under
-  `~/.garak` (configurable via `home_dir`).
+`key revoke --replaced-by` uses an explicit rotation request. It requires a
+daemon that supports rotation and a distinct, active replacement for the same
+agent with its handoff acknowledged. A 1.0.0 daemon rejects the rotation
+request before changing either key.
+
+## Reports and scope
+
+Reports read only persisted private audit and alert state; they do not claim
+unrecorded events and do not inspect or create vault login sessions. --from and
+--to select a UTC half-open time window for both sources. --agent and --result
+filter audit fetch/check and lifecycle rows; alert totals remain the window
+totals. --limit (0–10000, default 25) caps displayed agent, item-digest, and
+lifecycle rows. Aggregates include every scanned record. Each audit segment is
+read up to 1 MiB and the total audit scan is capped at 8 MiB. Alert snapshots
+above 1 MiB are omitted. When an input budget is reached or a snapshot is
+omitted, JSON sets `truncated: true` and human output includes a truncation
+note. Audit coverage shows the timestamp span actually read and whether the
+scan was complete. Both formats use validated IDs, fixed lifecycle values, and
+opaque digests. Audit history recorded before 1.1.0 has no agent ID writer
+provenance. Reports group those historical agent IDs under opaque labels that
+are linkable only within a single report. Both formats omit the original text
+of those historical IDs and exclude display names.
+
+## Hermes helper
+
+`examples/hermes_fetch.sh` is a POSIX sourceable wrapper. It reads
+`GARAK_URL`/`GARAK_API_KEY`, preserves fetched text (including trailing
+newlines), disables tracing, and keeps credentials out of argv and logs. The
+wrapper supports text without NUL bytes. It discards child stderr and prints
+fixed failure messages.
+
+`examples/hermes_env_helper.sh` requires `GARAK_URL` and reads
+`GARAK_HELPER_ITEM` plus a key from
+`GARAK_HELPER_KEY` or a protected `GARAK_HELPER_KEY_FILE`; `GARAK_CLIENT` and
+`GARAK_HOME` override its client and state home. `HERMES_SECRET_KEY` selects a
+custom field, otherwise `GARAK_HELPER_BULK_FIELD` selects one and an unset field
+means the login password. `GARAK_HELPER_ATTEMPTS`, `GARAK_HELPER_TIMEOUT`,
+`GARAK_HELPER_BACKOFF`, and `GARAK_HELPER_BUDGET` default to 3 attempts, 45
+seconds per attempt, 5 seconds between retries, and 170 seconds total. Each
+attempt is a direct `garak get` child with both a hard timeout and the CLI
+timeout; only transient exit 6 or a hard timeout is retried. Exit 3 is
+configuration/usage, 4 is exhausted attempts, and 5 is an exhausted total
+budget. The key file must be a regular, non-symlink file owned by the current
+user with mode `0600` or `0400`. Captured child stdout and stderr are each
+capped at 64 KiB. Overflow returns the fixed `helper_output_limit` error. The
+configured budget covers fetch attempts. Python startup, process reaping, and
+forwarding a successful value to the caller can add time. Only a successful
+value is written to stdout.
+
+## Checks
+
+Run `scripts/check`. It runs, in order, `python3 -m compileall -q src bin
+tests`, `sh -n` on every shipped `.sh` outside `.git`, `scratch`, and `venv`,
+then `python3 -m pytest tests/ -q -o addopts=`. Every step reports its exit
+status and the script exits nonzero if any step fails.
 
 ## License
 

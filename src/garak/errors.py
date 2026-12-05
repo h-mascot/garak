@@ -3,12 +3,46 @@
 from __future__ import annotations
 
 
+_UNSET = object()
+
+CONFIG_ERROR_HINT = "Check the configuration and try again."
+
+
 class GarakError(Exception):
     """Base error for Garak."""
 
 
 class ConfigError(GarakError):
     """Invalid configuration, bind address, or unsafe filesystem path."""
+
+    _DEFAULT_HINT = CONFIG_ERROR_HINT
+
+    def __init__(
+        self,
+        field: str | object = "configuration",
+        reason_code: str | object = _UNSET,
+        hint: str | object = _UNSET,
+    ) -> None:
+        # A historical one-message call may contain a secret or path.  Never
+        # retain that value in the public exception or its string rendering.
+        if reason_code is _UNSET:
+            self.field = "configuration"
+            self.reason_code = "invalid"
+            self.hint = self._DEFAULT_HINT
+        else:
+            self.field = field if isinstance(field, str) else "configuration"
+            self.reason_code = reason_code if isinstance(reason_code, str) else "invalid"
+            self.hint = hint if isinstance(hint, str) else self._DEFAULT_HINT
+        super().__init__(f"{self.field}: {self.reason_code}")
+
+
+def render_config_error(exc: ConfigError) -> str:
+    """Render a fixed, value-free two-line configuration diagnostic."""
+
+    return (
+        f"garak: config error: {exc.field}: {exc.reason_code}\n"
+        f"hint: {CONFIG_ERROR_HINT}\n"
+    )
 
 
 class SecurityPathError(ConfigError):
@@ -59,6 +93,13 @@ class VaultLockedError(VaultError):
 class VaultUnavailableError(VaultError):
     def __init__(self, reason: str = "vault_unavailable") -> None:
         super().__init__("vault_unavailable", reason)
+
+
+class VaultMalformedResponseError(VaultUnavailableError):
+    """The vault CLI returned malformed or wrongly typed output."""
+
+    def __init__(self) -> None:
+        super().__init__("bw_output_invalid")
 
 
 class ItemNotFoundError(GarakError):

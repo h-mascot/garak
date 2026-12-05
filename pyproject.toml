@@ -1,9 +1,9 @@
 [project]
 name = "garak"
-version = "1.0.0"
-description = "Local read-only secrets broker for agent runtimes, fronting Vaultwarden with scoped keys, rate limits, audit, and alerts."
+version = "1.1.0"
+description = "Local read-only secrets broker for agent runtimes."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Garak contributors" }]
 keywords = ["secrets", "vaultwarden", "bitwarden", "broker", "agents", "security"]
@@ -30,3 +30,7 @@ package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]

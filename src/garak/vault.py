@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import copy
+import errno
 import fcntl
 import json
 import os
-import signal
 import subprocess
 import threading
 import time
@@ -23,11 +23,17 @@ from garak.errors import (
     UnsupportedValueError,
     VaultError,
     VaultLockedError,
+    VaultMalformedResponseError,
     VaultUnauthenticatedError,
     VaultUnavailableError,
     VaultWrongServerError,
 )
-from garak.master import MasterProvider
+from garak.master import (
+    BoundedMasterProvider,
+    MasterProvider,
+    _ChildOutputLimit,
+    _communicate_bounded,
+)
 from garak.security import ensure_private_dir
 
 BW_MASTER_ENV_VAR = "GARAK_BW_MASTER"
@@ -43,8 +49,14 @@ BW_SYNC_TIMEOUT = 60.0
 BW_LIST_TIMEOUT = 60.0
 BW_GET_TIMEOUT = 90.0
 BW_LOCK_TIMEOUT = 20.0
+# CLI output is read incrementally so a noisy child cannot make the broker
+# retain unbounded data while it is still running.  Vault list/get responses
+# can legitimately be much larger than an individual returned value.
+BW_MAX_STDOUT_BYTES = 64 * 1024 * 1024
+BW_MAX_STDERR_BYTES = 64 * 1024
 MAX_JSON_DECODE_ATTEMPTS = 64
 HEALTH_LOCK_WAIT_SECONDS = 0.05
+LOCK_WAIT_SECONDS = 0.01
 
 
 @dataclass(frozen=True)
@@ -81,14 +93,16 @@ def parse_env_notes(notes: str, field: str) -> str | None:
     return None
 
 
-def parse_bw_json(raw: bytes, *, expected_start: str) -> Any:
+def parse_bw_json(
+    raw: bytes, *, expected_start: str, decode_errors: str = "replace"
+) -> Any:
     """Parse JSON from bw CLI stdout using raw_decode at line-start candidates only.
 
     Skips leading warning lines (including warnings containing braces/brackets),
     accepts trailing whitespace/noise after the decoded JSON value, and bounds
     decode attempts to prevent quadratic rescanning on non-JSON payloads.
     """
-    text = raw.decode("utf-8", errors="replace")
+    text = raw.decode("utf-8", errors=decode_errors)
     decoder = json.JSONDecoder()
     offset = 0
     attempts = 0
@@ -203,6 +217,10 @@ def _is_session_invalidated_output(stderr_bytes: bytes, stdout_bytes: bytes) -> 
     return any(m in combined for m in markers)
 
 
+class _StaleIndex(Exception):
+    """Internal: cached name->UUID index did not resolve cleanly; rebuild it."""
+
+
 class BitwardenCLIAdapter:
     """Read-only Vaultwarden adapter backed by an isolated `bw` CLI profile.
 
@@ -223,7 +241,7 @@ class BitwardenCLIAdapter:
         clock: Clock | None = None,
     ) -> None:
         self._config = config
-        self._master_provider = master_provider
+        self._master_provider = BoundedMasterProvider(master_provider)
         self._clock = clock or SystemClock()
         self._op_lock = threading.Lock()
         self._session: str | None = None
@@ -234,6 +252,13 @@ class BitwardenCLIAdapter:
         self._recovery_backoff_until: float = 0.0
         self._unlock_count: int = 0
         self._unlock_recovery_count: int = 0
+        # Name -> UUID index (metadata only, never values). See item_index_ttl_seconds.
+        self._index: dict[str, list[str]] | None = None
+        self._index_built_at: float | None = None
+        self._bg_stop = threading.Event()
+        self._bg_thread: threading.Thread | None = None
+        self.background_sync_count: int = 0
+        self.background_sync_failures: int = 0
 
         # Singleflight + short result cache for check_health() so /health cannot
         # serialize or starve fetches.
@@ -278,6 +303,9 @@ class BitwardenCLIAdapter:
     ) -> tuple[int, bytes, bytes]:
         cmd = [self._config.bw_binary, *args]
         env = self._base_env(session=session, master=master)
+        # Start the wall-clock budget before launching the child so a slow
+        # executable startup cannot extend the request deadline.
+        deadline = time.monotonic() + timeout
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -290,52 +318,62 @@ class BitwardenCLIAdapter:
             )
         except OSError as exc:
             raise VaultUnavailableError("bw_exec_failed") from exc
-
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-            return proc.returncode, stdout, stderr
-        except subprocess.TimeoutExpired as exc:
-            # Wipe any partial captured output on TimeoutExpired so no session/vault
-            # bytes survive on the exception object or in unread child pipes.
-            exc.output = None
-            exc.stderr = None
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-            try:
-                for pipe in (proc.stdout, proc.stderr):
-                    if pipe is not None:
-                        try:
-                            while pipe.read(65536):
-                                pass
-                        except OSError:
-                            pass
-                        finally:
-                            try:
-                                pipe.close()
-                            except OSError:
-                                pass
-            finally:
-                try:
-                    proc.wait(timeout=5.0)
-                except Exception:
-                    pass
+            rc, stdout, stderr = _communicate_bounded(
+                proc,
+                deadline=deadline,
+                max_stdout_bytes=BW_MAX_STDOUT_BYTES,
+                max_stderr_bytes=BW_MAX_STDERR_BYTES,
+            )
+        except _ChildOutputLimit:
+            raise VaultUnavailableError("bw_output_too_large") from None
+        except subprocess.TimeoutExpired:
             raise VaultUnavailableError("bw_timeout") from None
+        return int(rc), stdout, stderr
 
-    def _acquire_profile_flock(self, *, blocking: bool = True) -> int:
+    def _acquire_op_lock_until(self, deadline: float) -> None:
+        """Acquire the in-process lock without crossing the request deadline."""
+        remaining = self._step_timeout(deadline, float("inf"))
+        wall_deadline = time.monotonic() + remaining
+        while True:
+            if self._op_lock.acquire(blocking=False):
+                if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
+                    self._op_lock.release()
+                    raise VaultUnavailableError("read_timeout")
+                return
+            if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
+                raise VaultUnavailableError("read_timeout")
+            time.sleep(min(LOCK_WAIT_SECONDS, max(0.0, wall_deadline - time.monotonic())))
+
+    def _acquire_profile_flock(
+        self, *, blocking: bool = True, deadline: float | None = None
+    ) -> int:
         flags = os.O_RDWR | os.O_CREAT
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         fd = os.open(str(self._config.bw_lock_path), flags, 0o600)
         try:
-            mode = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fd, mode)
+            if not blocking or deadline is None:
+                mode = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, mode)
+            else:
+                remaining = self._step_timeout(deadline, float("inf"))
+                wall_deadline = time.monotonic() + remaining
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                            raise VaultUnavailableError("read_timeout")
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                            raise
+                        if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
+                            raise VaultUnavailableError("read_timeout") from None
+                        time.sleep(
+                            min(LOCK_WAIT_SECONDS, max(0.0, wall_deadline - time.monotonic()))
+                        )
         except Exception:
             os.close(fd)
             raise
@@ -362,26 +400,34 @@ class BitwardenCLIAdapter:
             self._last_health_state = "vault_unavailable"
             raise VaultUnavailableError("bw_status_failed")
         try:
-            data = parse_bw_json(stdout, expected_start="{")
-        except Exception as exc:
+            data = parse_bw_json(stdout, expected_start="{", decode_errors="strict")
+        except Exception:
             self._last_health_state = "vault_unavailable"
-            raise VaultUnavailableError("bw_status_invalid_json") from exc
+            raise VaultMalformedResponseError() from None
         if not isinstance(data, dict):
             self._last_health_state = "vault_unavailable"
-            raise VaultUnavailableError("bw_status_invalid_shape")
+            raise VaultMalformedResponseError()
 
         expected_url = _normalize_url(self._config.vault_url)
-        actual_url = _normalize_url(data.get("serverUrl"))
+        server_url = data.get("serverUrl")
+        status = data.get("status")
+        user_email = data.get("userEmail")
+        if (
+            not isinstance(server_url, str)
+            or not isinstance(status, str)
+            or (user_email is not None and not isinstance(user_email, str))
+        ):
+            self._last_health_state = "vault_unavailable"
+            raise VaultMalformedResponseError()
+        actual_url = _normalize_url(server_url)
         if actual_url != expected_url:
             self._last_health_state = "wrong_server"
             raise VaultWrongServerError("wrong_server_url")
 
-        status = data.get("status")
         if status == "unauthenticated":
             self._last_health_state = "unauthenticated"
             raise VaultUnauthenticatedError("unauthenticated")
 
-        user_email = data.get("userEmail")
         if user_email and user_email.lower() != self._config.vault_account.lower():
             self._last_health_state = "wrong_server"
             raise VaultWrongServerError("wrong_account")
@@ -389,7 +435,9 @@ class BitwardenCLIAdapter:
         return data
 
     def _unlock_locked(self, deadline: float) -> str:
-        master = self._master_provider.get_master()
+        master = self._master_provider.get_master(
+            timeout=self._step_timeout(deadline, BW_UNLOCK_TIMEOUT)
+        )
         rc, stdout, _stderr = self._run_bw(
             [
                 "unlock",
@@ -406,15 +454,19 @@ class BitwardenCLIAdapter:
         if rc != 0:
             self._last_health_state = "locked"
             raise VaultLockedError("unlock_failed")
-        lines = [
-            ln.strip()
-            for ln in stdout.decode("utf-8", errors="strict").splitlines()
-            if ln.strip()
-        ]
+        try:
+            unlock_text = stdout.decode("utf-8", errors="strict")
+        except (UnicodeDecodeError, AttributeError):
+            self._last_health_state = "vault_unavailable"
+            raise VaultMalformedResponseError() from None
+        lines = [ln.strip() for ln in unlock_text.splitlines() if ln.strip()]
         session = lines[-1] if lines else ""
         if not session:
             self._last_health_state = "locked"
             raise VaultLockedError("empty_session")
+        if any(not char.isprintable() for char in session):
+            self._last_health_state = "vault_unavailable"
+            raise VaultMalformedResponseError() from None
         self._session = session
         self._unlock_count += 1
         return session
@@ -457,6 +509,7 @@ class BitwardenCLIAdapter:
 
     def _recover_once_locked(self, deadline: float) -> None:
         self._session = None
+        self._index = None
         self._sync_ok = False
         try:
             self._check_status_locked(deadline)
@@ -468,6 +521,15 @@ class BitwardenCLIAdapter:
             )
             raise
 
+    def _index_usable(self) -> bool:
+        ttl = self._config.item_index_ttl_seconds
+        return (
+            ttl > 0
+            and self._index is not None
+            and self._index_built_at is not None
+            and (self._clock.monotonic() - self._index_built_at) < ttl
+        )
+
     def _lookup_field_locked(
         self,
         name: str,
@@ -475,7 +537,41 @@ class BitwardenCLIAdapter:
         *,
         deadline: float,
         max_value_bytes: int,
+        use_index: bool = False,
     ) -> str:
+        if use_index and self._index_usable():
+            assert self._index is not None
+            ids = self._index.get(name, [])
+            if len(ids) != 1:
+                raise _StaleIndex()
+            rc, item_stdout, item_stderr = self._run_bw(
+                ["get", "item", ids[0], "--nointeraction"],
+                timeout=self._step_timeout(deadline, BW_GET_TIMEOUT),
+                session=self._session,
+            )
+            if rc != 0:
+                if _is_session_invalidated_output(item_stderr, item_stdout):
+                    raise VaultLockedError("session_invalidated")
+                raise _StaleIndex()
+            try:
+                item = parse_bw_json(item_stdout, expected_start="{")
+            except Exception as exc:
+                raise VaultUnavailableError("get_item_invalid_json") from exc
+            del item_stdout
+            if (
+                not isinstance(item, dict)
+                or item.get("name") != name
+                or item.get("deletedDate")
+            ):
+                del item
+                raise _StaleIndex()
+            return extract_field_from_item(
+                item,
+                expected_name=name,
+                selector=selector,
+                max_value_bytes=max_value_bytes,
+            )
+
         rc, stdout, stderr = self._run_bw(
             ["list", "items", "--nointeraction"],
             timeout=self._step_timeout(deadline, BW_LIST_TIMEOUT),
@@ -503,6 +599,13 @@ class BitwardenCLIAdapter:
                     index.append((item_id, item_name))
         del raw_items
         del stdout
+
+        if self._config.item_index_ttl_seconds > 0:
+            by_name: dict[str, list[str]] = {}
+            for item_id, item_name in index:
+                by_name.setdefault(item_name, []).append(item_id)
+            self._index = by_name
+            self._index_built_at = self._clock.monotonic()
 
         matches = [item_id for item_id, item_name in index if item_name == name]
         del index
@@ -564,8 +667,25 @@ class BitwardenCLIAdapter:
                 self._sync_locked(deadline)
             return True, "ready"
         except VaultError as exc:
+            grace = self._config.health_slow_sync_grace_seconds
+            last = self._last_sync_completed_at
+            if (
+                grace > 0
+                and getattr(exc, "reason", "") in ("bw_timeout", "read_timeout")
+                and self._session is not None
+                and self._sync_ok
+                and last is not None
+                and (self._clock.monotonic() - last) < grace
+            ):
+                return True, "ready_stale_sync"
             self._last_health_state = exc.health_state
             return False, exc.health_state
+
+    def last_sync_age_seconds(self) -> float | None:
+        last = self._last_sync_completed_at
+        if last is None:
+            return None
+        return max(0.0, self._clock.monotonic() - last)
 
     def check_health(self) -> tuple[bool, str]:
         """Bounded, singleflight health check that never starves in-flight fetches."""
@@ -654,10 +774,15 @@ class BitwardenCLIAdapter:
         timeout_seconds: float,
         max_value_bytes: int,
     ) -> str:
-        deadline = self._clock.monotonic() + timeout_seconds
+        # ``arrival_monotonic`` is the request's absolute start point.  Using
+        # call-time + timeout here would let queue/lock contention extend the
+        # caller's deadline.
+        deadline = arrival_monotonic + timeout_seconds
 
-        with self._op_lock:
-            flock_fd = self._acquire_profile_flock(blocking=True)
+        self._acquire_op_lock_until(deadline)
+        flock_fd: int | None = None
+        try:
+            flock_fd = self._acquire_profile_flock(deadline=deadline)
             try:
                 self._ensure_session_locked(deadline)
                 needs_sync = not (
@@ -665,15 +790,47 @@ class BitwardenCLIAdapter:
                     and self._last_sync_started_at is not None
                     and self._last_sync_started_at >= arrival_monotonic
                 )
+                max_age = self._config.fetch_sync_max_age_seconds
+                if (
+                    needs_sync
+                    and max_age > 0
+                    and self._sync_ok
+                    and self._last_sync_completed_at is not None
+                    and (self._clock.monotonic() - self._last_sync_completed_at) < max_age
+                ):
+                    needs_sync = False  # reuse a recent successful sync (opt-in)
+                    skipped_sync = True
+                else:
+                    skipped_sync = False
                 try:
                     if needs_sync:
                         self._sync_locked(deadline)
-                    return self._lookup_field_locked(
-                        name,
-                        selector,
-                        deadline=deadline,
-                        max_value_bytes=max_value_bytes,
-                    )
+                    try:
+                        return self._lookup_field_locked(
+                            name,
+                            selector,
+                            deadline=deadline,
+                            max_value_bytes=max_value_bytes,
+                            use_index=True,
+                        )
+                    except _StaleIndex:
+                        retry = True
+                    except ItemNotFoundError:
+                        # Only retry when this answer came from reused state.
+                        retry = skipped_sync
+                        if not retry:
+                            raise
+                    if retry:
+                        self._index = None
+                        if skipped_sync:
+                            self._sync_locked(deadline)
+                        return self._lookup_field_locked(
+                            name,
+                            selector,
+                            deadline=deadline,
+                            max_value_bytes=max_value_bytes,
+                        )
+                    raise AssertionError("unreachable")
                 except VaultLockedError:
                     # Single serialized recovery under the same lock, then sync + lookup.
                     self._recover_once_locked(deadline)
@@ -686,10 +843,53 @@ class BitwardenCLIAdapter:
                     )
             finally:
                 self._invalidate_health_cache()
+                assert flock_fd is not None
                 self._release_profile_flock(flock_fd)
+        finally:
+            self._op_lock.release()
+
+    def start_background_sync(self) -> None:
+        """Opt-in warmer: keep the last successful sync younger than fetch_sync_max_age_seconds.
+
+        Never unlocks by itself (no master use): it only syncs an already-unlocked session.
+        A failed sync clears _sync_ok, so the next fetch syncs itself and fails closed.
+        """
+        interval = self._config.background_sync_interval_seconds
+        if interval <= 0 or self._bg_thread is not None:
+            return
+
+        def loop() -> None:
+            while not self._bg_stop.wait(interval):
+                if not self._op_lock.acquire(timeout=1.0):
+                    continue  # a fetch is running; it syncs if it needs to
+                try:
+                    if self._session is None:
+                        continue
+                    last = self._last_sync_completed_at
+                    if last is not None and (self._clock.monotonic() - last) < interval * 0.5:
+                        continue
+                    try:
+                        flock_fd = self._acquire_profile_flock(blocking=False)
+                    except BlockingIOError:
+                        continue
+                    try:
+                        self._sync_locked(self._clock.monotonic() + BW_SYNC_TIMEOUT)
+                        self.background_sync_count += 1
+                    except Exception:
+                        self._sync_ok = False
+                        self.background_sync_failures += 1
+                    finally:
+                        self._invalidate_health_cache()
+                        self._release_profile_flock(flock_fd)
+                finally:
+                    self._op_lock.release()
+
+        self._bg_thread = threading.Thread(target=loop, name="garak-bg-sync", daemon=True)
+        self._bg_thread.start()
 
     def lock_on_shutdown(self) -> None:
         """Orderly stop: lock the private profile and discard BW_SESSION (never logout)."""
+        self._bg_stop.set()
         with self._op_lock:
             flock_fd = self._acquire_profile_flock()
             try:
@@ -745,7 +945,7 @@ class FakeVaultAdapter:
         health_check_timeout_seconds: float = 10.0,
         health_cache_ttl_seconds: float = 5.0,
     ) -> None:
-        self._master_provider = master_provider
+        self._master_provider = BoundedMasterProvider(master_provider)
         self.expected_master = expected_master
         self.vault_url = vault_url
         self.actual_server_url = actual_server_url
@@ -841,9 +1041,17 @@ class FakeVaultAdapter:
             self._last_health_state = "wrong_server"
             raise VaultWrongServerError("wrong_account")
 
-    def _unlock_locked(self) -> None:
-        master = self._master_provider.get_master()
+    def _unlock_locked(self, deadline: float | None = None) -> None:
+        timeout: float | None = None
+        if deadline is not None:
+            timeout = deadline - self._clock.monotonic()
+            if timeout <= 0:
+                raise VaultUnavailableError("read_timeout")
+        master = self._master_provider.get_master(timeout=timeout)
         if self.unlock_delay_seconds > 0:
+            if timeout is not None and self.unlock_delay_seconds > timeout:
+                time.sleep(timeout)
+                raise VaultUnavailableError("unlock_timeout")
             time.sleep(self.unlock_delay_seconds)
         if master != self.expected_master:
             self._last_health_state = "locked"
@@ -852,14 +1060,14 @@ class FakeVaultAdapter:
         self._session_invalidated = False
         self.unlock_count += 1
 
-    def _ensure_session_locked(self) -> None:
+    def _ensure_session_locked(self, deadline: float | None = None) -> None:
         now = self._clock.monotonic()
         if now < self._recovery_backoff_until:
             raise VaultLockedError("recovery_backoff")
         if self._session is not None:
             return
         self._check_profile_locked()
-        self._unlock_locked()
+        self._unlock_locked(deadline)
 
     def _sync_locked(self, timeout: float) -> None:
         sync_started = self._clock.monotonic()
@@ -883,12 +1091,12 @@ class FakeVaultAdapter:
         self._sync_ok = True
         self._last_health_state = "ready"
 
-    def _recover_once_locked(self) -> None:
+    def _recover_once_locked(self, deadline: float | None = None) -> None:
         self._session = None
         self._sync_ok = False
         try:
             self._check_profile_locked()
-            self._unlock_locked()
+            self._unlock_locked(deadline)
             self.unlock_recovery_count += 1
         except VaultError:
             self._recovery_backoff_until = (
@@ -1003,12 +1211,17 @@ class FakeVaultAdapter:
                     else:
                         self.health_probe_count += 1
                         try:
-                            self._ensure_session_locked()
+                            health_deadline = now + self._health_check_timeout
+                            self._ensure_session_locked(health_deadline)
                             try:
-                                self._sync_locked(timeout=self._health_check_timeout)
+                                self._sync_locked(
+                                    timeout=health_deadline - self._clock.monotonic()
+                                )
                             except VaultLockedError:
-                                self._recover_once_locked()
-                                self._sync_locked(timeout=self._health_check_timeout)
+                                self._recover_once_locked(health_deadline)
+                                self._sync_locked(
+                                    timeout=health_deadline - self._clock.monotonic()
+                                )
                             result = (True, "ready")
                         except VaultError as exc:
                             self._last_health_state = exc.health_state
@@ -1032,7 +1245,9 @@ class FakeVaultAdapter:
         timeout_seconds: float,
         max_value_bytes: int,
     ) -> str:
-        deadline = self._clock.monotonic() + timeout_seconds
+        # Preserve the caller's absolute request deadline across queue and
+        # lock waits; do not restart the budget when the worker begins.
+        deadline = arrival_monotonic + timeout_seconds
 
         def remaining() -> float:
             rem = deadline - self._clock.monotonic()
@@ -1040,9 +1255,17 @@ class FakeVaultAdapter:
                 raise VaultUnavailableError("read_timeout")
             return rem
 
-        with self._op_lock:
+        initial_remaining = deadline - self._clock.monotonic()
+        if initial_remaining <= 0:
+            raise VaultUnavailableError("read_timeout")
+        wall_deadline = time.monotonic() + initial_remaining
+        while not self._op_lock.acquire(blocking=False):
+            if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
+                raise VaultUnavailableError("read_timeout")
+            time.sleep(min(LOCK_WAIT_SECONDS, max(0.0, wall_deadline - time.monotonic())))
+        try:
             try:
-                self._ensure_session_locked()
+                self._ensure_session_locked(deadline)
                 needs_sync = not (
                     self._sync_ok
                     and self._last_sync_started_at is not None
@@ -1058,7 +1281,7 @@ class FakeVaultAdapter:
                         max_value_bytes=max_value_bytes,
                     )
                 except VaultLockedError:
-                    self._recover_once_locked()
+                    self._recover_once_locked(deadline)
                     self._sync_locked(remaining())
                     return self._lookup_locked(
                         name,
@@ -1070,6 +1293,8 @@ class FakeVaultAdapter:
                 with self._health_sf_lock:
                     self._health_cached_result = None
                     self._health_cached_at = None
+        finally:
+            self._op_lock.release()
 
     def lock_on_shutdown(self) -> None:
         with self._op_lock:

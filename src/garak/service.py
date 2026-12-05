@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
+import re
 import secrets
 import shutil
 import threading
+import time
+from contextlib import contextmanager
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from garak import __version__
@@ -25,8 +29,10 @@ from garak.errors import (
     StateUnavailableError,
     UnsupportedValueError,
     VaultError,
+    VaultUnavailableError,
 )
 from garak.keystore import KeyStore
+from garak.labels import sanitize_label, valid_agent_id
 from garak.ratelimit import SlidingWindowRateLimiter
 from garak.vault import FieldSelector, VaultAdapter
 
@@ -37,6 +43,66 @@ def _utc_iso(clock: Clock) -> str:
 
 def _new_request_id() -> str:
     return f"req_{secrets.token_hex(12)}"
+
+
+_LIFECYCLE_KINDS = frozenset(
+    {
+        "broker_start",
+        "broker_stop",
+        "health_transition",
+        "key_issued",
+        "key_revoked",
+        "key_rotated",
+    }
+)
+
+ADMIN_KEY_PAGE_MAX_ROWS = 256
+ADMIN_KEY_LIST_FETCH_BATCH = 16
+ADMIN_KEY_LIST_MAX_BYTES = 1_048_576
+_HANDOFF_ID_RE = re.compile(r"create:op_[0-9a-f]{32}\Z")
+_KEY_ID_RE = re.compile(r"^gk_[0-9a-f]{16}$")
+
+
+def _admin_key_list_empty_envelope_size(
+    data: dict[str, Any],
+    *,
+    cursor_offset: int | None = None,
+    cursor_count: int = 0,
+) -> int:
+    """Return the encoded size with the keys array empty but fully framed."""
+    candidate = dict(data)
+    candidate["keys"] = []
+    if cursor_offset is not None:
+        candidate["truncated"] = True
+        candidate["next_offset"] = cursor_offset + cursor_count
+    return len(
+        (
+            json.dumps(
+                {"ok": True, "data": candidate},
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            + "\n"
+        ).encode("utf-8")
+    )
+
+
+class AdminRequestAbort(RuntimeError):
+    """A local admin request could not reach its durable commit point."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+class AdminRequestTimeout(AdminRequestAbort):
+    def __init__(self) -> None:
+        super().__init__("request_timeout")
+
+
+class AdminPeerError(AdminRequestAbort):
+    def __init__(self) -> None:
+        super().__init__("peer_error")
 
 
 def _no_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -177,6 +243,9 @@ class GarakService:
         self.keystore = keystore
         self.audit = audit
         self.alerts = alerts
+        set_registration_checker = getattr(self.alerts, "set_registration_checker", None)
+        if callable(set_registration_checker):
+            set_registration_checker(self.keystore.resolve_alert_identity)
         self.clock = clock or SystemClock()
         self.rate_limiter = rate_limiter or SlidingWindowRateLimiter(
             max_requests=config.rate_limit_max_requests,
@@ -200,10 +269,48 @@ class GarakService:
         self._fetch_latencies_ms: list[float] = []
         self._bound_listeners: list[str] = []
 
+        # Autonomous health incident monitor. The daemon starts it after its
+        # listeners are live; direct service users can call start_health_monitor.
+        self._health_monitor_stop = threading.Event()
+        self._health_monitor_thread: threading.Thread | None = None
+        self._health_incident_lock = threading.Lock()
+        self._health_incident_started: float | None = None
+        self._health_incident_id: str | None = None
+        self._health_incident_alerted = False
+        self._health_incident_restored = False
+        # Lifecycle records are separate from the alert incident state.  The
+        # observed state is advanced only after the transition audit is durable,
+        # so a temporary audit outage cannot silently lose a transition.
+        self._health_observed_state: str | None = None
+        # Last completed health observation for bounded admin/status workers.
+        # Reading this snapshot never starts a vault probe or flushes storage.
+        self._health_snapshot_lock = threading.Lock()
+        self._health_snapshot: tuple[int, str] = (503, "starting")
+        self._lifecycle_lock = threading.Lock()
+        self._broker_started = False
+        self._broker_stop_recorded = False
+
         # Startup: flush any pending admin audit events and rebuild 60s alert windows.
         self._startup_recover()
 
     def _startup_recover(self) -> None:
+        incident = self.alerts.get_open_incident()
+        if incident is not None:
+            incident_id = incident.get("incident_id")
+            first_seen = incident.get("first_seen_at")
+            try:
+                parsed = datetime.fromisoformat(str(first_seen).replace("Z", "+00:00"))
+                age = max(0.0, (self.clock.utc_now() - parsed).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                age = 0.0
+            if isinstance(incident_id, str) and incident_id:
+                self._health_incident_id = incident_id
+                self._health_incident_started = self.clock.monotonic() - age
+                self._health_incident_alerted = bool(incident.get("alerted", False))
+                # An unalerted persisted incident is only a grace-window
+                # marker.  Healthy restart closes it directly; it must not
+                # synthesize a recovery alert that has no outage parent.
+                self._health_incident_restored = bool(incident.get("alerted", False))
         if self.audit.is_healthy:
             if self.keystore.is_healthy:
                 try:
@@ -223,16 +330,231 @@ class GarakService:
         self._bound_listeners = [f"{h}:{p}" for h, p in listeners]
 
     def stop_admissions(self) -> None:
+        # Coordinate with health transition writes so an in-flight probe cannot
+        # append lifecycle evidence after orderly shutdown has begun.
+        with self._health_incident_lock:
+            self._accepting = False
         with self._queue_cond:
             self._accepting = False
 
     def shutdown(self) -> None:
         """Orderly shutdown: stop admissions, wait for active worker, lock vault, close stores."""
         self.stop_admissions()
+        self.stop_health_monitor(
+            timeout=max(2.0, float(self.config.health_check_timeout_seconds) + 1.0)
+        )
         with self._worker_lock:
             self.vault.lock_on_shutdown()
+        # The profile is locked before the orderly stop event is appended, and
+        # the audit handle remains open until that attempt completes.
+        self.record_broker_stop()
+        self.alerts.shutdown()
         self.audit.close()
         self.keystore.close()
+
+    def _acquire_lock_until(self, lock: threading.Lock, deadline: float) -> None:
+        """Acquire a request-path lock without extending its deadline."""
+        remaining = deadline - self.clock.monotonic()
+        if remaining <= 0:
+            raise VaultUnavailableError("read_timeout")
+        wall_deadline = time.monotonic() + remaining
+        while not lock.acquire(blocking=False):
+            if self.clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
+                raise VaultUnavailableError("read_timeout")
+            time.sleep(
+                min(
+                    0.01,
+                    max(0.0, wall_deadline - time.monotonic()),
+                    max(0.0, deadline - self.clock.monotonic()),
+                )
+            )
+        if self.clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
+            lock.release()
+            raise VaultUnavailableError("read_timeout")
+
+    @contextmanager
+    def _lock_until(self, lock: threading.Lock, deadline: float):
+        self._acquire_lock_until(lock, deadline)
+        try:
+            yield
+        finally:
+            lock.release()
+
+    @staticmethod
+    @contextmanager
+    def _held_lock(lock: threading.Lock):
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _health_poll_interval(self) -> float:
+        # Keep the idle probe bounded without adding another public tuning knob.
+        # Ten observations across the grace window gives prompt transitions;
+        # the 30s cap avoids needless upstream work for the default 5-minute grace.
+        return max(0.1, min(30.0, self.config.health_not_ready_seconds / 10.0))
+
+    def _new_health_incident_id(self) -> str:
+        """Generate the canonical incident identifier at the health source."""
+        generator = getattr(self.alerts, "new_incident_id", None)
+        if callable(generator):
+            value = generator()
+            if isinstance(value, str) and value.startswith("inc_"):
+                return value
+        return f"inc_{secrets.token_hex(8)}"
+
+    def get_health_snapshot(self) -> tuple[int, str]:
+        """Return the last completed health result without doing I/O.
+
+        The admin worker uses this bounded cache while an autonomous monitor
+        performs the actual health poll.  A tuple keeps the interface small and
+        preserves the same status/state pair used by ``poll_health_once``.
+        """
+        with self._health_snapshot_lock:
+            return self._health_snapshot
+
+    def _set_health_snapshot(self, status_code: int, state: str) -> None:
+        with self._health_snapshot_lock:
+            self._health_snapshot = (status_code, state)
+
+    def _record_unexpected_health_fault(self) -> None:
+        """Persist a stable monitor fault after an unexpected poll exception."""
+        status_code, state = 503, "health_monitor_fault"
+        self._set_health_snapshot(status_code, state)
+        try:
+            self._record_health_transition(status_code, state)
+        except Exception:
+            # The next monitor iteration retries the durable transition after
+            # an audit outage; never let the monitor thread die on this path.
+            pass
+
+    def start_health_monitor(self) -> None:
+        with self._health_incident_lock:
+            if self._health_monitor_thread is not None and self._health_monitor_thread.is_alive():
+                return
+            self._health_monitor_stop.clear()
+            self._health_monitor_thread = threading.Thread(
+                target=self._health_monitor_loop,
+                name="garak-health-monitor",
+                daemon=True,
+            )
+            self._health_monitor_thread.start()
+
+    def stop_health_monitor(self, *, timeout: float = 2.0) -> None:
+        self._health_monitor_stop.set()
+        thread = self._health_monitor_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=max(0.0, timeout))
+        self._health_monitor_thread = None
+
+    def _health_monitor_loop(self) -> None:
+        # Immediate first poll is important when the daemon is idle after a
+        # restart; subsequent waits are bounded and interruptible on shutdown.
+        while True:
+            try:
+                self.poll_health_once()
+            except Exception:
+                # Monitoring must remain alive if an unexpected dependency or
+                # storage failure escapes one poll. Preserve a fixed, durable
+                # not-ready state instead of silently losing repeated faults.
+                self._record_unexpected_health_fault()
+            if self._health_monitor_stop.wait(self._health_poll_interval()):
+                return
+
+    def poll_health_once(self) -> tuple[int, str]:
+        """Run one health probe and advance the monotonic incident state."""
+        try:
+            status_code, state = self.evaluate_health_state()
+        except Exception:
+            # Vault adapters normally convert dependency failures to a stable
+            # state. Keep the service contract fail-closed if an unexpected
+            # implementation/storage fault escapes that boundary.
+            status_code, state = 503, "health_monitor_fault"
+        now = self.clock.monotonic()
+        if state == "shutting_down":
+            self._set_health_snapshot(status_code, state)
+            return status_code, state
+
+        with self._health_incident_lock:
+            if not self._accepting:
+                self._set_health_snapshot(503, "shutting_down")
+                return 503, "shutting_down"
+
+        # Health lifecycle evidence is immediate and independent of the alert
+        # grace window.  If the write itself fails, report the broker as
+        # audit-unavailable rather than presenting a readiness result without
+        # its required durable transition record.
+        if not self._record_health_transition(status_code, state):
+            # This observation itself cannot be persisted while the audit store
+            # is unavailable. Keep it in memory so the first durable recovery
+            # transition truthfully identifies audit_unavailable as its prior
+            # state rather than pretending the last healthy state persisted.
+            with self._health_incident_lock:
+                self._health_observed_state = "audit_unavailable"
+            status_code, state = 503, "audit_unavailable"
+
+        with self._health_incident_lock:
+            if not self._accepting:
+                return 503, "shutting_down"
+            if status_code == 200:
+                if self._health_incident_started is not None:
+                    duration = max(0.0, now - self._health_incident_started)
+                    incident_id = self._health_incident_id or self._new_health_incident_id()
+                    should_emit_recovery = self._health_incident_alerted
+                    if should_emit_recovery:
+                        if not self._safe_alert(
+                            self.alerts.record_health_recovered,
+                            health_state=state,
+                            downtime_seconds=duration,
+                            incident_id=incident_id,
+                        ):
+                            self._set_health_snapshot(status_code, state)
+                            return status_code, state
+                    if not should_emit_recovery and not self._safe_alert(
+                        self.alerts.clear_open_incident
+                    ):
+                        self._set_health_snapshot(status_code, state)
+                        return status_code, state
+                    self._health_incident_started = None
+                    self._health_incident_id = None
+                    self._health_incident_alerted = False
+                    self._health_incident_restored = False
+                self._set_health_snapshot(status_code, state)
+                return status_code, state
+
+            if self._health_incident_started is None:
+                self._health_incident_started = now
+                self._health_incident_id = self._new_health_incident_id()
+                self._health_incident_alerted = False
+                self._health_incident_restored = False
+                self._safe_alert(
+                    self.alerts.persist_open_incident,
+                    incident_id=self._health_incident_id,
+                    first_seen_at=_utc_iso(self.clock),
+                    alerted=False,
+                )
+            duration = max(0.0, now - self._health_incident_started)
+            if (
+                not self._health_incident_alerted
+                and duration >= self.config.health_not_ready_seconds
+            ):
+                if self.alerts.get_open_incident() is None and not self._safe_alert(
+                    self.alerts.persist_open_incident,
+                    incident_id=self._health_incident_id or self._new_health_incident_id(),
+                    first_seen_at=_utc_iso(self.clock),
+                    alerted=False,
+                ):
+                    emitted = False
+                else:
+                    emitted = self._safe_alert(
+                        self.alerts.record_health_not_ready,
+                        health_state=state,
+                        downtime_seconds=duration,
+                        incident_id=self._health_incident_id or self._new_health_incident_id(),
+                    )
+                self._health_incident_alerted = emitted
+        self._set_health_snapshot(status_code, state)
+        return status_code, state
 
     def _record_metric(self, http_status: int, reason: str, latency_ms: float | None = None) -> None:
         with self._metrics_lock:
@@ -250,12 +572,116 @@ class GarakService:
         except AuditUnavailableError:
             return False
 
-    def _safe_alert(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+    def _write_lifecycle_event(
+        self,
+        *,
+        kind: str,
+        operation: str,
+        reason: str,
+        result: str = "ok",
+        http_status: int | None = None,
+        request_id: str | None = None,
+        peer_ip: str | None = None,
+        peer_uid: int | None = None,
+        agent_id: str | None = None,
+        agent_name: str | None = None,
+        key_id: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Write a lifecycle record through the same durable audit writer.
+
+        Existing audit operation/reason fields remain unchanged.  Lifecycle
+        consumers select these records by the additive ``kind`` field.
+        """
+        if kind not in _LIFECYCLE_KINDS:
+            raise ValueError(f"unsupported_lifecycle_kind:{kind}")
+        event_extra = {"kind": kind}
+        if extra:
+            event_extra.update(extra)
+        self.audit.write(
+            self._base_audit(
+                request_id=request_id,
+                operation=operation,
+                result=result,
+                reason=reason,
+                http_status=http_status,
+                peer_ip=peer_ip,
+                peer_uid=peer_uid,
+                agent_id=agent_id,
+                agent_name=agent_name,
+                key_id=key_id,
+                extra=event_extra,
+            )
+        )
+
+    def record_broker_start(self) -> bool:
+        """Best-effort record a start after all required listeners are live."""
+        with self._lifecycle_lock:
+            if self._broker_started:
+                return False
+            # The HTTP/admin listeners are already live when this is called.
+            # Preserve degraded-start behavior if the audit store is in an
+            # outage; the audit recovery gap remains the durable evidence.
+            self._broker_started = True
+            self._broker_stop_recorded = False
+            if not self.audit.probe_and_recover():
+                return False
+            try:
+                self._write_lifecycle_event(
+                    kind="broker_start",
+                    operation="lifecycle",
+                    reason="broker_started",
+                )
+            except AuditUnavailableError:
+                return False
+            return True
+
+    def record_broker_stop(self) -> bool:
+        """Durably record an orderly stop while the audit handle is still open."""
+        with self._lifecycle_lock:
+            if not self._broker_started or self._broker_stop_recorded:
+                return False
+            try:
+                self._write_lifecycle_event(
+                    kind="broker_stop",
+                    operation="lifecycle",
+                    reason="orderly_shutdown",
+                )
+            except AuditUnavailableError:
+                # Shutdown must still close the profile and stores; the missing
+                # record is represented by the audit outage/recovery machinery.
+                return False
+            self._broker_stop_recorded = True
+            return True
+
+    def _record_health_transition(self, status_code: int, state: str) -> bool:
+        """Record initial and changed observed health states exactly once each."""
+        with self._health_incident_lock:
+            if not self._accepting:
+                return True
+            previous = self._health_observed_state
+            if previous == state:
+                return True
+            try:
+                self._write_lifecycle_event(
+                    kind="health_transition",
+                    operation="health",
+                    result="ok" if status_code == 200 else "error",
+                    reason=state,
+                    http_status=status_code,
+                    extra={"previous_state": previous, "state": state},
+                )
+            except AuditUnavailableError:
+                return False
+            self._health_observed_state = state
+            return True
+
+    def _safe_alert(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> bool:
         """Isolate alert storage I/O failures so HTTP JSON contracts never break."""
         try:
-            fn(*args, **kwargs)
+            return fn(*args, **kwargs) is not None
         except Exception:
-            pass
+            return False
 
     def _base_audit(
         self,
@@ -274,12 +700,19 @@ class GarakService:
         item_name_digest: str | None = None,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        # Audit rows are a public projection of private key state. Keep exact
+        # identity comparison in the keystore, but never copy a malformed or
+        # credential-shaped legacy label into durable audit history. The fixed
+        # marker is written only at this validated-record boundary; reports use
+        # it as provenance instead of trusting syntax from old rows.
+        safe_agent_id = agent_id if valid_agent_id(agent_id) else None
+        safe_agent_name = sanitize_label(agent_name) if isinstance(agent_name, str) else None
         rec: dict[str, Any] = {
             "ts": _utc_iso(self.clock),
             "request_id": request_id,
             "operation": operation,
-            "agent_id": agent_id,
-            "agent_name": agent_name,
+            "agent_id": safe_agent_id,
+            "agent_name": safe_agent_name,
             "key_id": key_id,
             "item_name": item_name,
             "item_name_digest": item_name_digest,
@@ -289,6 +722,8 @@ class GarakService:
             "reason": reason,
             "http_status": http_status,
         }
+        if safe_agent_id is not None and isinstance(key_id, str) and _KEY_ID_RE.fullmatch(key_id):
+            rec["agent_id_provenance"] = "validated_record"
         if extra:
             rec.update(extra)
         return rec
@@ -374,10 +809,26 @@ class GarakService:
         except AuditUnavailableError:
             return 503, "audit_unavailable"
 
-        vault_ok, vault_state = self.vault.check_health()
+        try:
+            vault_ok, vault_state = self.vault.check_health()
+        except OSError:
+            # A profile-lock/open failure is a dependency outage, not a
+            # monitor-thread failure. Keep the daemon alive and fail closed.
+            vault_ok, vault_state = False, "vault_unavailable"
         if not vault_ok:
             return 503, vault_state
+        if vault_state == "ready_stale_sync":
+            return 200, "ready_stale_sync"
         return 200, "ready"
+
+    def _health_body(self, state: str, request_id: str) -> dict:
+        body: dict = {"state": state, "request_id": request_id}
+        if state == "ready_stale_sync":
+            age_fn = getattr(self.vault, "last_sync_age_seconds", None)
+            age = age_fn() if callable(age_fn) else None
+            if age is not None:
+                body["last_sync_age_seconds"] = int(age)
+        return body
 
     def handle_health(self, peer_ip: str) -> HttpResponse:
         request_id = _new_request_id()
@@ -385,7 +836,7 @@ class GarakService:
         if denied is not None:
             return denied
 
-        status_code, state = self.evaluate_health_state()
+        status_code, state = self.poll_health_once()
         self._safe_audit(
             self._base_audit(
                 request_id=request_id,
@@ -399,7 +850,7 @@ class GarakService:
         self._record_metric(status_code, state)
         return HttpResponse(
             status=status_code,
-            body={"state": state, "request_id": request_id},
+            body=self._health_body(state, request_id),
             headers={"Cache-Control": "no-store"},
         )
 
@@ -414,6 +865,7 @@ class GarakService:
     ) -> HttpResponse:
         request_id = _new_request_id()
         arrival = self.clock.monotonic()
+        deadline = arrival + self.config.read_timeout_seconds
 
         # 1. Peer policy check (before credentials or input parsing).
         denied = self.check_peer_allowed(peer_ip, request_id)
@@ -656,7 +1108,6 @@ class GarakService:
 
             self._queued_reads += 1
             try:
-                deadline = arrival + self.config.read_timeout_seconds
                 while self._worker_busy:
                     if cancel_event is not None and cancel_event.is_set():
                         self._safe_audit(
@@ -737,12 +1188,15 @@ class GarakService:
                 self._record_metric(503, "read_timeout")
                 return self._error_response(503, "unavailable", request_id)
 
-            with self._worker_lock:
+            with self._lock_until(self._worker_lock, deadline):
                 value = self.vault.fetch_field(
                     item_name,
                     selector,
                     arrival_monotonic=arrival,
-                    timeout_seconds=rem,
+                    # Vault adapters derive the absolute deadline from the
+                    # original arrival timestamp; passing the full request
+                    # budget avoids shortening it by queue wait time.
+                    timeout_seconds=self.config.read_timeout_seconds,
                     max_value_bytes=self.config.max_value_bytes,
                 )
         except ItemNotFoundError as exc:
@@ -847,7 +1301,12 @@ class GarakService:
             return self._error_response(503, "unavailable", request_id)
 
         # 9. Final release check + durable audit-before-release serialized against revocation.
-        with self._release_lock:
+        try:
+            self._acquire_lock_until(self._release_lock, deadline)
+        except VaultUnavailableError:
+            self._record_metric(503, "read_timeout")
+            return self._error_response(503, "unavailable", request_id)
+        with self._held_lock(self._release_lock):
             try:
                 latest_rec = self.keystore.get_key(rec.key_id)
             except StateUnavailableError:
@@ -957,32 +1416,172 @@ class GarakService:
 
     # --- Local Unix Admin Operations ---
 
+    @staticmethod
+    def _admin_before_commit(request_context: Any | None) -> None:
+        """Run the socket-owned deadline/liveness guard at the commit boundary."""
+        if request_context is None:
+            return
+        guard = getattr(request_context, "before_commit", None)
+        if not callable(guard):
+            return
+        result = guard()
+        if result is False:
+            raise AdminRequestTimeout()
+
+    def _admin_revoke_undelivered_key_locked(
+        self,
+        *,
+        key_id: str,
+        peer_uid: int,
+        request_id: str | None,
+    ) -> bool:
+        """Compensate a committed key whose one-time token could not be delivered.
+
+        The tombstone and its pending audit row are committed before attempting
+        the audit write.  If the audit store is unavailable, startup/health
+        recovery replays the same fixed operation without exposing key material.
+        The caller already owns ``_release_lock``; no request liveness guard is
+        used for this compensation path.
+        """
+        current = self.keystore.get_key(key_id)
+        if current is None or current.is_revoked:
+            return current is not None
+        pending_handoff = self.keystore.get_pending_key_handoff(key_id)
+        now_iso = _utc_iso(self.clock)
+        record, already_revoked, op_id, has_pending = self.keystore.commit_revocation(
+            key_id,
+            revoked_at_iso=now_iso,
+            peer_uid=peer_uid,
+            lifecycle_kind="key_undelivered_revoked",
+        )
+        if pending_handoff is not None:
+            # The response was not delivered.  Mark the request terminal and
+            # remove the issuance replay marker before attempting fallible
+            # compensation auditing.
+            self.keystore.clear_pending_admin_event(pending_handoff["op_id"])
+            self.keystore.set_key_operation_status(
+                pending_handoff["op_id"], "compensated", _utc_iso(self.clock)
+            )
+        extra = {
+            "kind": "key_revoked",
+            "op_id": op_id,
+            "already_revoked": already_revoked,
+            "undelivered": True,
+        }
+        self.audit.write(
+            self._base_audit(
+                request_id=request_id,
+                operation="admin_key_undelivered_revoked",
+                result="ok",
+                reason="key_undelivered_revoked",
+                http_status=None,
+                peer_uid=peer_uid,
+                agent_id=record.agent_id,
+                agent_name=record.agent_name,
+                key_id=record.key_id,
+                extra=extra,
+            )
+        )
+        if has_pending:
+            self.keystore.clear_pending_admin_event(op_id)
+        return True
+
+    def compensate_undelivered_key(
+        self, *, key_id: str, peer_uid: int, request_id: str | None = None
+    ) -> bool:
+        """Public socket handoff hook for rollback after a failed response write."""
+        with self._release_lock:
+            return self._admin_revoke_undelivered_key_locked(
+                key_id=key_id,
+                peer_uid=peer_uid,
+                request_id=request_id,
+            )
+
     def flush_pending_admin_events(self) -> int:
         """Complete any pending admin audit events durably after a prior audit outage."""
-        if not self.keystore.is_healthy:
-            return 0
-        pending = self.keystore.list_pending_admin_events()
-        flushed = 0
-        for ev in pending:
-            op_id = ev["op_id"]
-            payload = ev["payload"]
-            self.audit.write(
-                self._base_audit(
-                    request_id=None,
-                    operation=f"admin_{ev['event_type']}",
-                    result="ok",
-                    reason="recovered_pending_admin_event",
-                    http_status=None,
-                    peer_uid=payload.get("peer_uid"),
-                    agent_id=payload.get("agent_id"),
-                    agent_name=payload.get("agent_name"),
-                    key_id=payload.get("key_id"),
-                    extra={"op_id": op_id},
+        with self._release_lock:
+            if not self.keystore.is_healthy:
+                return 0
+            if not self.audit.probe_and_recover():
+                return 0
+            pending = self.keystore.list_pending_admin_events()
+            flushed = 0
+            for ev in pending:
+                op_id = ev["op_id"]
+                payload = ev["payload"]
+                extra: dict[str, Any] = {"op_id": op_id}
+                # Only new pending rows carry lifecycle_kind.  Older rows are
+                # replayed with their historical admin operation and never gain a
+                # newly inferred lifecycle assertion during recovery.
+                lifecycle_kind = payload.get("lifecycle_kind")
+                retain_handoff = (
+                    ev["event_type"] == "key_create"
+                    and bool(payload.get("handoff_pending"))
                 )
-            )
-            self.keystore.clear_pending_admin_event(op_id)
-            flushed += 1
-        return flushed
+                if (
+                    ev["event_type"] == "key_create"
+                    and lifecycle_kind == "key_issued"
+                    and not payload.get("handoff_pending")
+                ):
+                    extra["kind"] = lifecycle_kind
+                elif (
+                    ev["event_type"] == "key_create"
+                    and payload.get("handoff_pending")
+                    and payload.get("audit_committed")
+                ):
+                    # The issuance audit already committed; retain the row as
+                    # the protected-FD handoff receipt until the client acks it.
+                    continue
+                elif ev["event_type"] == "key_revoke" and lifecycle_kind == "key_revoked":
+                    extra["kind"] = lifecycle_kind
+                elif (
+                    ev["event_type"] == "key_revoke"
+                    and lifecycle_kind == "key_undelivered_revoked"
+                ):
+                    extra.update({"kind": "key_revoked", "undelivered": True})
+                replacement_key_id = payload.get("replacement_key_id")
+                if lifecycle_kind == "key_rotated" and isinstance(
+                    replacement_key_id, str
+                ):
+                    extra["old_key_id"] = payload.get("key_id")
+                    extra["replacement_key_id"] = replacement_key_id
+                    extra["kind"] = lifecycle_kind
+                is_undelivered = lifecycle_kind == "key_undelivered_revoked"
+                self.audit.write(
+                    self._base_audit(
+                        request_id=None,
+                        operation=(
+                            "admin_key_undelivered_revoked"
+                            if is_undelivered
+                            else f"admin_{ev['event_type']}"
+                        ),
+                        result="ok",
+                        reason=(
+                            "key_undelivered_revoked"
+                            if is_undelivered
+                            else "recovered_pending_admin_event"
+                        ),
+                        http_status=None,
+                        peer_uid=payload.get("peer_uid"),
+                        agent_id=payload.get("agent_id"),
+                        agent_name=payload.get("agent_name"),
+                        key_id=payload.get("key_id"),
+                        extra=extra,
+                    )
+                )
+                if retain_handoff:
+                    replay_payload = dict(payload)
+                    replay_payload["audit_committed"] = True
+                    self.keystore.record_pending_admin_event(
+                        op_id=op_id,
+                        event_type="key_create",
+                        payload=replay_payload,
+                        created_at_iso=ev["created_at"],
+                    )
+                else:
+                    self.keystore.clear_pending_admin_event(op_id)
+                flushed += 1
+            return flushed
 
     def admin_create_key(
         self,
@@ -991,57 +1590,390 @@ class GarakService:
         agent_name: str,
         scopes: list[str],
         peer_uid: int,
+        request_context: Any | None = None,
+        operation_id: str | None = None,
+        handoff_required: bool = False,
     ) -> dict[str, Any]:
         request_id = _new_request_id()
         now_iso = _utc_iso(self.clock)
-        if not self.audit.probe_and_recover():
-            raise AuditUnavailableError("audit_unavailable")
-
+        if operation_id is not None:
+            if not isinstance(operation_id, str) or not operation_id:
+                raise ValueError("invalid_operation_id")
+            # Idempotency labels are caller input, but the durable operation
+            # and handoff identifiers are always fixed opaque values.
+            operation_id = "op_" + hashlib.sha256(
+                operation_id.encode("utf-8")
+            ).hexdigest()[:32]
+        record = None
+        op_id: str | None = None
         with self._release_lock:
-            record, raw_token = self.keystore.create_key(
-                agent_id=agent_id,
-                agent_name=agent_name,
-                scopes=scopes,
-                created_at_iso=now_iso,
-            )
-            op_id = f"create:{record.key_id}"
-            self.keystore.record_pending_admin_event(
-                op_id=op_id,
-                event_type="key_create",
-                payload={
-                    "op_id": op_id,
-                    "key_id": record.key_id,
-                    "agent_id": record.agent_id,
-                    "agent_name": record.agent_name,
-                    "peer_uid": peer_uid,
-                },
-                created_at_iso=now_iso,
-            )
-            self.audit.write(
-                self._base_audit(
-                    request_id=request_id,
-                    operation="admin_key_create",
-                    result="ok",
-                    reason="key_created",
-                    http_status=None,
-                    peer_uid=peer_uid,
-                    agent_id=record.agent_id,
-                    agent_name=record.agent_name,
-                    key_id=record.key_id,
-                    extra={"scopes_count": len(record.scopes), "op_id": op_id},
+            try:
+                if operation_id is not None:
+                    existing_op = f"create:{operation_id}"
+                    existing_mapping = self.keystore.get_key_operation(existing_op)
+                    if existing_mapping is not None:
+                        existing_record = self.keystore.get_key(existing_mapping["key_id"])
+                        if existing_record is not None:
+                            return {
+                                "request_id": request_id,
+                                "key": existing_record.to_public_dict(),
+                                "token": None,
+                                "handoff_id": existing_op,
+                                "handoff_pending": existing_mapping["status"] == "pending",
+                                "idempotent_replay": True,
+                            }
+                if not self.audit.probe_and_recover():
+                    raise AuditUnavailableError("audit_unavailable")
+                # Socket-issued keys always have a stable request-to-key
+                # mapping.  The key row, mapping, and handoff marker are
+                # inserted in the same SQLite transaction below.
+                if handoff_required and operation_id is None:
+                    operation_id = "op_" + secrets.token_hex(16)
+                op_id = f"create:{operation_id}" if operation_id is not None else None
+                pending_event = (
+                    {
+                        "op_id": op_id,
+                        "event_type": "key_create",
+                        "payload": {
+                            "op_id": op_id,
+                            "key_id": None,
+                            "agent_id": agent_id,
+                            "agent_name": agent_name,
+                            "peer_uid": peer_uid,
+                            "lifecycle_kind": "key_issued",
+                            "handoff_pending": handoff_required,
+                        },
+                        "created_at": now_iso,
+                    }
+                    if op_id is not None
+                    else None
                 )
-            )
-            self.keystore.clear_pending_admin_event(op_id)
+                self._admin_before_commit(request_context)
+                record, raw_token = self.keystore.create_key(
+                    agent_id=agent_id,
+                    agent_name=agent_name,
+                    scopes=scopes,
+                    created_at_iso=now_iso,
+                    before_commit=lambda: self._admin_before_commit(request_context),
+                    operation_id=op_id,
+                    pending_event=pending_event,
+                )
+                public = record.to_public_dict()
+                if op_id is None:
+                    op_id = f"create:{record.key_id}"
+                    self.keystore.record_pending_admin_event(
+                        op_id=op_id,
+                        event_type="key_create",
+                        payload={
+                            "op_id": op_id,
+                            "key_id": record.key_id,
+                            "agent_id": public["agent_id"],
+                            "agent_name": public["agent_name"],
+                            "peer_uid": peer_uid,
+                            "scopes": public["scopes"],
+                            "lifecycle_kind": "key_issued",
+                            "handoff_pending": False,
+                        },
+                        created_at_iso=now_iso,
+                    )
+                self.audit.write(
+                    self._base_audit(
+                        request_id=request_id,
+                        operation="admin_key_create",
+                        result="ok",
+                        reason="key_created",
+                        http_status=None,
+                        peer_uid=peer_uid,
+                        agent_id=record.agent_id,
+                        agent_name=record.agent_name,
+                        key_id=record.key_id,
+                        extra={
+                            "kind": "key_issued",
+                            "scopes_count": len(record.scopes),
+                            "op_id": op_id,
+                        },
+                    )
+                )
+                if handoff_required:
+                    self.keystore.record_pending_admin_event(
+                        op_id=op_id,
+                        event_type="key_create",
+                        payload={
+                            "op_id": op_id,
+                            "key_id": record.key_id,
+                            "agent_id": public["agent_id"],
+                            "agent_name": public["agent_name"],
+                            "peer_uid": peer_uid,
+                            "scopes": public["scopes"],
+                            "lifecycle_kind": "key_issued",
+                            "handoff_pending": True,
+                            "audit_committed": True,
+                        },
+                        created_at_iso=now_iso,
+                        preserve_health=True,
+                    )
+                else:
+                    self.keystore.clear_pending_admin_event(op_id)
+                    if operation_id is not None:
+                        self.keystore.set_key_operation_status(
+                            op_id, "acknowledged", _utc_iso(self.clock)
+                        )
+                # A client may close while the durable audit is being written.
+                # Compensate while still holding the release lock before the
+                # socket worker can hand back a now-undeliverable token.
+                self._admin_before_commit(request_context)
+            except AdminRequestAbort:
+                if record is not None:
+                    if not handoff_required:
+                        try:
+                            if op_id is not None:
+                                self.keystore.clear_pending_admin_event(op_id)
+                        except StateUnavailableError:
+                            pass
+                    try:
+                        self._admin_revoke_undelivered_key_locked(
+                            key_id=record.key_id,
+                            peer_uid=peer_uid,
+                            request_id=request_id,
+                        )
+                    except (AuditUnavailableError, OSError, StateUnavailableError):
+                        # The tombstone/pending event is the durable rollback
+                        # even when the fixed audit write is temporarily down.
+                        pass
+                raise
+            except Exception:
+                # A socket request that fails after key commit can never return
+                # the one-time token.  Direct service callers retain the old
+                # pending-audit behavior; only socket-owned requests trigger
+                # this compensating tombstone.
+                if record is not None and request_context is not None:
+                    if not handoff_required:
+                        try:
+                            if op_id is not None:
+                                self.keystore.clear_pending_admin_event(op_id)
+                        except StateUnavailableError:
+                            pass
+                    try:
+                        self._admin_revoke_undelivered_key_locked(
+                            key_id=record.key_id,
+                            peer_uid=peer_uid,
+                            request_id=request_id,
+                        )
+                    except (AuditUnavailableError, OSError, StateUnavailableError):
+                        pass
+                raise
 
         return {
             "request_id": request_id,
             "key": record.to_public_dict(),
             "token": raw_token,
+            **(
+                {"handoff_id": op_id, "handoff_pending": True}
+                if handoff_required
+                else {}
+            ),
         }
 
-    def admin_list_keys(self, *, peer_uid: int) -> dict[str, Any]:
+    def admin_ack_key_handoff(
+        self,
+        *,
+        key_id: str,
+        handoff_id: str,
+        peer_uid: int,
+        request_context: Any | None = None,
+    ) -> dict[str, Any]:
+        """Record the client receipt after protected key bytes were written."""
+        if not isinstance(handoff_id, str) or _HANDOFF_ID_RE.fullmatch(handoff_id) is None:
+            raise ValueError("invalid_handoff_id")
         request_id = _new_request_id()
-        keys = [rec.to_public_dict() for rec in self.keystore.list_keys()]
+        with self._release_lock:
+            record, already_acknowledged = self.keystore.acknowledge_key_handoff(
+                key_id=key_id,
+                handoff_id=handoff_id,
+                acknowledged_at_iso=_utc_iso(self.clock),
+                before_commit=lambda: self._admin_before_commit(request_context),
+            )
+            self._safe_audit(
+                self._base_audit(
+                    request_id=request_id,
+                    operation="admin_key_handoff",
+                    result="ok",
+                    reason=(
+                        "handoff_already_acknowledged"
+                        if already_acknowledged
+                        else "handoff_acknowledged"
+                    ),
+                    http_status=None,
+                    peer_uid=peer_uid,
+                    agent_id=record.agent_id,
+                    agent_name=record.agent_name,
+                    key_id=record.key_id,
+                    extra={"handoff_id": handoff_id},
+                )
+            )
+        return {
+            "request_id": request_id,
+            "key_id": record.key_id,
+            "handoff_id": handoff_id,
+            "already_acknowledged": already_acknowledged,
+        }
+
+    def admin_list_keys(
+        self,
+        *,
+        peer_uid: int,
+        limit: int | None = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10000
+        ):
+            raise ValueError("invalid_limit")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("invalid_offset")
+        request_id = _new_request_id()
+        bare_data = {"request_id": request_id, "keys": []}
+        page_data = {
+            "request_id": request_id,
+            "keys": [],
+            "limit": limit,
+            "offset": offset,
+            "truncated": False,
+        }
+
+        if limit is None:
+            # Keep the legacy bare shape, but never ask SQLite to materialize
+            # an unbounded table before the wire budget is known.  A row that
+            # would cross the cap is not silently dropped; the socket turns
+            # this private marker into its fixed response_too_large error.
+            keys: list[dict[str, Any]] = []
+            scan_offset = offset
+            row_bytes = 0
+            wire_over_budget = False
+            while True:
+                records = self.keystore.list_keys(
+                    limit=ADMIN_KEY_LIST_FETCH_BATCH,
+                    offset=scan_offset,
+                )
+                if not records:
+                    break
+                for record in records:
+                    public = record.to_public_dict()
+                    encoded_row = json.dumps(
+                        public, separators=(",", ":"), ensure_ascii=False
+                    ).encode("utf-8")
+                    candidate_size = (
+                        _admin_key_list_empty_envelope_size(bare_data)
+                        + row_bytes
+                        + len(encoded_row)
+                        + len(keys)
+                    )
+                    if candidate_size > ADMIN_KEY_LIST_MAX_BYTES:
+                        wire_over_budget = True
+                        break
+                    keys.append(public)
+                    row_bytes += len(encoded_row)
+                    scan_offset += 1
+                if wire_over_budget or len(records) < ADMIN_KEY_LIST_FETCH_BATCH:
+                    break
+            response = {
+                "request_id": request_id,
+                "keys": keys,
+                **({"_wire_over_budget": True} if wire_over_budget else {}),
+            }
+        else:
+            page_limit = min(limit, ADMIN_KEY_PAGE_MAX_ROWS)
+            keys = []
+            scan_offset = offset
+            row_bytes = 0
+            truncated = False
+            wire_over_budget = False
+            while len(keys) <= page_limit:
+                fetch_limit = min(
+                    ADMIN_KEY_LIST_FETCH_BATCH,
+                    page_limit + 1 - len(keys),
+                )
+                records = self.keystore.list_keys(
+                    limit=fetch_limit,
+                    offset=scan_offset,
+                )
+                if not records:
+                    break
+                for index, record in enumerate(records):
+                    public = record.to_public_dict()
+                    encoded_row = json.dumps(
+                        public, separators=(",", ":"), ensure_ascii=False
+                    ).encode("utf-8")
+                    candidate_size = (
+                        _admin_key_list_empty_envelope_size(
+                            page_data,
+                            cursor_offset=offset,
+                            cursor_count=len(keys) + 1,
+                        )
+                        + row_bytes
+                        + len(encoded_row)
+                        + len(keys)
+                    )
+                    # Include the cursor while fitting a candidate.  If this
+                    # row is the extra row or the first byte-over-budget row,
+                    # the prior fitted rows form the next page.
+                    if candidate_size > ADMIN_KEY_LIST_MAX_BYTES:
+                        final_row = index == len(records) - 1 and len(records) < fetch_limit
+                        if final_row:
+                            final_size = (
+                                _admin_key_list_empty_envelope_size(page_data)
+                                + row_bytes
+                                + len(encoded_row)
+                                + len(keys)
+                            )
+                            if final_size <= ADMIN_KEY_LIST_MAX_BYTES:
+                                keys.append(public)
+                                row_bytes += len(encoded_row)
+                                scan_offset += 1
+                                break
+                        if not keys:
+                            # Preserve the established paged behavior when a
+                            # later row is known to exist: advance one row so
+                            # the caller can continue past the oversized key.
+                            if len(records) > 1:
+                                truncated = True
+                            else:
+                                wire_over_budget = True
+                        else:
+                            truncated = True
+                        break
+                    keys.append(public)
+                    row_bytes += len(encoded_row)
+                    scan_offset += 1
+                    if len(keys) > page_limit:
+                        truncated = True
+                        keys = keys[:page_limit]
+                        break
+                if wire_over_budget or truncated or len(records) < fetch_limit:
+                    break
+
+            if wire_over_budget:
+                response = {
+                    "request_id": request_id,
+                    "keys": keys,
+                    "limit": limit,
+                    "offset": offset,
+                    "truncated": False,
+                    "_wire_over_budget": True,
+                }
+            else:
+                response = {
+                    "request_id": request_id,
+                    "keys": keys,
+                    "limit": limit,
+                    "offset": offset,
+                    "truncated": truncated,
+                    **(
+                        {"next_offset": offset + max(1, len(keys))}
+                        if truncated
+                        else {}
+                    ),
+                }
         self._safe_audit(
             self._base_audit(
                 request_id=request_id,
@@ -1052,27 +1984,127 @@ class GarakService:
                 peer_uid=peer_uid,
             )
         )
-        return {"request_id": request_id, "keys": keys}
+        return response
 
-    def admin_revoke_key(self, *, key_id: str, peer_uid: int) -> dict[str, Any]:
-        """Serialize revocation against in-flight reads; commit tombstone before audit."""
+    def admin_revoke_key(
+        self,
+        *,
+        key_id: str,
+        peer_uid: int,
+        replacement_key_id: str | None = None,
+        request_context: Any | None = None,
+    ) -> dict[str, Any]:
+        """Serialize revoke/rotation against in-flight reads and audit it durably.
+
+        ``replacement_key_id`` is accepted only for the explicit final step of a
+        rotation.  The replacement must be a distinct, active key for the same
+        agent at the moment the old tombstone is committed.  If the audit write
+        fails, the pending row retains that correlation for an idempotent retry.
+        """
         request_id = _new_request_id()
         now_iso = _utc_iso(self.clock)
+        if replacement_key_id is not None:
+            if not isinstance(replacement_key_id, str):
+                raise ValueError("invalid_replacement_key_id")
+            replacement_key_id = replacement_key_id.strip()
+            if not replacement_key_id:
+                raise ValueError("replacement_key_id_required")
 
         with self._release_lock:
-            record, already_revoked, op_id, has_pending = (
-                self.keystore.commit_revocation(
-                    key_id,
-                    revoked_at_iso=now_iso,
-                    peer_uid=peer_uid,
-                )
+            self._admin_before_commit(request_context)
+            # Read the current record first so rotation validation and pending
+            # metadata are decided under the same release serialization as the
+            # tombstone commit.
+            current = self.keystore.get_key(key_id)
+            if current is None:
+                raise KeyNotFoundError(key_id)
+            op_id = f"revoke:{key_id}"
+            pending = self.keystore.get_pending_admin_event(op_id)
+            pending_payload = pending.get("payload", {}) if pending else {}
+            persisted_kind = pending_payload.get("lifecycle_kind")
+            persisted_replacement = pending_payload.get("replacement_key_id")
+
+            effective_replacement = replacement_key_id
+            lifecycle_kind: str | None = None
+            if current.is_revoked:
+                if pending is not None and persisted_kind == "key_rotated":
+                    # A failed rotation audit may be retried without re-supplying
+                    # the flag.  Use the original public ID, never infer a new
+                    # rotation from an unrelated historical revoke.
+                    if not isinstance(persisted_replacement, str):
+                        raise StateUnavailableError("invalid_pending_rotation")
+                    if (
+                        effective_replacement is not None
+                        and effective_replacement != persisted_replacement
+                    ):
+                        raise ValueError("replacement_key_mismatch")
+                    effective_replacement = persisted_replacement
+                    lifecycle_kind = "key_rotated"
+                elif effective_replacement is not None:
+                    if pending is not None:
+                        raise ValueError("rotation_not_pending")
+                    # A response may be lost after a successful rotation.  A
+                    # later revoke remains idempotent and must not infer or
+                    # re-attest replacement metadata once its pending row has
+                    # been cleared.
+                    effective_replacement = None
+                elif pending is not None and persisted_kind in (
+                    "key_revoked",
+                    "key_rotated",
+                ):
+                    # A new pending plain revoke still needs its lifecycle kind
+                    # on retry.  Legacy rows have no kind and remain untyped.
+                    lifecycle_kind = persisted_kind
+            elif effective_replacement is not None:
+                if effective_replacement == key_id:
+                    raise ValueError("replacement_key_must_differ")
+                replacement = self.keystore.get_key(effective_replacement)
+                if replacement is None:
+                    raise KeyNotFoundError(effective_replacement)
+                if replacement.is_revoked:
+                    raise ValueError("replacement_key_revoked")
+                if self.keystore.get_pending_key_handoff(effective_replacement) is not None:
+                    raise ValueError("replacement_key_handoff_pending")
+                if replacement.agent_id != current.agent_id:
+                    raise ValueError("replacement_agent_mismatch")
+                lifecycle_kind = "key_rotated"
+            else:
+                lifecycle_kind = "key_revoked"
+
+            record, already_revoked, op_id, has_pending = self.keystore.commit_revocation(
+                key_id,
+                revoked_at_iso=now_iso,
+                peer_uid=peer_uid,
+                lifecycle_kind=lifecycle_kind,
+                replacement_key_id=effective_replacement
+                if lifecycle_kind == "key_rotated"
+                else None,
+                before_commit=lambda: self._admin_before_commit(request_context),
             )
-            # If audit previously failed, try recovery before writing the pending admin event.
+
+            # If audit previously failed, try recovery before writing the pending
+            # admin event.  A tombstone is already durable and remains revoked if
+            # this probe/write fails again.
             if not self.audit.is_healthy:
                 self.audit.probe_and_recover()
 
             reason = "already_revoked" if (already_revoked and not has_pending) else "key_revoked"
-            # If audit write fails here, tombstone stays committed & op_id stays pending!
+            extra: dict[str, Any] = {
+                "op_id": op_id,
+                "already_revoked": already_revoked,
+            }
+            # Repeated ordinary revocation retains the existing admin audit and
+            # receipt contract but does not manufacture another lifecycle event.
+            if lifecycle_kind in ("key_revoked", "key_rotated") and (
+                not already_revoked or has_pending
+            ):
+                extra["kind"] = lifecycle_kind
+            if lifecycle_kind == "key_rotated" and effective_replacement is not None:
+                extra["old_key_id"] = record.key_id
+                extra["replacement_key_id"] = effective_replacement
+
+            # If audit write fails here, tombstone stays committed and the
+            # metadata-bearing pending row remains for recovery.
             self.audit.write(
                 self._base_audit(
                     request_id=request_id,
@@ -1084,25 +2116,34 @@ class GarakService:
                     agent_id=record.agent_id,
                     agent_name=record.agent_name,
                     key_id=record.key_id,
-                    extra={"op_id": op_id, "already_revoked": already_revoked},
+                    extra=extra,
                 )
             )
             if has_pending:
                 self.keystore.clear_pending_admin_event(op_id)
 
-        return {
+            self._admin_before_commit(request_context)
+
+        public = record.to_public_dict()
+        response: dict[str, Any] = {
             "request_id": request_id,
             "op_id": op_id,
             "key_id": record.key_id,
-            "agent_id": record.agent_id,
-            "agent_name": record.agent_name,
+            "agent_id": public["agent_id"],
+            "agent_name": public["agent_name"],
             "revoked_at": record.revoked_at,
             "already_revoked": already_revoked,
+            "scopes": public["scopes"],
         }
+        if effective_replacement is not None:
+            response["replacement_key_id"] = effective_replacement
+        return response
 
     def admin_status(self, *, peer_uid: int) -> dict[str, Any]:
         request_id = _new_request_id()
-        status_code, state = self.evaluate_health_state()
+        # Admin status is a wire-budget endpoint.  Read the service/vault
+        # worker's non-blocking cached snapshot; never start a fresh probe here.
+        status_code, state = self._admin_health_snapshot()
         self._safe_audit(
             self._base_audit(
                 request_id=request_id,
@@ -1127,11 +2168,12 @@ class GarakService:
         except OSError:
             disk_free_bytes = None
 
-        pending_admin = (
-            len(self.keystore.list_pending_admin_events())
-            if self.keystore.is_healthy
-            else None
-        )
+        pending_admin = None
+        if self.keystore.is_healthy:
+            try:
+                pending_admin = self.keystore.count_pending_admin_events()
+            except StateUnavailableError:
+                pending_admin = None
         vault_metrics = self.vault.metrics()
         alert_metrics = self.alerts.metrics()
 
@@ -1139,6 +2181,19 @@ class GarakService:
             round(sum(latencies) / len(latencies), 2) if latencies else None
         )
         max_latency = max(latencies) if latencies else None
+        sorted_latencies = sorted(latencies)
+        sample_count = len(sorted_latencies)
+        # Nearest-rank percentiles use 1-based ceil(p * N) ranks.
+        p50_latency = (
+            sorted_latencies[(sample_count + 1) // 2 - 1]
+            if sample_count
+            else None
+        )
+        p95_latency = (
+            sorted_latencies[(95 * sample_count + 99) // 100 - 1]
+            if sample_count
+            else None
+        )
 
         return {
             "request_id": request_id,
@@ -1153,6 +2208,9 @@ class GarakService:
                 "counts_by_status_reason": counts,
                 "fetch_latency_avg_ms": avg_latency,
                 "fetch_latency_max_ms": max_latency,
+                "fetch_latency_p50_ms": p50_latency,
+                "fetch_latency_p95_ms": p95_latency,
+                "fetch_latency_samples": sample_count,
                 "queue_depth": queue_depth,
                 "last_sync_age_seconds": vault_metrics.get("last_sync_age_seconds"),
                 "unlock_recovery_count": vault_metrics.get("unlock_recovery_count"),
@@ -1160,9 +2218,71 @@ class GarakService:
                 "pending_admin_events": pending_admin,
                 "disk_free_bytes": disk_free_bytes,
                 "alert_backlog": alert_metrics["alert_backlog"],
+                "alerts_dropped": alert_metrics["alerts_dropped"],
                 "oldest_pending_alert_utc": alert_metrics["oldest_pending_alert_utc"],
+                "oldest_pending_alert_age_seconds": alert_metrics[
+                    "oldest_pending_alert_age_seconds"
+                ],
+                "alert_delivery_config_error": alert_metrics["delivery_config_error"],
+                "alert_maintenance_failures": alert_metrics.get(
+                    "maintenance_failures", alert_metrics.get("alert_maintenance_failures", 0)
+                ),
+                "alert_maintenance_error": alert_metrics.get(
+                    "maintenance_error", alert_metrics.get("alert_maintenance_error")
+                ),
+                "alert_invalid_state_rows": alert_metrics.get("invalid_state_rows", 0),
+                "alert_invalid_due_rows": alert_metrics.get("invalid_due_rows", 0),
+                "alert_state_writes_blocked": alert_metrics.get("state_writes_blocked", False),
             },
         }
+
+    def _admin_health_snapshot(self) -> tuple[int, str]:
+        """Read cached/pending health without taking the fetch worker lock."""
+        get_snapshot = getattr(self, "get_health_snapshot", None)
+        if callable(get_snapshot):
+            try:
+                snapshot = get_snapshot()
+            except Exception:
+                snapshot = None
+            if (
+                isinstance(snapshot, tuple)
+                and len(snapshot) == 2
+                and isinstance(snapshot[0], int)
+                and isinstance(snapshot[1], str)
+                and snapshot[1] != "starting"
+            ):
+                return snapshot
+
+        # Before the broker has completed its first observation, the vault
+        # worker's bounded cache is useful as a pending readiness signal.  Once
+        # the broker has an observation, never let a stale vault-ready value
+        # mask audit/state failures recorded by the broker.
+        vault_snapshot = getattr(self.vault, "get_health_snapshot", None)
+        if callable(vault_snapshot):
+            try:
+                value = vault_snapshot()
+            except Exception:
+                value = None
+            if (
+                isinstance(value, tuple)
+                and len(value) == 2
+                and isinstance(value[1], str)
+            ):
+                if isinstance(value[0], bool):
+                    return (200 if value[0] else 503), value[1]
+                if isinstance(value[0], int):
+                    return value[0], value[1]
+
+        # Do not start a health probe from an admin request.  The monitor or
+        # vault worker will publish the next observation asynchronously.
+        if callable(get_snapshot):
+            try:
+                snapshot = get_snapshot()
+                if isinstance(snapshot, tuple) and len(snapshot) == 2:
+                    return snapshot
+            except Exception:
+                pass
+        return 503, "vault_unavailable"
 
     def admin_list_alerts(self, *, peer_uid: int, pending_only: bool = False) -> dict[str, Any]:
         request_id = _new_request_id()
@@ -1180,10 +2300,35 @@ class GarakService:
         return {"request_id": request_id, "alerts": alerts}
 
     def admin_ack_alert(
-        self, *, event_id: str, operator: str, peer_uid: int
+        self,
+        *,
+        event_id: str,
+        operator: str,
+        peer_uid: int,
+        request_context: Any | None = None,
     ) -> dict[str, Any]:
         request_id = _new_request_id()
-        event = self.alerts.acknowledge(event_id, operator=operator)
+        if request_context is None:
+            event = self.alerts.acknowledge(event_id, operator=operator)
+        else:
+            before_commit = lambda *_args: self._admin_before_commit(request_context)
+            try:
+                # AlertManager owns the state lock and invokes this immediately
+                # before its durable snapshot commit.  Keep the callback in the
+                # alert worker rather than checking outside its lock.
+                event = self.alerts.acknowledge(
+                    event_id,
+                    operator=operator,
+                    before_commit=before_commit,
+                )
+            except TypeError as exc:
+                # Compatibility with an older in-process AlertManager while a
+                # rolling upgrade is in progress; current workers accept the
+                # callback explicitly.
+                if "before_commit" not in str(exc):
+                    raise
+                self._admin_before_commit(request_context)
+                event = self.alerts.acknowledge(event_id, operator=operator)
         self._safe_audit(
             self._base_audit(
                 request_id=request_id,

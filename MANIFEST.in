@@ -1,0 +1,7 @@
+include LICENSE README.md pyproject.toml config.example.json
+include bin/garak bin/garakd
+include examples/hermes_env_helper.sh examples/hermes_fetch.sh examples/openclaw_hook.py
+include helper/build.sh helper/garak-keychain-helper.swift
+include scripts/check
+recursive-include src/garak *.py
+recursive-include tests *.py

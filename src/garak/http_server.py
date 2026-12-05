@@ -130,7 +130,7 @@ class _GarakHTTPServer(ThreadingHTTPServer):
         # Strict IPv4 explicit address bind — never wildcard.
         host, _port = self.server_address
         if host in ("", "0.0.0.0", "::"):
-            raise ConfigError(f"Refusing wildcard bind: {host!r}")
+            raise ConfigError("listeners", "wildcard_bind")
         super().server_bind()
 
     def verify_request(self, request: Any, client_address: Any) -> bool:

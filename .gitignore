@@ -5,5 +5,7 @@ build/
 dist/
 .garak/
 garak.json
+garak.key
+helper/bin/
 *.log
 .DS_Store

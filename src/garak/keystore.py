@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from garak import SCHEMA_VERSION
 from garak.errors import KeyNotFoundError, SecurityPathError, StateUnavailableError
+from garak.labels import (
+    credential_shaped,
+    public_agent_projection,
+    public_scope_projection,
+    valid_agent_id,
+    valid_agent_name,
+)
 from garak.security import (
     atomic_write_private_file,
     compute_key_verifier,
@@ -26,6 +35,9 @@ from garak.security import (
 )
 
 
+_KEY_ID_RE = re.compile(r"^gk_[0-9a-f]{16}$")
+
+
 @dataclass(frozen=True)
 class KeyRecord:
     key_id: str
@@ -35,6 +47,7 @@ class KeyRecord:
     created_at: str
     revoked_at: str | None
     revoke_op_id: str | None = None
+    handoff_at: str | None = None
 
     @property
     def is_revoked(self) -> bool:
@@ -44,14 +57,23 @@ class KeyRecord:
         return scope_permits(self.scopes, item_name)
 
     def to_public_dict(self) -> dict[str, Any]:
+        # Keep the raw value on the private record for exact identity checks,
+        # but never expose an unproven legacy/credential-shaped identifier in
+        # an admin response.  Callers that compare identities must continue to
+        # use ``agent_id`` rather than this projection.
+        public = public_agent_projection(self.agent_id, self.agent_name)
         return {
             "key_id": self.key_id,
-            "agent_id": self.agent_id,
-            "agent_name": self.agent_name,
-            "scopes": list(self.scopes),
+            **public,
+            "scopes": [public_scope_projection(scope) for scope in self.scopes],
             "created_at": self.created_at,
             "revoked_at": self.revoked_at,
         }
+
+    @property
+    def has_verified_agent_id(self) -> bool:
+        """Whether this record carries a current, non-credential-shaped ID."""
+        return valid_agent_id(self.agent_id)
 
 
 @dataclass(frozen=True)
@@ -85,6 +107,8 @@ def _validate_scopes(scopes: list[str] | tuple[str, ...]) -> tuple[str, ...]:
             raise ValueError("Scope entry contains control characters")
         if len(entry.encode("utf-8")) > 512:
             raise ValueError("Scope entry exceeds 512 UTF-8 bytes")
+        if credential_shaped(entry):
+            raise ValueError("credential_shaped")
         if entry not in seen:
             seen.add(entry)
             result.append(entry)
@@ -144,7 +168,7 @@ class KeyStore:
             self._verifier_key_path.exists() or self._verifier_key_path.is_symlink()
         )
 
-        # Missing verifier key with existing DB must refuse credentials and
+        # A missing verifier key with an existing DB must refuse credentials and
         # mark state_unavailable; never recreate trust state automatically.
         if db_exists and not key_exists:
             self._fail_state("missing_verifier_key")
@@ -212,8 +236,8 @@ class KeyStore:
                         self._fail_state("corrupt_db_uninitialized")
                         return
                 elif user_version > SCHEMA_VERSION:
-                    # Stop safely if an earlier code release cannot interpret
-                    # a newer schema version.
+                    # Stop safely if an earlier code release cannot interpret a
+                    # newer schema version.
                     conn.close()
                     self._fail_state(f"unsupported_schema_version_{user_version}")
                     return
@@ -233,7 +257,8 @@ class KeyStore:
                         verifier_hex TEXT NOT NULL,
                         created_at TEXT NOT NULL,
                         revoked_at TEXT,
-                        revoke_op_id TEXT
+                        revoke_op_id TEXT,
+                        handoff_at TEXT
                     )
                     """
                 )
@@ -247,8 +272,48 @@ class KeyStore:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS admin_key_operations (
+                        op_id TEXT PRIMARY KEY,
+                        key_id TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS admin_key_operations_key_id "
+                    "ON admin_key_operations(key_id)"
+                )
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.execute("COMMIT")
+
+            # Nullable for compatibility with databases created by v1.0.0.
+            # Legacy rows have no pending handoff event and remain implicitly
+            # acknowledged; only new socket-issued rows are gated.
+            columns = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(keys)").fetchall()
+            }
+            if "handoff_at" not in columns:
+                conn.execute("ALTER TABLE keys ADD COLUMN handoff_at TEXT")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS admin_key_operations (
+                    op_id TEXT PRIMARY KEY,
+                    key_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS admin_key_operations_key_id "
+                "ON admin_key_operations(key_id)"
+            )
 
             self._enforce_db_permissions()
             self._conn = conn
@@ -295,6 +360,7 @@ class KeyStore:
             created_at=row["created_at"],
             revoked_at=row["revoked_at"],
             revoke_op_id=row["revoke_op_id"],
+            handoff_at=(row["handoff_at"] if "handoff_at" in row.keys() else None),
         )
 
     def create_key(
@@ -304,11 +370,14 @@ class KeyStore:
         agent_name: str,
         scopes: list[str] | tuple[str, ...],
         created_at_iso: str,
+        before_commit: Callable[[], None] | None = None,
+        operation_id: str | None = None,
+        pending_event: dict[str, Any] | None = None,
     ) -> tuple[KeyRecord, str]:
-        if not isinstance(agent_id, str) or not agent_id.strip():
-            raise ValueError("agent_id must be a non-empty string")
-        if not isinstance(agent_name, str) or not agent_name.strip():
-            raise ValueError("agent_name must be a non-empty string")
+        if not valid_agent_id(agent_id):
+            raise ValueError("agent_id_invalid")
+        if not valid_agent_name(agent_name):
+            raise ValueError("agent_name_invalid")
         norm_scopes = _validate_scopes(scopes)
 
         with self._lock:
@@ -316,36 +385,7 @@ class KeyStore:
             key_id, secret_bytes, full_token = generate_agent_key()
             verifier_hex = compute_key_verifier(vkey, key_id, secret_bytes)
             del secret_bytes
-
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    """
-                    INSERT INTO keys (
-                        key_id, agent_id, agent_name, scopes_json,
-                        verifier_hex, created_at, revoked_at, revoke_op_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)
-                    """,
-                    (
-                        key_id,
-                        agent_id.strip(),
-                        agent_name.strip(),
-                        json.dumps(list(norm_scopes), separators=(",", ":")),
-                        verifier_hex,
-                        created_at_iso,
-                    ),
-                )
-                conn.execute("COMMIT")
-                self._enforce_db_permissions()
-            except sqlite3.DatabaseError as exc:
-                try:
-                    conn.execute("ROLLBACK")
-                except Exception:
-                    pass
-                self._fail_state("db_write_error")
-                raise StateUnavailableError("db_write_error") from exc
-
-            rec = KeyRecord(
+            record = KeyRecord(
                 key_id=key_id,
                 agent_id=agent_id.strip(),
                 agent_name=agent_name.strip(),
@@ -353,8 +393,79 @@ class KeyStore:
                 created_at=created_at_iso,
                 revoked_at=None,
                 revoke_op_id=None,
+                handoff_at=None,
             )
-            return rec, full_token
+
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO keys (
+                        key_id, agent_id, agent_name, scopes_json,
+                        verifier_hex, created_at, revoked_at, revoke_op_id, handoff_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+                    """,
+                    (
+                        key_id,
+                        record.agent_id,
+                        record.agent_name,
+                        json.dumps(list(norm_scopes), separators=(",", ":")),
+                        verifier_hex,
+                        created_at_iso,
+                    ),
+                )
+                if operation_id is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO admin_key_operations
+                            (op_id, key_id, status, created_at, updated_at)
+                        VALUES (?, ?, 'pending', ?, ?)
+                        """,
+                        (operation_id, record.key_id, created_at_iso, created_at_iso),
+                    )
+                if pending_event is not None:
+                    event_payload = dict(pending_event["payload"])
+                    event_payload["key_id"] = record.key_id
+                    event_payload.update(
+                        public_agent_projection(record.agent_id, record.agent_name)
+                    )
+                    event_payload["scopes"] = [
+                        public_scope_projection(scope) for scope in record.scopes
+                    ]
+                    conn.execute(
+                        """
+                        INSERT INTO pending_admin_events
+                            (op_id, event_type, payload_json, created_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (
+                            pending_event["op_id"],
+                            pending_event["event_type"],
+                            json.dumps(event_payload, separators=(",", ":")),
+                            pending_event["created_at"],
+                        ),
+                    )
+                # Permission changes are fallible preparation and must happen
+                # while the insert can still be rolled back.
+                self._enforce_db_permissions()
+                if before_commit is not None:
+                    before_commit()
+                conn.execute("COMMIT")
+            except sqlite3.DatabaseError as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.DatabaseError:
+                    pass
+                self._fail_state("db_write_error")
+                raise StateUnavailableError("db_write_error") from exc
+            except (OSError, RuntimeError):
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.DatabaseError:
+                    pass
+                raise
+
+            return record, full_token
 
     def authenticate_token(self, raw_token: str | None) -> AuthResult:
         with self._lock:
@@ -416,17 +527,242 @@ class KeyStore:
                 return None
             return self._row_to_record(row)
 
-    def list_keys(self) -> list[KeyRecord]:
+    def resolve_alert_identity(
+        self,
+        agent_id: Any,
+        key_id: Any,
+        event_ts: Any = None,
+    ) -> bool:
+        """Accept only a shape-valid, stored key/agent identity for an alert."""
+        if not valid_agent_id(agent_id):
+            return False
+        if not isinstance(key_id, str) or _KEY_ID_RE.fullmatch(key_id) is None:
+            return False
+        record = self.get_key(key_id)
+        if record is None or record.agent_id != agent_id:
+            return False
+        if event_ts is None:
+            return True
+        if not isinstance(event_ts, str):
+            return False
+        try:
+            event_at = datetime.fromisoformat(event_ts.replace("Z", "+00:00"))
+            created_at = datetime.fromisoformat(record.created_at.replace("Z", "+00:00"))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if event_at.tzinfo is None or event_at.utcoffset() is None:
+            return False
+        if created_at.tzinfo is None or created_at.utcoffset() is None:
+            return False
+        return created_at <= event_at
+
+    def list_keys(
+        self,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[KeyRecord]:
+        """Return public key records, optionally bounded for admin pagination.
+
+        The default call retains the original unpaged list API for direct
+        callers.  Pagination is deliberately implemented in the SQL query so
+        a large verifier store never needs to materialize an unbounded admin
+        reply first.
+        """
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 0
+        ):
+            raise ValueError("invalid_limit")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("invalid_offset")
         with self._lock:
             conn, _vkey = self._require_healthy()
             try:
-                rows = conn.execute(
-                    "SELECT * FROM keys ORDER BY created_at ASC, key_id ASC"
-                ).fetchall()
+                query = "SELECT * FROM keys ORDER BY created_at ASC, key_id ASC"
+                params: tuple[int, int] | tuple[int] = ()
+                if limit is not None:
+                    query += " LIMIT ? OFFSET ?"
+                    params = (limit, offset)
+                elif offset:
+                    query += " LIMIT -1 OFFSET ?"
+                    params = (offset,)
+                rows = conn.execute(query, params).fetchall()
             except sqlite3.DatabaseError as exc:
                 self._fail_state("db_read_error")
                 raise StateUnavailableError("db_read_error") from exc
             return [self._row_to_record(r) for r in rows]
+
+    def get_pending_key_handoff(self, key_id: str) -> dict[str, Any] | None:
+        """Find the durable handoff event for one newly-issued key."""
+        with self._lock:
+            conn, _vkey = self._require_healthy()
+            try:
+                row = conn.execute(
+                    "SELECT op_id, status FROM admin_key_operations "
+                    "WHERE key_id = ? AND status = 'pending'",
+                    (key_id,),
+                ).fetchone()
+            except sqlite3.DatabaseError as exc:
+                self._fail_state("db_read_error")
+                raise StateUnavailableError("db_read_error") from exc
+            if row is not None:
+                op_id = row["op_id"]
+                event = self.get_pending_admin_event(op_id)
+                if event is not None:
+                    return event
+                # The mapping is the eligibility gate even if an outbox row
+                # was lost: fail closed until the handoff is repaired.
+                return {
+                    "op_id": op_id,
+                    "event_type": "key_create",
+                    "payload": {"key_id": key_id, "handoff_pending": True},
+                    "created_at": None,
+                }
+            return None
+
+    def get_key_operation(self, op_id: str) -> dict[str, Any] | None:
+        """Return the durable request-to-key mapping, including terminal state."""
+        with self._lock:
+            conn, _vkey = self._require_healthy()
+            try:
+                row = conn.execute(
+                    "SELECT op_id, key_id, status, created_at, updated_at "
+                    "FROM admin_key_operations WHERE op_id = ?",
+                    (op_id,),
+                ).fetchone()
+            except sqlite3.DatabaseError as exc:
+                self._fail_state("db_read_error")
+                raise StateUnavailableError("db_read_error") from exc
+            if row is None:
+                return None
+            return dict(row)
+
+    def set_key_operation_status(self, op_id: str, status: str, updated_at_iso: str) -> None:
+        if status not in {"pending", "acknowledged", "compensated"}:
+            raise ValueError("invalid_key_operation_status")
+        with self._lock:
+            conn, _vkey = self._require_healthy()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE admin_key_operations SET status = ?, updated_at = ? "
+                    "WHERE op_id = ?",
+                    (status, updated_at_iso, op_id),
+                )
+                conn.execute("COMMIT")
+            except sqlite3.DatabaseError as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.DatabaseError:
+                    pass
+                self._fail_state("db_write_error")
+                raise StateUnavailableError("db_write_error") from exc
+
+    def acknowledge_key_handoff(
+        self,
+        *,
+        key_id: str,
+        handoff_id: str,
+        acknowledged_at_iso: str,
+        before_commit: Callable[[], None] | None = None,
+    ) -> tuple[KeyRecord, bool]:
+        """Durably mark a protected-FD handoff and make it rotation-eligible."""
+        with self._lock:
+            conn, _vkey = self._require_healthy()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM keys WHERE key_id = ?", (key_id,)
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    raise KeyNotFoundError(key_id)
+                record = self._row_to_record(row)
+                operation = conn.execute(
+                    "SELECT op_id, status FROM admin_key_operations "
+                    "WHERE op_id = ? AND key_id = ?",
+                    (handoff_id, key_id),
+                ).fetchone()
+                if record.handoff_at is not None:
+                    if operation is None or operation["status"] != "acknowledged":
+                        conn.execute("ROLLBACK")
+                        raise ValueError("handoff_id_mismatch")
+                    conn.execute("COMMIT")
+                    return record, True
+                if operation is not None and operation["status"] == "acknowledged":
+                    conn.execute("COMMIT")
+                    return record, True
+                if operation is None or operation["status"] != "pending":
+                    conn.execute("ROLLBACK")
+                    raise ValueError("handoff_not_pending")
+                pending_row = conn.execute(
+                    "SELECT payload_json FROM pending_admin_events WHERE op_id = ?",
+                    (handoff_id,),
+                ).fetchone()
+                if pending_row is None:
+                    conn.execute("ROLLBACK")
+                    raise ValueError("handoff_not_pending")
+                conn.execute(
+                    "UPDATE keys SET handoff_at = ? WHERE key_id = ?",
+                    (acknowledged_at_iso, key_id),
+                )
+                conn.execute(
+                    "UPDATE admin_key_operations SET status = 'acknowledged', updated_at = ? "
+                    "WHERE op_id = ?",
+                    (acknowledged_at_iso, handoff_id),
+                )
+                conn.execute(
+                    "DELETE FROM pending_admin_events WHERE op_id = ?",
+                    (handoff_id,),
+                )
+                # Permission repair and the request liveness check are both
+                # fallible preparation.  The guard must run immediately
+                # before the durable acknowledgement commit.
+                self._enforce_db_permissions()
+                if before_commit is not None:
+                    before_commit()
+                conn.execute("COMMIT")
+                return (
+                    KeyRecord(
+                        key_id=record.key_id,
+                        agent_id=record.agent_id,
+                        agent_name=record.agent_name,
+                        scopes=record.scopes,
+                        created_at=record.created_at,
+                        revoked_at=record.revoked_at,
+                        revoke_op_id=record.revoke_op_id,
+                        handoff_at=acknowledged_at_iso,
+                    ),
+                    False,
+                )
+            except (KeyNotFoundError, ValueError):
+                raise
+            except sqlite3.DatabaseError as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.DatabaseError:
+                    pass
+                self._fail_state("db_write_error")
+                raise StateUnavailableError("db_write_error") from exc
+            except (OSError, RuntimeError):
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.DatabaseError:
+                    pass
+                raise
+
+    def count_pending_admin_events(self) -> int:
+        """Count pending rows without decoding every payload for status."""
+        with self._lock:
+            conn, _vkey = self._require_healthy()
+            try:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM pending_admin_events"
+                ).fetchone()
+            except sqlite3.DatabaseError as exc:
+                self._fail_state("db_read_error")
+                raise StateUnavailableError("db_read_error") from exc
+            return int(row[0]) if row is not None else 0
 
     def commit_revocation(
         self,
@@ -434,6 +770,9 @@ class KeyStore:
         *,
         revoked_at_iso: str,
         peer_uid: int,
+        lifecycle_kind: str | None = None,
+        replacement_key_id: str | None = None,
+        before_commit: Callable[[], None] | None = None,
     ) -> tuple[KeyRecord, bool, str, bool]:
         """Durably commit revocation tombstone + pending admin audit event.
 
@@ -452,6 +791,83 @@ class KeyStore:
                     raise KeyNotFoundError(key_id)
 
                 record = self._row_to_record(row)
+                public = record.to_public_dict()
+                # Revocation is also the terminal transition for an active
+                # protected-FD handoff.  Keep the idempotency mapping as a
+                # durable tombstone, but remove the pending delivery marker in
+                # this same SQLite transaction.  This applies to legacy rows
+                # that were already revoked before the mapping was repaired.
+                pending_handoff = conn.execute(
+                    "SELECT op_id FROM admin_key_operations "
+                    "WHERE key_id = ? AND status = 'pending'",
+                    (key_id,),
+                ).fetchone()
+                if pending_handoff is not None:
+                    handoff_op_id = pending_handoff["op_id"]
+                    conn.execute(
+                        "UPDATE admin_key_operations SET status = 'compensated', "
+                        "updated_at = ? WHERE op_id = ?",
+                        (revoked_at_iso, handoff_op_id),
+                    )
+                    handoff_event = conn.execute(
+                        "SELECT event_type, payload_json, created_at "
+                        "FROM pending_admin_events WHERE op_id = ?",
+                        (handoff_op_id,),
+                    ).fetchone()
+                    is_unrecorded_create = False
+                    handoff_payload: dict[str, Any] | None = None
+                    if (
+                        handoff_event is not None
+                        and handoff_event["event_type"] == "key_create"
+                    ):
+                        try:
+                            decoded_payload = json.loads(handoff_event["payload_json"])
+                        except (TypeError, ValueError) as exc:
+                            conn.execute("ROLLBACK")
+                            raise StateUnavailableError(
+                                "invalid_pending_admin_event"
+                            ) from exc
+                        if not isinstance(decoded_payload, dict):
+                            conn.execute("ROLLBACK")
+                            raise StateUnavailableError("invalid_pending_admin_event")
+                        handoff_payload = decoded_payload
+                        is_unrecorded_create = (
+                            handoff_payload.get("audit_committed") is not True
+                        )
+                    if is_unrecorded_create:
+                            # The key-create audit write did not happen yet.
+                            # Preserve a tokenless create row under the normal
+                            # non-handoff identity so replay can emit it after
+                            # the audit store recovers, while the original
+                            # handoff mapping remains a terminal tombstone.
+                            audit_only_op_id = f"create:{key_id}"
+                            handoff_payload = {
+                                "op_id": audit_only_op_id,
+                                "key_id": key_id,
+                                "agent_id": public["agent_id"],
+                                "agent_name": public["agent_name"],
+                                "scopes": public["scopes"],
+                                "peer_uid": handoff_payload.get("peer_uid"),
+                                "lifecycle_kind": "key_issued",
+                                "handoff_pending": False,
+                            }
+                            conn.execute(
+                                """
+                                UPDATE pending_admin_events
+                                SET op_id = ?, payload_json = ?
+                                WHERE op_id = ?
+                                """,
+                                (
+                                    audit_only_op_id,
+                                    json.dumps(handoff_payload, separators=(",", ":")),
+                                    handoff_op_id,
+                                ),
+                            )
+                    else:
+                        conn.execute(
+                            "DELETE FROM pending_admin_events WHERE op_id = ?",
+                            (handoff_op_id,),
+                        )
                 if not record.is_revoked:
                     conn.execute(
                         "UPDATE keys SET revoked_at = ?, revoke_op_id = ? WHERE key_id = ?",
@@ -460,11 +876,19 @@ class KeyStore:
                     payload = {
                         "op_id": op_id,
                         "key_id": key_id,
-                        "agent_id": record.agent_id,
-                        "agent_name": record.agent_name,
+                        "agent_id": public["agent_id"],
+                        "agent_name": public["agent_name"],
+                        "scopes": public["scopes"],
                         "revoked_at": revoked_at_iso,
                         "peer_uid": peer_uid,
                     }
+                    # Lifecycle metadata and projected scopes are deliberately
+                    # kept in the pending-event payload.  No raw key material
+                    # or credential-shaped scope enters this durable record.
+                    if lifecycle_kind is not None:
+                        payload["lifecycle_kind"] = lifecycle_kind
+                    if replacement_key_id is not None:
+                        payload["replacement_key_id"] = replacement_key_id
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO pending_admin_events
@@ -478,8 +902,10 @@ class KeyStore:
                             revoked_at_iso,
                         ),
                     )
-                    conn.execute("COMMIT")
                     self._enforce_db_permissions()
+                    if before_commit is not None:
+                        before_commit()
+                    conn.execute("COMMIT")
                     updated = KeyRecord(
                         key_id=record.key_id,
                         agent_id=record.agent_id,
@@ -495,6 +921,13 @@ class KeyStore:
                     "SELECT op_id FROM pending_admin_events WHERE op_id = ?",
                     (op_id,),
                 ).fetchone()
+                # A legacy already-revoked row may still carry an active
+                # handoff mapping.  The cleanup above is a real mutation, so
+                # apply the same permission preparation and cancellation guard
+                # before publishing its commit.
+                self._enforce_db_permissions()
+                if before_commit is not None:
+                    before_commit()
                 conn.execute("COMMIT")
                 return record, True, op_id, (pending_row is not None)
             except KeyNotFoundError:
@@ -502,10 +935,16 @@ class KeyStore:
             except sqlite3.DatabaseError as exc:
                 try:
                     conn.execute("ROLLBACK")
-                except Exception:
+                except sqlite3.DatabaseError:
                     pass
                 self._fail_state("db_write_error")
                 raise StateUnavailableError("db_write_error") from exc
+            except (OSError, RuntimeError, TypeError, ValueError):
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.DatabaseError:
+                    pass
+                raise
 
     def record_pending_admin_event(
         self,
@@ -514,6 +953,7 @@ class KeyStore:
         event_type: str,
         payload: dict[str, Any],
         created_at_iso: str,
+        preserve_health: bool = False,
     ) -> None:
         with self._lock:
             conn, _vkey = self._require_healthy()
@@ -536,9 +976,14 @@ class KeyStore:
             except sqlite3.DatabaseError as exc:
                 try:
                     conn.execute("ROLLBACK")
-                except Exception:
+                except sqlite3.DatabaseError:
                     pass
-                self._fail_state("db_write_error")
+                # A post-commit handoff marker is best-effort bookkeeping.  A
+                # one-shot SQLite fault must still leave the live connection
+                # usable for the compensating revoke of the already-issued
+                # key.  Other callers retain the fail-closed state transition.
+                if not preserve_health:
+                    self._fail_state("db_write_error")
                 raise StateUnavailableError("db_write_error") from exc
 
     def clear_pending_admin_event(self, op_id: str) -> None:
@@ -553,7 +998,7 @@ class KeyStore:
             except sqlite3.DatabaseError as exc:
                 try:
                     conn.execute("ROLLBACK")
-                except Exception:
+                except sqlite3.DatabaseError:
                     pass
                 self._fail_state("db_write_error")
                 raise StateUnavailableError("db_write_error") from exc
@@ -579,3 +1024,25 @@ class KeyStore:
                     }
                 )
             return events
+
+    def get_pending_admin_event(self, op_id: str) -> dict[str, Any] | None:
+        """Return one pending admin event without changing its durable state."""
+        with self._lock:
+            conn, _vkey = self._require_healthy()
+            try:
+                row = conn.execute(
+                    "SELECT op_id, event_type, payload_json, created_at "
+                    "FROM pending_admin_events WHERE op_id = ?",
+                    (op_id,),
+                ).fetchone()
+            except sqlite3.DatabaseError as exc:
+                self._fail_state("db_read_error")
+                raise StateUnavailableError("db_read_error") from exc
+            if row is None:
+                return None
+            return {
+                "op_id": row["op_id"],
+                "event_type": row["event_type"],
+                "payload": json.loads(row["payload_json"]),
+                "created_at": row["created_at"],
+            }
