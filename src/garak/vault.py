@@ -408,14 +408,22 @@ class BitwardenCLIAdapter:
             self._last_health_state = "vault_unavailable"
             raise VaultMalformedResponseError()
 
+        status = data.get("status")
+        if not isinstance(status, str):
+            self._last_health_state = "vault_unavailable"
+            raise VaultMalformedResponseError()
+        # The CLI reports a logged-out profile with a null serverUrl and no account. Name that
+        # state before the URL checks, which would otherwise file the commonest
+        # operator-recoverable state as a malformed response.
+        if status == "unauthenticated":
+            self._last_health_state = "unauthenticated"
+            raise VaultUnauthenticatedError("unauthenticated")
+
         expected_url = _normalize_url(self._config.vault_url)
         server_url = data.get("serverUrl")
-        status = data.get("status")
         user_email = data.get("userEmail")
-        if (
-            not isinstance(server_url, str)
-            or not isinstance(status, str)
-            or (user_email is not None and not isinstance(user_email, str))
+        if not isinstance(server_url, str) or (
+            user_email is not None and not isinstance(user_email, str)
         ):
             self._last_health_state = "vault_unavailable"
             raise VaultMalformedResponseError()
@@ -423,10 +431,6 @@ class BitwardenCLIAdapter:
         if actual_url != expected_url:
             self._last_health_state = "wrong_server"
             raise VaultWrongServerError("wrong_server_url")
-
-        if status == "unauthenticated":
-            self._last_health_state = "unauthenticated"
-            raise VaultUnauthenticatedError("unauthenticated")
 
         if user_email and user_email.lower() != self._config.vault_account.lower():
             self._last_health_state = "wrong_server"

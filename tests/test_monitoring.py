@@ -582,3 +582,23 @@ def test_pending_alert_age_is_reported_from_fake_clock(short_home: Path):
         assert metrics["oldest_pending_alert_age_seconds"] == pytest.approx(42.5)
     finally:
         service.shutdown()
+
+
+@pytest.mark.parametrize("state", ["unauthenticated", "master_unavailable", "busy"])
+def test_health_alert_keeps_the_vault_state_name(short_home: Path, state: str):
+    """The vault adapter can report these states; the alert log read them back as ``unknown``."""
+    clock = FakeClock()
+    vault = _SyntheticVault((False, state))
+    service, alerts = _service(short_home, clock, vault=vault)
+    try:
+        assert service.poll_health_once() == (503, state)
+        assert alerts.list_alerts() == []
+        clock.advance(300.0)
+        assert service.poll_health_once() == (503, state)
+        events = alerts.list_alerts()
+        assert len(events) == 1
+        assert events[0]["rule"] == "health_not_ready"
+        assert events[0]["severity"] == "critical"
+        assert events[0]["health_state"] == state
+    finally:
+        service.shutdown()

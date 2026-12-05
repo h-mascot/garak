@@ -4,6 +4,17 @@
 Vaultwarden/Bitwarden-compatible vault through the `bw` CLI with per-agent
 scoped keys, bounded reads, a durable audit log, and local anomaly alerts.
 
+## Version 1.1.1
+
+Patch release. `garak status`, `/health`, and `garak doctor` now name a
+logged-out vault profile `unauthenticated`. The `bw` CLI reports that state
+with a null server URL and no account. 1.1.0 checked the server URL first, so
+the daemon reported `vault_unavailable` and `garak doctor` reported a wrong
+server (1.1.0's predecessor reported `wrong_server`), which sends the
+operator to fix a URL instead of logging the profile in. The health alert for
+this state is now recorded and delivered as `unauthenticated` instead of
+`unknown`, and the same holds for `master_unavailable` and `busy`.
+
 ## Version 1.1.0
 
 This release includes durable health monitoring and delivery, health/key

@@ -21,7 +21,9 @@ from garak.config import GarakConfig, ListenerAddress
 from garak.errors import (
     MasterUnavailableError,
     VaultMalformedResponseError,
+    VaultUnauthenticatedError,
     VaultUnavailableError,
+    VaultWrongServerError,
 )
 from garak.keystore import KeyStore
 from garak.master import FakeMasterProvider, KeychainHelperMasterProvider
@@ -319,3 +321,59 @@ def test_health_monitor_survives_one_failed_iteration_and_recovers(
     finally:
         service.stop_health_monitor(timeout=1.0)
         service.shutdown()
+
+
+def test_logged_out_profile_reports_unauthenticated_for_the_real_cli_shape(
+    short_home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The CLI prints a null serverUrl and no account for a logged-out profile.
+
+    Shape captured from the vendored CLI on a logged-out isolated profile (2026-12-05). Earlier fixtures gave a
+    logged-out profile a string serverUrl, so the state fell through to ``vault_unavailable`` and the recovery hint
+    for a missing login never reached an operator.
+    """
+    config = _config(short_home)
+    adapter = BitwardenCLIAdapter(
+        config, FakeMasterProvider(master="fixture-master"), clock=FakeClock()
+    )
+    logged_out = json.dumps(
+        {"serverUrl": None, "lastSync": None, "status": "unauthenticated"}
+    ).encode() + b"\n"
+
+    def fake_run_bw(args: list[str], **_kwargs: Any):
+        assert args[0] == "status"
+        return 0, logged_out, b""
+
+    monkeypatch.setattr(adapter, "_run_bw", fake_run_bw)
+    assert adapter.check_health() == (False, "unauthenticated")
+    assert adapter._last_health_state == "unauthenticated"
+    with pytest.raises(VaultUnauthenticatedError) as exc_info:
+        adapter._check_status_locked(1010.0)
+    assert exc_info.value.reason == "unauthenticated"
+
+
+def test_wrong_server_with_a_logged_in_profile_is_still_wrong_server(
+    short_home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The logged-out shortcut must not swallow a logged-in profile that points elsewhere."""
+    config = _config(short_home)
+    adapter = BitwardenCLIAdapter(
+        config, FakeMasterProvider(master="fixture-master"), clock=FakeClock()
+    )
+    elsewhere = json.dumps(
+        {
+            "serverUrl": "https://127.0.0.1:19999",
+            "status": "locked",
+            "userEmail": "fixture@example.invalid",
+        }
+    ).encode()
+
+    def fake_run_bw(args: list[str], **_kwargs: Any):
+        assert args[0] == "status"
+        return 0, elsewhere, b""
+
+    monkeypatch.setattr(adapter, "_run_bw", fake_run_bw)
+    with pytest.raises(VaultWrongServerError) as exc_info:
+        adapter._check_status_locked(1010.0)
+    assert exc_info.value.reason == "wrong_server_url"
+    assert adapter._last_health_state == "wrong_server"

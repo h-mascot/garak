@@ -605,13 +605,19 @@ def _vault_profile_check_locked(config: GarakConfig) -> DoctorCheck:
     if not isinstance(data, dict):
         return _check("vault_profile", "fail", "Bitwarden status returned an invalid shape")
 
+    status = data.get("status")
+    if not isinstance(status, str):
+        return _check("vault_profile", "fail", "Bitwarden status returned an invalid status")
+    # The CLI reports a logged-out profile with a null serverUrl and no account. Name that
+    # state before the server check, which would otherwise send the operator to fix a URL
+    # that is simply absent.
+    if status == "unauthenticated":
+        return _check("vault_profile", "fail", "Bitwarden profile is unauthenticated")
+
     expected_url = config.vault_url.rstrip("/")
     actual_url = data.get("serverUrl")
     if not isinstance(actual_url, str) or actual_url.rstrip("/") != expected_url:
         return _check("vault_profile", "fail", "Bitwarden profile points at the wrong server")
-    status = data.get("status")
-    if not isinstance(status, str):
-        return _check("vault_profile", "fail", "Bitwarden status returned an invalid status")
     if status in {"locked", "unlocked", "authenticated"}:
         account = data.get("userEmail")
         if not isinstance(account, str):
@@ -626,8 +632,6 @@ def _vault_profile_check_locked(config: GarakConfig) -> DoctorCheck:
         return _check("vault_profile", "ok", "Bitwarden profile is authenticated and locked")
     if status == "authenticated":
         return _check("vault_profile", "ok", "Bitwarden profile is authenticated")
-    if status == "unauthenticated":
-        return _check("vault_profile", "fail", "Bitwarden profile is unauthenticated")
     if status == "unlocked":
         return _check("vault_profile", "warn", "Bitwarden profile is unlocked; lock it before unattended use")
     return _check("vault_profile", "fail", "Bitwarden profile returned an unknown status")

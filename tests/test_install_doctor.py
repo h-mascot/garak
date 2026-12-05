@@ -73,7 +73,7 @@ if [ -f "__MUTATE__" ]; then
   chmod 600 "$profile/data.json"
 fi
 if [ ! -f "$profile/data.json" ]; then
-  printf '{\"status\":\"unauthenticated\",\"serverUrl\":\"https://127.0.0.1:18223\",\"userEmail\":\"fixture@example.invalid\"}\\n'
+  printf '{\"serverUrl\":null,\"lastSync\":null,\"status\":\"unauthenticated\"}\\n'
   exit 0
 fi
 cat "$profile/data.json"
@@ -1737,3 +1737,54 @@ def test_doctor_uses_leaf_only_home_paths_and_fixed_supervisor_hint(
     assert rc == 0, err
     assert "<home>/marker.json" in machine
     assert str(nested_config) not in machine
+
+
+def test_doctor_names_logged_out_profile_for_the_real_cli_shape(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """A logged-out CLI profile has a null serverUrl and no account (captured 2026-12-05).
+
+    Doctor used to check the server URL first and reported this state as a wrong server, which sends the operator
+    to reconfigure the URL instead of logging the profile in.
+    """
+    config, home, profile, _log = _prepare_doctor_fixture(
+        tmp_path, status="unauthenticated"
+    )
+    (profile / "data.json").write_text(
+        json.dumps({"serverUrl": None, "lastSync": None, "status": "unauthenticated"})
+        + "\n",
+        encoding="utf-8",
+    )
+    rc, out, err = _invoke(
+        ["doctor", "--home", str(home), "--config", str(config), "--json"], capsys
+    )
+    assert rc == 1
+    rows = _check_rows(_doctor_json(out))
+    assert rows["vault_profile"]["status"] == "fail"
+    assert "unauthenticated" in rows["vault_profile"]["detail"]
+    assert "wrong server" not in rows["vault_profile"]["detail"]
+
+
+def test_doctor_still_reports_a_logged_in_profile_on_the_wrong_server(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """The logged-out shortcut must not relabel a logged-in profile that points at another server."""
+    config, home, profile, _log = _prepare_doctor_fixture(tmp_path, status="locked")
+    (profile / "data.json").write_text(
+        json.dumps(
+            {
+                "serverUrl": "https://127.0.0.1:19999",
+                "status": "locked",
+                "userEmail": "fixture@example.invalid",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc, out, _err = _invoke(
+        ["doctor", "--home", str(home), "--config", str(config), "--json"], capsys
+    )
+    assert rc == 1
+    rows = _check_rows(_doctor_json(out))
+    assert rows["vault_profile"]["status"] == "fail"
+    assert "wrong server" in rows["vault_profile"]["detail"]
