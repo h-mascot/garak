@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,23 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HELPER = REPO_ROOT / "examples" / "hermes_env_helper.sh"
+
+# These tests launch real processes (the helper's shell, its Python, and the
+# stub client), so every bound that the stub must beat has to hold on a loaded
+# host, not only on an idle one. The helper's deadline starts when it launches
+# client. On a loaded 18-core host a stub needed more than 0.40 seconds to
+# write its first marker in 1 of 25 runs: the helper then killed a client
+# that had not started, which is correct, and the test saw no attempt. The
+# deadline below leaves that start ample room, and it costs wall time only
+# where a test waits for it to pass. Tests of the attempt deadline leave the
+# total budget at the helper's default, so a slow host cannot turn the
+# expected diagnostic into the budget one.
+CLIENT_DEADLINE = 5.0
+# Stops a broken helper from holding the suite; never a measured bound.
+OUTER_TIMEOUT = 20.0
+# Longer than CLIENT_DEADLINE, so a hanging stub is ended by the helper's
+# deadline and never by its own exit.
+HANG_SECONDS = 30.0
 
 
 def _load_helper_engine() -> dict[str, Any]:
@@ -68,7 +86,7 @@ def _make_stub(
         [
             "  *) code=0; output=; error=; delay=0; hang=0 ;;",
             "esac",
-            '[ "$hang" = 1 ] && { printf "%s" "$output"; printf "%s" "$error" >&2; exec sleep "$delay"; }',
+            '[ "$hang" = 1 ] && { printf "%s" "$output"; printf "%s" "$error" >&2; printf "%s" "$$" > "$stub_dir/pid-$count"; exec sleep "$delay"; }',
             '[ "$delay" = 0 ] || sleep "$delay"',
             'printf "%s" "$output"',
             'printf "%s" "$error" >&2',
@@ -91,7 +109,7 @@ def _run_helper(
     hangs: list[bool] | None = None,
     env_updates: dict[str, str] | None = None,
     env_remove: tuple[str, ...] = (),
-    timeout: float = 2.0,
+    timeout: float = OUTER_TIMEOUT,
 ) -> tuple[subprocess.CompletedProcess[bytes], list[dict[str, Any]]]:
     stub_bin, stub_dir = _make_stub(
         tmp_path, codes=codes, outputs=outputs, errors=errors, delays=delays, hangs=hangs
@@ -146,9 +164,31 @@ def _run_helper(
                     if (stub_dir / f"end-{index}").exists()
                     else None
                 ),
+                # Written last, once the output is out and the stub is about to
+                # hang. Absent when the stub never got that far.
+                "pid": (
+                    int((stub_dir / f"pid-{index}").read_text(encoding="utf-8"))
+                    if (stub_dir / f"pid-{index}").exists()
+                    else None
+                ),
             }
         )
     return result, records
+
+
+def _process_exited(pid: int, until: float) -> bool:
+    """True once the process is gone, provided that happens before `until`."""
+    while time.monotonic() < until:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            # Observed too late to count: the stub may simply have run out its
+            # sleep.
+            return time.monotonic() < until
+        except PermissionError:
+            pass
+        time.sleep(0.01)
+    return False
 
 
 @pytest.mark.parametrize(
@@ -246,7 +286,7 @@ def test_helper_retries_transient_exit_with_actual_backoff():
 
 
 def test_helper_exhaustion_discards_partial_output_and_client_stderr(tmp_path: Path):
-    # Immediate synthetic children still need startup headroom for both launches.
+    # Both launches must start and finish inside their own attempt deadline.
     result, records = _run_helper(
         tmp_path,
         codes=[6, 6],
@@ -254,17 +294,56 @@ def test_helper_exhaustion_discards_partial_output_and_client_stderr(tmp_path: P
         errors=["fixture-client-one\n", "fixture-client-two\n"],
         env_updates={
             "GARAK_HELPER_ATTEMPTS": "2",
-            "GARAK_HELPER_TIMEOUT": "1.25",
+            "GARAK_HELPER_TIMEOUT": str(CLIENT_DEADLINE),
             "GARAK_HELPER_BACKOFF": "0.01",
-            "GARAK_HELPER_BUDGET": "3.0",
         },
-        timeout=5.0,
     )
     assert result.returncode == 4
     assert result.stdout == b""
     assert b"fixture-client" not in result.stderr
     assert result.stderr == b"helper_attempts_exhausted\n"
     assert len(records) == 2
+    # Each child reached its final write. The exit code is proven by the
+    # in-process companion test below.
+    assert all(record["finished"] is not None for record in records)
+
+
+def test_helper_exhaustion_comes_from_clients_that_exit_on_their_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # The helper reports the same diagnostic for a client it killed at the
+    # deadline and for one that exits 6, so the test above cannot tell the two
+    # apart from outside. Run the helper's real attempt against the real stub
+    # in-process and read what the helper saw on each attempt.
+    stub_bin, stub_dir = _make_stub(tmp_path, codes=[6, 6], outputs=["one", "two"])
+    monkeypatch.setenv("STUB_DIR", str(stub_dir))
+    engine = _load_helper_engine()
+    seen: list[tuple[Any, ...]] = []
+
+    def run_once(*args: Any) -> tuple[Any, ...]:
+        result = engine["_run_once"](*args)
+        seen.append(result)
+        return result
+
+    status, _ = engine["_retry_attempts"](
+        str(stub_bin / "garak"),
+        "fixture/helper-item",
+        None,
+        "fixture-helper-key",
+        str(tmp_path),
+        2,
+        CLIENT_DEADLINE,
+        0.01,
+        engine["DEFAULT_BUDGET"],
+        started=time.monotonic(),
+        monotonic=time.monotonic,
+        sleep=time.sleep,
+        run_once=run_once,
+    )
+    assert status == "exhausted"
+    # Exit code, captured output, timed out, overflowed: each client ran to
+    # its own exit.
+    assert seen == [(6, b"one", False, False), (6, b"two", False, False)]
 
 
 def test_helper_budget_shorter_than_attempt_returns_before_client_launch(tmp_path: Path):
@@ -299,25 +378,31 @@ def test_helper_missing_required_configuration_has_no_client_call(tmp_path: Path
 
 
 def test_helper_hard_timeout_kills_client_and_discards_output(tmp_path: Path):
+    # Taken before launch. The stub sleeps HANG_SECONDS once it is up, so it
+    # cannot exit on its own before launch plus HANG_SECONDS: a process still
+    # alive at the cutoff, a second earlier, was never killed.
+    cutoff = time.monotonic() + HANG_SECONDS - 1.0
     result, records = _run_helper(
         tmp_path,
         codes=[0],
         outputs=["late partial output"],
         errors=["fixture late stderr\n"],
-        delays=[0.60],
+        delays=[HANG_SECONDS],
         hangs=[True],
         env_updates={
             "GARAK_HELPER_ATTEMPTS": "1",
-            "GARAK_HELPER_TIMEOUT": "0.40",
-            "GARAK_HELPER_BUDGET": "0.60",
+            "GARAK_HELPER_TIMEOUT": str(CLIENT_DEADLINE),
         },
-        timeout=1.5,
     )
     assert result.returncode == 4
     assert result.stdout == b""
     assert b"fixture late stderr" not in result.stderr
     assert result.stderr == b"helper_attempts_exhausted\n"
     assert len(records) == 1
+    # The stub was up, had written its output and was hanging: the helper
+    # killed it and it is gone.
+    assert records[0]["pid"] is not None
+    assert _process_exited(records[0]["pid"], cutoff)
 
 
 @pytest.mark.parametrize("mode, accepted", [(0o400, True), (0o700, False)])
@@ -355,8 +440,7 @@ def test_helper_rejects_child_output_over_64_kib(tmp_path: Path, stream: str):
         errors=[output] if stream == "stderr" else None,
         env_updates={
             "GARAK_HELPER_ATTEMPTS": "1",
-            "GARAK_HELPER_TIMEOUT": "1.0",
-            "GARAK_HELPER_BUDGET": "2.0",
+            "GARAK_HELPER_TIMEOUT": str(CLIENT_DEADLINE),
         },
     )
     assert result.returncode == 4
