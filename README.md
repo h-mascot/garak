@@ -4,6 +4,20 @@
 Vaultwarden/Bitwarden-compatible vault through the `bw` CLI with per-agent
 scoped keys, bounded reads, a durable audit log, and local anomaly alerts.
 
+## Version 1.1.4
+
+Patch release. `garak doctor` now accepts large Bitwarden profiles. The
+Bitwarden CLI keeps the whole encrypted vault in the profile's `data.json`,
+about 1.4 KB per vault item. 1.1.0 through 1.1.3 limited that read to 1 MiB,
+so `doctor` failed every installation with more than roughly 750 vault items:
+`vault_profile` reported `fail` with `Bitwarden profile data exceeds the read
+limit`, `garak install` then exited 1, and a health check that should have
+passed stopped a working installation from being upgraded. The limit is now
+64 MiB (roughly 45,000 items) and still holds: a larger profile fails the
+same way, and doctor still never runs `bw` for it. Every other read keeps its
+1 MiB limit, because none of them grows with the vault. The daemon never
+reads this file and was not affected.
+
 ## Version 1.1.3
 
 Patch release. `garak doctor` now warns when no alert route is configured:
@@ -173,8 +187,11 @@ certificate metadata. Doctor itself uses no network and performs no vault
 login. It stages a temporary owner-only vault profile copy. Configure only
 trusted status and helper executables. These child processes run with the
 operator's permissions and control their own filesystem and network activity.
-Config, CA, profile, listener, pending-alert, and status-output reads are
-bounded. Listener status uses the daemon's private listener snapshot and a PID
+Config, CA, listener, pending-alert, and status-output reads are
+bounded at 1 MiB. The vault profile is read whole because it holds the
+encrypted vault; that read is bounded at 64 MiB (about 45,000 vault items),
+and a larger profile fails the `vault_profile` check without running `bw`.
+Listener status uses the daemon's private listener snapshot and a PID
 check. Doctor emits human or JSON diagnostics and exits 1 when a capability
 check fails. Pass `--service-label` to check a supervisor installed with a
 custom label. Doctor checks the selected label and uses the persisted PATH

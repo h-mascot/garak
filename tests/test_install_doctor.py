@@ -1154,12 +1154,78 @@ def test_doctor_status_uses_disposable_profile_and_preserves_existing_profile_tr
     assert str(profile) not in calls
 
 
+def _write_status_only_bw(root: Path) -> tuple[Path, Path]:
+    """Return a fake ``bw`` that reports a small status for any profile.
+
+    The shared fake echoes the whole profile file as its status output. The
+    real ``bw status`` prints a few hundred bytes however large the vault is,
+    so it is the right stand-in for a large-profile test.
+    """
+    script = root / "fake-bw-status"
+    log = root / "bw-status-calls.jsonl"
+    script.write_text(
+        r"""#!/bin/sh
+set -eu
+profile=${BITWARDENCLI_APPDATA_DIR:?missing profile}
+printf 'profile=%s args=%s bytes=%s\n' "$profile" "$*" "$(wc -c < "$profile/data.json" | tr -d ' ')" >> "__LOG__"
+printf '{"status":"locked","serverUrl":"https://127.0.0.1:18223","userEmail":"fixture@example.invalid"}\n'
+""".replace(
+            "__LOG__", os.fspath(log)
+        ),
+        encoding="utf-8",
+    )
+    _chmod(script, 0o700)
+    return script, log
+
+
+def _large_profile_bytes(item_count: int) -> bytes:
+    """Build a profile shaped like a real one: one encrypted item per entry."""
+    items = {
+        f"{index:08d}-0000-4000-8000-00000000000{index % 10}": {
+            "id": f"{index:08d}-0000-4000-8000-00000000000{index % 10}",
+            "organizationId": None,
+            "folderId": None,
+            "type": 1,
+            "name": "2." + "A" * 180,
+            "notes": None,
+            "login": {
+                "username": "2." + "B" * 120,
+                "password": "***" + "C" * 200,
+                "totp": None,
+            },
+            "fields": [
+                {"name": "2." + "D" * 80, "value": "2." + "E" * 120, "type": 0}
+            ],
+            "favorite": False,
+            "reprompt": 0,
+            "revisionDate": "2026-01-01T00:00:00.000Z",
+        }
+        for index in range(item_count)
+    }
+    profile = {
+        "__proto__": {},
+        "global_account_accounts": {},
+        "authenticatedAccounts": {},
+        "user_user-acct-ciphers_ciphers": items,
+        "user_user-acct_profile": {
+            "userId": "user",
+            "email": "fixture@example.invalid",
+        },
+    }
+    return (json.dumps(profile, indent=2) + "\n").encode("utf-8")
+
+
 def test_doctor_rejects_an_oversized_profile_without_running_bw(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    # The real ceiling is 64 MiB (_MAX_PROFILE_BYTES). Lower it here so the
+    # refusal path runs without writing that much to a temporary disk.
+    monkeypatch.setattr(doctor_module, "_MAX_PROFILE_BYTES", 4096)
     config, home, profile, bw_log = _prepare_doctor_fixture(tmp_path, status="locked")
     profile_path = profile / "data.json"
-    profile_path.write_bytes(b"{" + (b"x" * (1024 * 1024)) + b"}")
+    profile_path.write_bytes(b"{" + (b"x" * 4096) + b"}")
     _chmod(profile_path, 0o600)
 
     rc, out, err = _invoke(
@@ -1171,6 +1237,51 @@ def test_doctor_rejects_an_oversized_profile_without_running_bw(
     assert row["status"] == "fail"
     assert "exceeds the read limit" in row["detail"]
     assert not bw_log.exists()
+    assert not list((home / "run").glob(".doctor-bw-*"))
+
+
+def test_doctor_accepts_a_vault_profile_larger_than_one_mebibyte(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    # A Bitwarden profile holds the whole encrypted vault, about 1.4 KB per
+    # item. The 1 MiB ceiling shipped through 1.1.3 failed doctor for every
+    # installation past roughly 750 items.
+    status_bw, bw_log = _write_status_only_bw(tmp_path)
+    _shared_config, home, profile, _shared_log = _prepare_doctor_fixture(
+        tmp_path, status="locked"
+    )
+    profile_bytes = _large_profile_bytes(2000)
+    assert len(profile_bytes) > 1024 * 1024
+    profile_path = profile / "data.json"
+    profile_path.write_bytes(profile_bytes)
+    _chmod(profile_path, 0o600)
+    config = _write_config(
+        tmp_path / "config.json",
+        home=home,
+        bw=status_bw,
+        master_file=tmp_path / "master.txt",
+        extra={"vault_ca_cert": None},
+    )
+
+    rc, out, err = _invoke(
+        ["doctor", "--home", str(home), "--config", str(config), "--json"], capsys
+    )
+
+    assert rc == 0, err
+    row = _check_rows(_doctor_json(out))["vault_profile"]
+    assert row["status"] == "ok"
+    assert "authenticated and locked" in row["detail"]
+    calls = bw_log.read_text(encoding="utf-8")
+    staged = re.search(
+        r"^profile=(\S+) args=status --nointeraction bytes=(\d+)$", calls, re.M
+    )
+    assert staged is not None, calls
+    # bw saw a complete copy under the private run directory, never the profile.
+    assert int(staged.group(2)) == len(profile_bytes)
+    assert Path(staged.group(1)).parent == home / "run"
+    assert str(profile) not in calls
+    assert profile_path.read_bytes() == profile_bytes
+    assert not list((home / "run").glob(".doctor-bw-*"))
 
 
 def test_doctor_rejects_oversized_bw_status_output(

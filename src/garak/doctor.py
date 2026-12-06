@@ -40,7 +40,13 @@ _OPTIONAL_PRIVATE_DIRS = ("run", "data")
 _LISTENER_SNAPSHOT_NAME = "listeners.json"
 _HELPER_SELFTEST_TIMEOUT_SECONDS = 5.0
 _BW_STATUS_TIMEOUT_SECONDS = 5.0
-_MAX_PROFILE_BYTES = 1024 * 1024
+# The Bitwarden CLI stores the whole encrypted vault in the profile's data.json,
+# about 1.4 KB per vault item. The earlier 1 MiB ceiling rejected every profile
+# past roughly 750 items, so doctor failed healthy installations with a large
+# vault. 64 MiB admits roughly 45,000 items and still bounds the read, the
+# parse, and the staged copy. Status output and every other read keep their
+# 1 MiB limits because none of them scales with the vault.
+_MAX_PROFILE_BYTES = 64 * 1024 * 1024
 _MAX_STATUS_BYTES = 1024 * 1024
 _MAX_CONFIG_BYTES = CONFIG_MAX_BYTES
 _MAX_CA_BYTES = 1024 * 1024

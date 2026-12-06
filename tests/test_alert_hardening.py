@@ -862,7 +862,7 @@ def test_version_option_is_top_level(capsys: pytest.CaptureFixture[str]):
     with pytest.raises(SystemExit) as exc_info:
         cli_main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "garak 1.1.3"
+    assert capsys.readouterr().out.strip() == "garak 1.1.4"
 
 
 def test_malformed_legacy_alert_shapes_are_safe_for_metrics_and_listing(short_home: Path):
