@@ -223,7 +223,9 @@ def test_legacy_provider_is_supported_and_ignored_deadline_is_bounded(
         def get_master(self) -> str:
             self.calls += 1
             self.started.set()
-            self.release.wait(timeout=1.0)
+            # Long enough that returning at the 0.05 s deadline and waiting for
+            # the provider stay far apart on a loaded host.
+            self.release.wait(timeout=30.0)
             return "fixture-master"
 
     provider = _LegacyProvider()
@@ -240,8 +242,9 @@ def test_legacy_provider_is_supported_and_ignored_deadline_is_bounded(
     with pytest.raises(MasterUnavailableError, match="master_provider_timeout"):
         adapter._unlock_locked(1000.05)
     elapsed = time.monotonic() - started
-    assert provider.started.wait(timeout=1.0)
-    assert elapsed < 0.25
+    assert provider.started.wait(timeout=5.0)
+    # Returns near its deadline (0.05 s), long before the provider's own wait ends.
+    assert elapsed < 5.0
 
     # A timed-out legacy call remains in flight and cannot be duplicated.
     with pytest.raises(MasterUnavailableError, match="master_provider_busy"):

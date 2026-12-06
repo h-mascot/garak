@@ -410,13 +410,26 @@ sys.stdout.write({secret_master!r})
         encoding="utf-8",
     )
     helper_slow.chmod(0o700)
+    # The helper's own deadline (0.5 s) has to fire inside the compatibility
+    # boundary's deadline (20 s). A default call gives both boundaries the same
+    # deadline, and which one reports first then depends on host load.
     with pytest.raises(MasterUnavailableError) as timed_out:
         KeychainHelperMasterProvider(
-            helper_slow, "fixture-service", "fixture-account", timeout=0.2
-        ).get_master()
+            helper_slow, "fixture-service", "fixture-account", timeout=0.5
+        ).get_master(timeout=20.0)
     assert timed_out.value.reason == "keychain_helper_timeout"
     assert timed_out.value.__cause__ is None
     assert leaked not in repr(timed_out.value)
+    # The default call stays bounded and reports a timeout, of one kind or the other.
+    with pytest.raises(MasterUnavailableError) as bounded:
+        KeychainHelperMasterProvider(
+            helper_slow, "fixture-service", "fixture-account", timeout=0.2
+        ).get_master()
+    assert bounded.value.reason in {
+        "keychain_helper_timeout",
+        "master_provider_timeout",
+    }
+    assert leaked not in repr(bounded.value)
 
     with pytest.raises(MasterUnavailableError, match="keychain_helper_not_absolute"):
         KeychainHelperMasterProvider(Path("rel/helper"), "s", "a").get_master()
