@@ -4,6 +4,17 @@
 Vaultwarden/Bitwarden-compatible vault through the `bw` CLI with per-agent
 scoped keys, bounded reads, a durable audit log, and local anomaly alerts.
 
+## Version 1.1.3
+
+Patch release. `garak doctor` now warns when no alert route is configured:
+`alerts.delivery` omitted, set to `null`, or set to `{"type": "none"}`. Garak
+still records alerts in that state but sends no notification. In 1.1.2 the
+`alert_delivery` check reported `ok` even when no route was configured. The
+warning names the fix (set `alerts.delivery` to a command or webhook, then run
+`garak alert retry`) and alone leaves the exit status at 0, because a disabled
+route is a valid choice for an install that is watched locally. A valid
+command or webhook route still reports `ok`, and doctor never delivers.
+
 ## Version 1.1.2
 
 Patch release. `garak doctor` now explains the supervisor check (the
@@ -122,7 +133,8 @@ to 64 events. Each route has a 10-second default timeout. Explicit retry queues
 selected attempts and reports `attempted` separately from `delivered`. A queued
 attempt may still fail or remain pending. To give an operator an external notice,
 configure alerts.delivery as command (metadata JSON on stdin) or webhook
-(metadata JSON POST). Webhooks require `https://`. Plaintext `http://` is
+(metadata JSON POST). Without a route, alerts stay in local state and nobody
+is told; `garak doctor` warns. Webhooks require `https://`. Plaintext `http://` is
 accepted only for loopback receivers (`127.0.0.0/8` or `::1`). Delivery
 payloads contain typed alert metadata. Unknown-source and repeated-denial alerts
 include a validated `peer_ip` when available. Outage and recovery alerts include
@@ -173,8 +185,11 @@ users can read fails with its mode and the `chmod 600` command that fixes it,
 one that differs from the installer's plan names the keys that differ (other
 keys in the file are counted, never echoed), and an
 interpreter reached through a symlink counts as the installer's interpreter.
-A malformed alert delivery status fails the pending-alert check. Invalid
-configuration produces a fixed diagnostic and exit 2.
+A malformed alert delivery status fails the pending-alert check. With no
+alert route configured (`alerts.delivery` omitted, `null`, or
+`{"type": "none"}`), the alert delivery check warns that alerts are recorded
+and never sent, names the fix, and does not by itself change the exit status.
+Invalid configuration produces a fixed diagnostic and exit 2.
 
 The local admin socket uses a 5-second wire deadline, caps replies at 1 MiB,
 and serves at most 32 concurrent connections. Excess connections receive a

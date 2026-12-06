@@ -1106,11 +1106,18 @@ def _delivery_check(config: GarakConfig | None) -> DoctorCheck:
         return _check("alert_delivery", "warn", "skipped because configuration is unavailable")
     raw = config.alerts.get("delivery", {"type": "none"}) if isinstance(config.alerts, dict) else config.alerts
     try:
-        _notifier, error = build_notifier(raw)
+        notifier, error = build_notifier(raw)
     except (TypeError, ValueError, OverflowError):
-        error = "invalid_delivery_configuration"
+        notifier, error = None, "invalid_delivery_configuration"
     if error:
         return _check("alert_delivery", "fail", "alert delivery configuration is invalid")
+    if notifier is None:
+        return _check(
+            "alert_delivery",
+            "warn",
+            "no alert route is configured, so alerts are recorded and stay pending; "
+            "set alerts.delivery to command or webhook, then run garak alert retry",
+        )
     return _check("alert_delivery", "ok", "alert delivery configuration is valid; no delivery attempted")
 
 

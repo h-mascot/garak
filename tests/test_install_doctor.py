@@ -2171,3 +2171,153 @@ def test_doctor_still_reports_a_logged_in_profile_on_the_wrong_server(
     rows = _check_rows(_doctor_json(out))
     assert rows["vault_profile"]["status"] == "fail"
     assert "wrong server" in rows["vault_profile"]["detail"]
+
+
+_NO_ALERT_ROUTE = (
+    "no alert route is configured, so alerts are recorded and stay pending; "
+    "set alerts.delivery to command or webhook, then run garak alert retry"
+)
+_ROUTE_OK = "alert delivery configuration is valid; no delivery attempted"
+
+
+def _rewrite_alerts(config: Path, alerts: Any) -> None:
+    """Replace the configuration's alerts document and keep it owner-only."""
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["alerts"] = alerts
+    config.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _chmod(config, 0o600)
+
+
+@pytest.mark.parametrize(
+    "alerts",
+    [
+        pytest.param({"health_not_ready_seconds": 300}, id="delivery-absent"),
+        pytest.param(
+            {"health_not_ready_seconds": 300, "delivery": None}, id="delivery-null"
+        ),
+        pytest.param(
+            {"health_not_ready_seconds": 300, "delivery": {"type": "none"}},
+            id="delivery-none",
+        ),
+    ],
+)
+def test_doctor_warns_that_no_alert_route_is_configured(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], alerts: dict[str, Any]
+):
+    """Without an alert route, recorded alerts never leave the install.
+
+    1.1.2 answered `alert_delivery: ok` for this configuration, so the doctor
+    called valid an install that can never send an alert: the daemon records
+    alerts and they stay pending. A disabled route is a legitimate choice, so
+    this is a warning and the exit status stays 0.
+    """
+    config, home, _profile, _log = _prepare_doctor_fixture(tmp_path, status="locked")
+    _rewrite_alerts(config, alerts)
+
+    rc, out, err = _invoke(
+        ["doctor", "--home", str(home), "--config", str(config), "--json"], capsys
+    )
+
+    assert rc == 0, err
+    rows = _check_rows(_doctor_json(out))
+    assert rows["alert_delivery"]["status"] == "warn"
+    assert rows["alert_delivery"]["detail"] == _NO_ALERT_ROUTE
+
+    rc, human, _err = _invoke(
+        ["doctor", "--home", str(home), "--config", str(config)], capsys
+    )
+    assert rc == 0
+    assert f"alert_delivery: warn — {_NO_ALERT_ROUTE}\n" in human
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        pytest.param("command", id="command"),
+        pytest.param("webhook", id="webhook"),
+    ],
+)
+def test_doctor_accepts_a_configured_alert_route_without_delivering(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+):
+    """A valid route is still `ok`, and doctor never calls the notifier it builds."""
+    marker = tmp_path / "receiver-ran"
+    receiver = tmp_path / "synthetic-receiver"
+    receiver.write_text('#!/bin/sh\ntouch "$1"\n', encoding="utf-8")
+    _chmod(receiver, 0o700)
+    # Prove the receiver works, so its silence below is the doctor's doing.
+    subprocess.run([str(receiver), str(marker)], check=True)
+    assert marker.is_file()
+    marker.unlink()
+    delivery: dict[str, Any]
+    if route == "command":
+        delivery = {"type": "command", "command": [str(receiver), str(marker)]}
+    else:
+        delivery = {"type": "webhook", "webhook_url": "https://example.invalid/hook"}
+    config, home, _profile, _log = _prepare_doctor_fixture(tmp_path, status="locked")
+    _rewrite_alerts(config, {"health_not_ready_seconds": 300, "delivery": delivery})
+
+    delivered: list[dict[str, Any]] = []
+    real_build = doctor_module.build_notifier
+
+    def recording_build(raw_delivery: Any) -> Any:
+        notifier, error = real_build(raw_delivery)
+        if notifier is None:
+            return None, error
+
+        def recording_notifier(payload: dict[str, Any]) -> None:
+            delivered.append(payload)
+            # Only the local command receiver runs, so the marker file is an
+            # independent second observation. A regression must not reach the
+            # network from a test.
+            if route == "command":
+                notifier(payload)
+
+        return recording_notifier, error
+
+    monkeypatch.setattr(doctor_module, "build_notifier", recording_build)
+
+    rc, out, err = _invoke(
+        ["doctor", "--home", str(home), "--config", str(config), "--json"], capsys
+    )
+
+    assert rc == 0, err
+    rows = _check_rows(_doctor_json(out))
+    assert rows["alert_delivery"]["status"] == "ok"
+    assert rows["alert_delivery"]["detail"] == _ROUTE_OK
+    assert delivered == []
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    ("alerts", "status", "detail"),
+    [
+        pytest.param(
+            {"delivery": 5},
+            "fail",
+            "alert delivery configuration is invalid",
+            id="invalid",
+        ),
+        pytest.param({"delivery": {"type": "none"}}, "warn", _NO_ALERT_ROUTE, id="none"),
+        pytest.param({}, "warn", _NO_ALERT_ROUTE, id="absent"),
+        pytest.param(
+            {"delivery": {"type": "webhook", "webhook_url": "https://example.invalid/hook"}},
+            "ok",
+            _ROUTE_OK,
+            id="webhook",
+        ),
+    ],
+)
+def test_delivery_check_reports_each_status(
+    alerts: dict[str, Any], status: str, detail: str
+):
+    config = GarakConfig.from_dict({"alerts": alerts}, strict=False)
+    check = doctor_module._delivery_check(config)
+    assert (check.name, check.status, check.detail) == (
+        "alert_delivery",
+        status,
+        detail,
+    )
