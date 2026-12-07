@@ -67,6 +67,8 @@ ALERT_RULES = frozenset(
         "repeated_denials",
         "health_not_ready",
         "health_recovered",
+        "fetch_failing",
+        "fetch_recovered",
         "unknown",
     }
 )
@@ -115,6 +117,8 @@ _INTEGER_FIELDS = frozenset(
         "attempts",
         "autonomous_attempts",
         "downtime_seconds",
+        "failed_requests",
+        "outage_seconds",
     }
 )
 UNKNOWN_ID = "unknown"
@@ -200,6 +204,10 @@ class AlertManager:
         self._maintenance_error: str | None = None
         self._incident_aliases: dict[str, str] = {}
         self._health_prerequisites: dict[str, dict[str, Any]] = {}
+        # Fetch pages whose event may be evicted before the paired recovery
+        # is recorded: incident id -> page event id. The recovery is refused
+        # without a page to pair with, so the pairing outlives the event.
+        self._fetch_page_receipts: dict[str, str] = {}
         # Rows already present in a legacy snapshot are history, not new queue
         # growth. Keep their identities protected across status transitions,
         # restarts, and later retention passes.
@@ -717,7 +725,7 @@ class AlertManager:
             "event_id", "incident_id", "rule", "severity", "ts", "last_seen_at",
             "count", "coalesced_hits", "agent_id", "key_id", "peer_ip", "request_id",
             "health_state",
-            "downtime_seconds", "legacy_groups",
+            "downtime_seconds", "failed_requests", "outage_seconds", "legacy_groups",
         )
         return {key: event[key] for key in allowed if key in event}
 
@@ -747,6 +755,7 @@ class AlertManager:
             "count", "coalesced_hits", "agent_id", "key_id", "delivery_status",
             "attempts", "last_error", "delivered_at", "acknowledged_at",
             "acknowledged_by", "health_state", "downtime_seconds", "incident_id",
+            "failed_requests", "outage_seconds",
             "next_attempt_at", "autonomous_attempts", "autonomous_retry_exhausted",
             "legacy_groups", "legacy_groups_proof", "peer_ip",
             "request_id",
@@ -1143,6 +1152,27 @@ class AlertManager:
         elif prerequisites is not None:
             self._invalid_state_rows += 1
 
+        fetch_receipts = data.get("fetch_page_receipts")
+        if isinstance(fetch_receipts, list):
+            for raw_receipt in fetch_receipts[:MAX_HEALTH_PREREQUISITES]:
+                if not isinstance(raw_receipt, dict):
+                    self._invalid_state_rows += 1
+                    continue
+                incident_id = raw_receipt.get("incident_id")
+                event_id = raw_receipt.get("event_id")
+                if (
+                    isinstance(incident_id, str)
+                    and isinstance(event_id, str)
+                    and _GENERATED_EVENT_ID_RE.fullmatch(event_id) is not None
+                ):
+                    self._fetch_page_receipts[
+                        self._canonical_incident_id_locked(incident_id)
+                    ] = event_id
+                else:
+                    self._invalid_state_rows += 1
+        elif fetch_receipts is not None:
+            self._invalid_state_rows += 1
+
         events = data.get("events")
         migrated_events: list[dict[str, Any]] = []
         migrated_snapshot = False
@@ -1224,6 +1254,7 @@ class AlertManager:
         # prerequisite when that older snapshot did not retain it.
         recoveries_by_incident: dict[str, dict[str, Any]] = {}
         parents_by_incident: dict[str, dict[str, Any]] = {}
+        fetch_recovered_incidents: set[str] = set()
         for event in self._events.values():
             incident_id = event.get("incident_id")
             if not isinstance(incident_id, str):
@@ -1232,6 +1263,13 @@ class AlertManager:
                 recoveries_by_incident[incident_id] = event
             elif event.get("rule") == "health_not_ready":
                 parents_by_incident.setdefault(incident_id, event)
+            elif event.get("rule") == "fetch_recovered":
+                fetch_recovered_incidents.add(incident_id)
+        for incident_id in fetch_recovered_incidents:
+            if self._fetch_page_receipts.pop(
+                self._canonical_incident_id_locked(incident_id), None
+            ) is not None:
+                migrated_snapshot = True
         for incident_id, recovery in recoveries_by_incident.items():
             parent = parents_by_incident.get(incident_id)
             if recovery.get("delivery_status") in {"delivered", "acknowledged"}:
@@ -1291,6 +1329,13 @@ class AlertManager:
                     self._health_prerequisites.items()
                 )[:MAX_HEALTH_PREREQUISITES]
             ]
+        if self._fetch_page_receipts:
+            payload["fetch_page_receipts"] = [
+                {"incident_id": incident_id, "event_id": event_id}
+                for incident_id, event_id in list(
+                    self._fetch_page_receipts.items()
+                )[:MAX_HEALTH_PREREQUISITES]
+            ]
         encoded = (
             json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n"
         ).encode("utf-8")
@@ -1330,7 +1375,8 @@ class AlertManager:
             "kind", "event_id", "incident_id", "ts", "status", "delivery_status",
             "error", "attempts", "rebuilt_events", "window_seconds", "acknowledged_by",
             "rule", "severity", "health_state", "count", "coalesced_hits",
-            "downtime_seconds", "agent_id", "key_id", "peer_ip", "legacy_groups",
+            "downtime_seconds", "failed_requests", "outage_seconds", "agent_id",
+            "key_id", "peer_ip", "legacy_groups",
             "legacy_groups_proof", "request_id",
         }
         legacy_groups: list[str] = []
@@ -1391,7 +1437,13 @@ class AlertManager:
                 result[key] = int(round(value))
             elif value is not None:
                 self._invalid_state_rows += 1
-        for key in ("count", "coalesced_hits", "downtime_seconds"):
+        for key in (
+            "count",
+            "coalesced_hits",
+            "downtime_seconds",
+            "failed_requests",
+            "outage_seconds",
+        ):
             value = entry.get(key)
             if (
                 isinstance(value, (int, float))
@@ -1859,7 +1911,13 @@ class AlertManager:
         if valid_request_id is not None:
             event["request_id"] = valid_request_id
         if extra:
-            for field_name in ("health_state", "downtime_seconds", "incident_id"):
+            for field_name in (
+                "health_state",
+                "downtime_seconds",
+                "incident_id",
+                "failed_requests",
+                "outage_seconds",
+            ):
                 if field_name in extra:
                     event[field_name] = extra[field_name]
         event = self._sanitize_event(event)
@@ -1897,12 +1955,17 @@ class AlertManager:
         previous_prerequisites = {
             key: dict(value) for key, value in self._health_prerequisites.items()
         }
+        previous_fetch_receipts = dict(self._fetch_page_receipts)
         incident_id = event.get("incident_id")
         if rule == "health_not_ready" and isinstance(incident_id, str):
             self._health_prerequisites[incident_id] = {
                 "event_id": event_id,
                 "ready": False,
             }
+        elif rule == "fetch_failing" and isinstance(incident_id, str):
+            self._fetch_page_receipts[incident_id] = event_id
+        elif rule == "fetch_recovered" and isinstance(incident_id, str):
+            self._fetch_page_receipts.pop(incident_id, None)
         if incident_alerted and self._open_incident is not None:
             self._open_incident["alerted"] = True
         if clear_incident:
@@ -1931,6 +1994,7 @@ class AlertManager:
             self._note_maintenance_failure_locked("state_unavailable")
             self._open_incident = previous_incident
             self._health_prerequisites = previous_prerequisites
+            self._fetch_page_receipts = previous_fetch_receipts
             self._events = events_before_retain
             self._restore_retention_locked(retention_before_retain)
             self._delivery_done.pop(event_id, None)
@@ -2395,4 +2459,104 @@ class AlertManager:
                 # Queue admission is the durable health transition.  Delivery
                 # remains independently gated by the outage prerequisite.
                 clear_incident=True,
+            )
+
+    def record_fetch_failing(
+        self, *, failed_requests: int, outage_seconds: float, incident_id: str
+    ) -> dict[str, Any] | None:
+        """Report a broker that is serving requests but not returning them.
+
+        ``busy`` is a serving state (the daemon is fielding a fetch), so it is
+        intentionally not a ``health_not_ready`` signal.  This rule catches the
+        real failure signal instead: requests that arrive and fail (HTTP 5xx /
+        client-cancelled) while no request succeeds, once the failure window has
+        both accumulated enough failures and stretched past the not-ready
+        threshold.  It never touches the health incident slot.
+        """
+        with self._lock:
+            canonical_incident = self._canonical_incident_id_locked(incident_id)
+            return self._emit_or_coalesce_locked(
+                rule="fetch_failing",
+                severity="critical",
+                subject="broker",
+                count=failed_requests,
+                peer_ip=None,
+                agent_id=None,
+                key_id=None,
+                correlation_id=None,
+                now=self._clock.monotonic(),
+                coalesce=False,
+                extra={
+                    "failed_requests": failed_requests,
+                    "outage_seconds": round(max(0.0, outage_seconds), 3),
+                    "incident_id": canonical_incident,
+                },
+                incident_alerted=False,
+            )
+
+    def has_fetch_page(self, incident_id: str) -> bool:
+        """True while a ``fetch_failing`` page (event or receipt) exists for the id."""
+        with self._lock:
+            canonical_incident = self._canonical_incident_id_locked(incident_id)
+            if canonical_incident in self._fetch_page_receipts:
+                return True
+            return any(
+                event.get("rule") == "fetch_failing"
+                and event.get("incident_id") == canonical_incident
+                for event in self._events.values()
+            )
+
+    def record_fetch_recovered(
+        self, *, failed_requests: int, outage_seconds: float, incident_id: str
+    ) -> dict[str, Any] | None:
+        """Report the first successful fetch that closes a fetch incident.
+
+        The recovery is a paired receipt for the open fetch incident and is only
+        emitted when a prior ``fetch_failing`` event exists for the same id
+        (mirrors the health recovery dependency).  It never clears the health
+        incident slot.
+        """
+        duration = round(max(0.0, outage_seconds), 3)
+        with self._lock:
+            canonical_incident = self._canonical_incident_id_locked(incident_id)
+            existing_recovery = next(
+                (
+                    event
+                    for event in self._events.values()
+                    if event.get("rule") == "fetch_recovered"
+                    and event.get("incident_id") == canonical_incident
+                ),
+                None,
+            )
+            if existing_recovery is not None:
+                return self._sanitize_event(existing_recovery)
+            parent = next(
+                (
+                    event
+                    for event in self._events.values()
+                    if event.get("rule") == "fetch_failing"
+                    and event.get("incident_id") == canonical_incident
+                ),
+                None,
+            )
+            if parent is None and canonical_incident not in self._fetch_page_receipts:
+                # No page (event or receipt) to pair with.
+                return None
+            return self._emit_or_coalesce_locked(
+                rule="fetch_recovered",
+                severity="warning",
+                subject=f"broker fetch outage={duration:g}s",
+                count=failed_requests,
+                peer_ip=None,
+                agent_id=None,
+                key_id=None,
+                correlation_id=None,
+                now=self._clock.monotonic(),
+                coalesce=False,
+                extra={
+                    "failed_requests": failed_requests,
+                    "outage_seconds": duration,
+                    "incident_id": canonical_incident,
+                },
+                incident_alerted=False,
             )

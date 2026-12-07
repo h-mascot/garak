@@ -874,3 +874,43 @@ def test_report_unreadable_audit_has_fixed_error_text_and_nonzero_exit(
     assert captured.out == ""
     assert captured.err.strip() == "error: report_audit_unreadable"
     assert all(secret not in captured.err for secret in FORBIDDEN)
+
+
+def test_report_counts_fetch_outcome_alerts_under_their_own_rules(short_home: Path):
+    audit_dir, alerts_dir, now = _write_fixture_state(short_home)
+    state_path = alerts_dir / "state.json"
+    payload = json.loads(state_path.read_text(encoding="utf-8"))
+    for index, (rule, severity) in enumerate(
+        (("fetch_failing", "critical"), ("fetch_recovered", "warning")), start=10
+    ):
+        payload["events"].append(
+            {
+                "event_id": f"alrt_report_{index}",
+                "ts": (now - timedelta(minutes=8)).isoformat().replace("+00:00", "Z"),
+                "rule": rule,
+                "severity": severity,
+                "delivery_status": "pending",
+                "failed_requests": 99,
+                "outage_seconds": 1005,
+            }
+        )
+    state_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    os.chmod(state_path, 0o600)
+
+    report = build_report(
+        audit_dir,
+        alerts_dir=alerts_dir,
+        root=short_home,
+        from_utc=now - timedelta(days=1),
+        to_utc=now + timedelta(seconds=1),
+    )
+
+    by_rule = report["alerts"]["by_rule"]
+    assert by_rule["fetch_failing"] == 1
+    assert by_rule["fetch_recovered"] == 1
+    # The fixture's future rule stays the only unknown one: the outcome rules
+    # are known, so they are no longer folded into "unknown".
+    assert by_rule["unknown"] == 1
+    assert report["alerts"]["by_severity"]["critical"] == 2
+    assert report["alerts"]["pending_by_rule"]["fetch_failing"] == 1
+    assert "fetch_failing" in render_human(report)

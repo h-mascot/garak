@@ -91,6 +91,8 @@ ALERT_RULES = (
     "repeated_denials",
     "health_not_ready",
     "health_recovered",
+    "fetch_failing",
+    "fetch_recovered",
     "unknown",
 )
 ALERT_SEVERITIES = ("warning", "critical", "unknown")

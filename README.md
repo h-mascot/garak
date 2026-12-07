@@ -4,6 +4,52 @@
 Vaultwarden/Bitwarden-compatible vault through the `bw` CLI with per-agent
 scoped keys, bounded reads, a durable audit log, and local anomaly alerts.
 
+## Version 1.1.6
+
+Patch release. Health alerts now match what the broker is actually doing, and
+a new alert reports failed requests that health checks never saw. In 1.1.5
+every `busy` health poll counted as not-ready, but `busy` only means a fetch
+is in progress. A broker under load whose fetches all succeeded could
+therefore raise `health_not_ready` again and again, while an outage in which
+every fetch failed raised no alert at all, because health kept returning to
+ready between the busy spells. Both are fixed:
+
+- A `busy` poll is a serving state. It becomes not-ready only once one busy
+  spell has lasted `alerts.health_not_ready_seconds` continuously (300
+  seconds by default), a spell that long points at a hung fetch or a stalled
+  worker, and the incident's clock starts at that spell's first poll. A
+  broker that is busy at every poll for that long is reported the same way
+  even if its fetches are still completing. `/health` itself is unchanged and
+  still answers 503 `busy` during a fetch.
+- An incident closes only after ready has been observed for one full
+  threshold. A `busy` poll inside an open incident is neither a healthy
+  observation nor a not-ready one: it does not recover the incident and does
+  not spend recovery time, so a short return to ready followed by busy polls
+  stays one incident with one outage alert.
+- A new `fetch_failing` alert (critical) reports a broker that answers health
+  checks while the requests it serves fail. It fires once at least five
+  fetches have returned an error (HTTP 5xx, or cancelled by the client) with
+  no successful fetch (HTTP 200) in between, and that run has lasted the
+  threshold since its first failure. Denials on the caller's side (400, 401,
+  404, 409, 429) are neutral: they neither count nor end a run. The alert
+  carries `failed_requests` and `outage_seconds`. The first successful fetch
+  after it emits one `fetch_recovered` alert (warning) with the same
+  `incident_id` and the totals for the whole run, and the rule re-arms.
+- One page per outage: a failing-fetch run and a health incident that
+  overlap are one outage and page once. `fetch_failing` stays quiet while a
+  health incident's page stands, and a health incident does not page again
+  once `fetch_failing` paged for it. An open health incident that has not
+  paged yet never silences a qualifying `fetch_failing`. If fetches keep
+  failing after a health page and the health incident has closed, the next
+  failure reports the whole run. If the fetch run recovers first, the
+  still-open health incident pages at its own crossing.
+- `garak report` counts both new rules by name.
+
+No new setting: both rules reuse `alerts.health_not_ready_seconds`. The
+failure run is kept in memory, so a daemon restart starts a fresh one.
+`fetch_recovered` is not held back for a delivery attempt on its
+`fetch_failing` the way `health_recovered` is.
+
 ## Version 1.1.5
 
 Patch release. The health alert now treats a flapping outage as one
@@ -141,6 +187,18 @@ Either way health must stay ready for one threshold after the restart. Health
 probes use
 a 10-second budget, 5-second cache, and 60-second sync-freshness window by
 default. A failed vault recovery backs off for 30 seconds by default.
+
+`busy` means a fetch is in progress. For alerts it is a serving state: it
+counts as not-ready only after one busy spell has lasted
+`alerts.health_not_ready_seconds`, and a busy poll during an open incident
+neither recovers it nor spends recovery time. Alongside the health rules,
+`fetch_failing` (critical) reports at least five failed fetches (5xx or
+client-cancelled) with no success in between over one full threshold, and
+`fetch_recovered` (warning) reports the first success after it; caller-side
+denials are neutral. A failing-fetch run and an open health incident page
+once between them, whichever rule pages first; a health incident that has
+not paged yet does not silence a qualifying fetch page. Both new alerts
+carry `failed_requests` and `outage_seconds`.
 
 The daemon reopens audit segments after an outage, records the outage gap, and
 on restart flushes pending admin events and rebuilds alert windows from recent

@@ -59,6 +59,10 @@ _LIFECYCLE_KINDS = frozenset(
 ADMIN_KEY_PAGE_MAX_ROWS = 256
 ADMIN_KEY_LIST_FETCH_BATCH = 16
 ADMIN_KEY_LIST_MAX_BYTES = 1_048_576
+# Minimum failed fetches in an outcome incident before it is reportable.  An
+# isolated failure is normal broker noise; this floor keeps a single bad request
+# from paging.
+_FETCH_FAILURES_MIN = 5
 _HANDOFF_ID_RE = re.compile(r"create:op_[0-9a-f]{32}\Z")
 _KEY_ID_RE = re.compile(r"^gk_[0-9a-f]{16}$")
 
@@ -282,6 +286,10 @@ class GarakService:
         # It closes the incident only after it has held for one threshold; a
         # not-ready poll before then continues the same incident.
         self._health_ok_since: float | None = None
+        # Monotonic time of the busy poll that paused the recovery clock. The
+        # clock resumes at the first ready poll after it: everything between
+        # that busy poll and the ready poll is unproven and earns no credit.
+        self._health_ok_paused_at: float | None = None
         # Monotonic time of the last not-ready observation of the open incident.
         # Recovery reports span first to last not-ready observation, so short
         # ready gaps count but the recovery grace window does not.
@@ -295,6 +303,32 @@ class GarakService:
         # not-ready poll removes it again, so a restart during a continuing
         # outage still reports the outage up to the restart.
         self._health_incident_last_not_ready_stored = False
+        # Monotonic time the current busy (fetch-in-progress) spell began.  A
+        # busy poll is a serving state, not a readiness gap: the health incident
+        # machine treats it as ready unless one busy spell has stretched past the
+        # not-ready threshold (a real hang that needs an incident).
+        self._busy_since: float | None = None
+        # Outcome-based incident.  ``busy`` serves requests, so a broker that
+        # keeps answering health polls while every fetch 5xx/cancels is caught
+        # here rather than by ``health_not_ready``.
+        self._fetch_outcome_lock = threading.Lock()
+        self._fetch_window_started: float | None = None
+        self._fetch_failures = 0
+        self._fetch_incident_alerted = False
+        self._fetch_incident_id: str | None = None
+        # A fetch recovery whose alert could not be recorded keeps the totals
+        # of the first success here until the record succeeds.
+        self._fetch_recovery_pending: dict[str, Any] | None = None
+        # One page per outage. Each detector publishes two facts about itself
+        # (open, paged) and reads the other's under this lock at the moment it
+        # decides to page, so a health incident and a fetch failure window that
+        # are open together produce exactly one critical page, whichever
+        # detector qualifies first. Memory only, like both detectors.
+        self._outage_lock = threading.Lock()
+        self._outage_health_open = False
+        self._outage_health_paged = False
+        self._outage_fetch_open = False
+        self._outage_fetch_paged = False
         # Lifecycle records are separate from the alert incident state.  The
         # observed state is advanced only after the transition audit is durable,
         # so a temporary audit outage cannot silently lose a transition.
@@ -353,6 +387,9 @@ class GarakService:
                 # through the grace window without a recovery alert, which
                 # would have no outage parent.
                 self._health_incident_restored = bool(incident.get("alerted", False))
+                with self._outage_lock:
+                    self._outage_health_open = True
+                    self._outage_health_paged = self._health_incident_alerted
         if self.audit.is_healthy:
             if self.keystore.is_healthy:
                 try:
@@ -538,8 +575,37 @@ class GarakService:
         with self._health_incident_lock:
             if not self._accepting:
                 return 503, "shutting_down"
-            if status_code == 200:
+            # ``busy`` is a serving state (the daemon is actively fielding a
+            # fetch), so for the health incident machine a busy poll is not a
+            # readiness gap.  It only becomes not-ready once a single busy spell
+            # has stretched past the alert threshold -- a real hang.  Before that
+            # the poll is classified as serving so short busy spells cannot open
+            # or continue a health incident.
+            incident_status = status_code
+            serving_busy = False
+            if state == "busy":
+                if self._busy_since is None:
+                    self._busy_since = now
+                if now - self._busy_since < self.config.health_not_ready_seconds:
+                    incident_status = 200
+                    serving_busy = True
+            else:
+                # Any non-busy observation (ready or a hard not-ready state)
+                # settles the current busy spell marker.
+                self._busy_since = None
+            if incident_status == 200:
                 if self._health_incident_started is not None:
+                    if serving_busy:
+                        # A busy poll inside an open incident proves nothing
+                        # either way: the fetch in flight may be a hang, so it is
+                        # not a healthy observation.  It neither recovers the
+                        # incident nor spends recovery time -- the recovery clock
+                        # pauses for this poll, so closing an incident still takes
+                        # one full threshold of observed-ready polls.
+                        if self._health_ok_since is not None and self._health_ok_paused_at is None:
+                            self._health_ok_paused_at = now
+                        self._set_health_snapshot(status_code, state)
+                        return status_code, state
                     # One healthy poll is not a recovery.  An outage whose state
                     # flaps back to ready for less than the alert threshold is one
                     # incident, and its clock keeps running from the first
@@ -560,6 +626,12 @@ class GarakService:
                                     self._health_incident_last_not_ready_wall
                                 )
                             )
+                    elif self._health_ok_paused_at is not None:
+                        # First ready poll after a busy poll: the whole span
+                        # since that busy poll is unproven, so the recovery
+                        # clock resumes here instead of being credited for it.
+                        self._health_ok_since += max(0.0, now - self._health_ok_paused_at)
+                        self._health_ok_paused_at = None
                     if now - self._health_ok_since < self.config.health_not_ready_seconds:
                         self._set_health_snapshot(status_code, state)
                         return status_code, state
@@ -590,15 +662,21 @@ class GarakService:
                     self._health_incident_alerted = False
                     self._health_incident_restored = False
                     self._health_ok_since = None
+                    self._health_ok_paused_at = None
                     self._health_incident_last_not_ready = None
                     self._health_incident_last_not_ready_wall = None
                     self._health_incident_last_not_ready_stored = False
+                    self._busy_since = None
+                    with self._outage_lock:
+                        self._outage_health_open = False
+                        self._outage_health_paged = False
                 self._set_health_snapshot(status_code, state)
                 return status_code, state
 
             # A not-ready poll ends any candidate recovery and keeps the open
             # incident, or starts a new one.
             self._health_ok_since = None
+            self._health_ok_paused_at = None
             self._health_incident_last_not_ready = now
             self._health_incident_last_not_ready_wall = _utc_iso(self.clock)
             if self._health_incident_last_not_ready_stored:
@@ -610,14 +688,24 @@ class GarakService:
                     None
                 )
             if self._health_incident_started is None:
-                self._health_incident_started = now
+                # A real hang surfaces as a busy spell that stretched past the
+                # threshold.  Start the incident clock from the spell's first
+                # poll so the reported downtime reflects the whole hang, not just
+                # the poll that crossed the threshold.
+                started = now
+                if state == "busy" and self._busy_since is not None:
+                    started = self._busy_since
+                self._health_incident_started = started
                 self._health_incident_id = self._new_health_incident_id()
                 self._health_incident_alerted = False
                 self._health_incident_restored = False
+                with self._outage_lock:
+                    self._outage_health_open = True
+                    self._outage_health_paged = False
                 self._safe_alert(
                     self.alerts.persist_open_incident,
                     incident_id=self._health_incident_id,
-                    first_seen_at=_utc_iso(self.clock),
+                    first_seen_at=self._incident_first_seen_iso(started),
                     alerted=False,
                 )
             duration = max(0.0, now - self._health_incident_started)
@@ -628,20 +716,45 @@ class GarakService:
                 if self.alerts.get_open_incident() is None and not self._safe_alert(
                     self.alerts.persist_open_incident,
                     incident_id=self._health_incident_id or self._new_health_incident_id(),
-                    first_seen_at=_utc_iso(self.clock),
+                    first_seen_at=self._incident_first_seen_iso(self._health_incident_started),
                     alerted=False,
                 ):
                     emitted = False
                 else:
-                    emitted = self._safe_alert(
-                        self.alerts.record_health_not_ready,
-                        health_state=state,
-                        downtime_seconds=duration,
-                        incident_id=self._health_incident_id or self._new_health_incident_id(),
-                    )
+                    with self._outage_lock:
+                        # One page per outage: failed fetches while a health
+                        # incident is open are that outage, and the reverse
+                        # holds too. If the fetch rule has already paged for
+                        # the outage it is covering, this incident closes
+                        # without its own page or recovery alert. The check and
+                        # the page are one step under this lock, so the fetch
+                        # rule cannot page in between and page twice.
+                        if self._outage_fetch_open and self._outage_fetch_paged:
+                            emitted = False
+                        else:
+                            emitted = self._safe_alert(
+                                self.alerts.record_health_not_ready,
+                                health_state=state,
+                                downtime_seconds=duration,
+                                incident_id=self._health_incident_id or self._new_health_incident_id(),
+                            )
+                            if emitted:
+                                self._outage_health_paged = True
                 self._health_incident_alerted = emitted
         self._set_health_snapshot(status_code, state)
         return status_code, state
+
+    def _incident_first_seen_iso(self, started: float) -> str:
+        """Wall-clock text for a monotonic incident start.
+
+        A busy-hang incident starts at the first poll of its busy spell, not
+        at the poll that crossed the threshold. A restart derives the
+        incident's age from this text, so it has to name that first poll or
+        the reported downtime shrinks by the threshold.
+        """
+        age = max(0.0, self.clock.monotonic() - started)
+        moment = self.clock.utc_now() - timedelta(seconds=age)
+        return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
     def _record_metric(self, http_status: int, reason: str, latency_ms: float | None = None) -> None:
         with self._metrics_lock:
@@ -650,6 +763,123 @@ class GarakService:
                 self._fetch_latencies_ms.append(round(latency_ms, 2))
                 if len(self._fetch_latencies_ms) > 1000:
                     self._fetch_latencies_ms = self._fetch_latencies_ms[-500:]
+
+    def _record_fetch_result(
+        self, http_status: int, reason: str, latency_ms: float | None = None
+    ) -> None:
+        """Record a fetch-path response and advance the outcome-based incident."""
+        self._record_metric(http_status, reason, latency_ms=latency_ms)
+        self._advance_fetch_outcome(http_status)
+
+    def _advance_fetch_outcome(self, http_status: int) -> None:
+        """Advance the outcome-based incident from one fetch response.
+
+        A fetch that returns 5xx or is cancelled (499) is a failure; a 200 is a
+        success.  Other statuses (consumer-side denials, not-found) are neutral
+        and neither extend nor close the failure window.  The rule fires a
+        ``fetch_failing`` alert only after the failure window has both accumulated
+        at least ``_FETCH_FAILURES_MIN`` failures and stretched past the not-ready
+        threshold, so it never pages on an isolated failure and never on a busy
+        spell that still serves requests.  A single success closes the incident.
+        """
+        failed = http_status >= 500 or http_status == 499
+        succeeded = http_status == 200
+        now = self.clock.monotonic()
+        with self._fetch_outcome_lock:
+            if succeeded:
+                self._retry_pending_fetch_recovery_locked()
+                if (
+                    self._fetch_incident_alerted
+                    and self._fetch_incident_id is not None
+                    and self._fetch_window_started is not None
+                ):
+                    if self._fetch_page_exists(self._fetch_incident_id):
+                        recovery = {
+                            "failed_requests": self._fetch_failures,
+                            "outage_seconds": max(0.0, now - self._fetch_window_started),
+                            "incident_id": self._fetch_incident_id,
+                        }
+                        # The totals and incident id of the first success are the
+                        # recovery. If its record fails, they are kept and retried
+                        # on the next success instead of being lost.
+                        if not self._safe_alert(
+                            self.alerts.record_fetch_recovered, **recovery
+                        ):
+                            self._fetch_recovery_pending = recovery
+                    # No page record left (alert state was reset): nothing to
+                    # pair a recovery with, so the window just closes.
+                self._fetch_window_started = None
+                self._fetch_failures = 0
+                self._fetch_incident_alerted = False
+                self._fetch_incident_id = None
+                with self._outage_lock:
+                    self._outage_fetch_open = False
+                    self._outage_fetch_paged = False
+                return
+            if not failed:
+                return
+            if self._fetch_window_started is None:
+                self._fetch_window_started = now
+                self._fetch_incident_id = self._new_health_incident_id()
+                self._fetch_incident_alerted = False
+                with self._outage_lock:
+                    self._outage_fetch_open = True
+                    self._outage_fetch_paged = False
+            self._fetch_failures += 1
+            duration = max(0.0, now - self._fetch_window_started)
+            if (
+                not self._fetch_incident_alerted
+                and self._fetch_failures >= _FETCH_FAILURES_MIN
+                and duration >= self.config.health_not_ready_seconds
+            ):
+                with self._outage_lock:
+                    # One page per outage: while a health incident that has
+                    # already paged is open, failed fetches are that outage,
+                    # so this rule stays quiet. The window still accrues, and
+                    # if fetches keep failing once the health incident has
+                    # closed the next failure reports the whole span. The check
+                    # and the page are one step under this lock, so the health
+                    # poll cannot page in between and page twice.
+                    if self._outage_health_open and self._outage_health_paged:
+                        return
+                    emitted = self._safe_alert(
+                        self.alerts.record_fetch_failing,
+                        failed_requests=self._fetch_failures,
+                        outage_seconds=duration,
+                        incident_id=self._fetch_incident_id or self._new_health_incident_id(),
+                    )
+                    if emitted:
+                        self._outage_fetch_paged = True
+                self._fetch_incident_alerted = emitted
+
+    def _fetch_page_exists(self, incident_id: str) -> bool:
+        """Whether the alert store still holds the fetch page for this incident.
+
+        An unreadable store answers True so the recovery is attempted (and
+        kept for retry on failure) rather than dropped on a probe fault.
+        """
+        try:
+            return bool(self.alerts.has_fetch_page(incident_id))
+        except Exception:
+            return True
+
+    def _retry_pending_fetch_recovery_locked(self) -> None:
+        """Record a fetch recovery that failed earlier, from the fetch lock."""
+        pending = self._fetch_recovery_pending
+        if pending is None:
+            return
+        if self._safe_alert(self.alerts.record_fetch_recovered, **pending):
+            self._fetch_recovery_pending = None
+            return
+        try:
+            page_exists = self.alerts.has_fetch_page(pending["incident_id"])
+        except Exception:
+            # Unknown: keep the totals for the next success.
+            return
+        if not page_exists:
+            # The page record is gone (alert state was reset), so there is
+            # nothing left to pair the recovery with.
+            self._fetch_recovery_pending = None
 
     def _safe_audit(self, record: dict[str, Any]) -> bool:
         """Best-effort audit for non-release events (returns False if audit unavailable)."""
@@ -984,7 +1214,7 @@ class GarakService:
                     peer_ip=peer_ip,
                 )
             )
-            self._record_metric(503, "state_unavailable")
+            self._record_fetch_result(503, "state_unavailable")
             return self._error_response(503, "unavailable", request_id)
 
         # 3. Credential authentication (uniform 401 before input/scope/vault lookup).
@@ -1010,7 +1240,7 @@ class GarakService:
                 peer_ip=peer_ip,
                 request_id=request_id,
             )
-            self._record_metric(401, reason)
+            self._record_fetch_result(401, reason)
             return self._error_response(401, "unauthorized", request_id)
 
         try:
@@ -1026,7 +1256,7 @@ class GarakService:
                     peer_ip=peer_ip,
                 )
             )
-            self._record_metric(503, "state_unavailable")
+            self._record_fetch_result(503, "state_unavailable")
             return self._error_response(503, "unavailable", request_id)
 
         if auth.status != "valid" or auth.record is None:
@@ -1052,7 +1282,7 @@ class GarakService:
                     verified_agent_id=rec.agent_id,
                     verified_key_id=rec.key_id,
                 )
-                self._record_metric(401, "key_revoked")
+                self._record_fetch_result(401, "key_revoked")
             else:
                 reason = (
                     "malformed_credentials"
@@ -1073,7 +1303,7 @@ class GarakService:
                 self.alerts.record_auth_or_scope_denial(
                     peer_ip=peer_ip, request_id=request_id
                 )
-                self._record_metric(401, reason)
+                self._record_fetch_result(401, reason)
             return self._error_response(401, "unauthorized", request_id)
 
         rec = auth.record
@@ -1101,7 +1331,7 @@ class GarakService:
                     key_id=rec.key_id,
                 )
             )
-            self._record_metric(400, "bad_request")
+            self._record_fetch_result(400, "bad_request")
             return self._error_response(400, "bad_request", request_id)
 
         operation = "check" if is_check else "fetch"
@@ -1131,7 +1361,7 @@ class GarakService:
                 verified_agent_id=rec.agent_id,
                 verified_key_id=rec.key_id,
             )
-            self._record_metric(404, "scope_denied")
+            self._record_fetch_result(404, "scope_denied")
             return self._error_response(404, "not_found", request_id)
 
         # 6. Rate limit check (60 admitted fetch/check requests per rolling 60s).
@@ -1152,7 +1382,7 @@ class GarakService:
                     item_name_digest=name_digest,
                 )
             )
-            self._record_metric(429, "rate_limited")
+            self._record_fetch_result(429, "rate_limited")
             return self._error_response(
                 429,
                 "rate_limited",
@@ -1176,17 +1406,17 @@ class GarakService:
                     item_name_digest=name_digest,
                 )
             )
-            self._record_metric(503, "shutting_down")
+            self._record_fetch_result(503, "shutting_down")
             return self._error_response(503, "unavailable", request_id)
 
         if not self.audit.is_healthy and not self.audit.probe_and_recover():
-            self._record_metric(503, "audit_unavailable")
+            self._record_fetch_result(503, "audit_unavailable")
             return self._error_response(503, "unavailable", request_id)
 
         # Bounded queue admission (max 8 queued reads waiting for 1 serialized CLI worker).
         with self._queue_cond:
             if not self._accepting:
-                self._record_metric(503, "shutting_down")
+                self._record_fetch_result(503, "shutting_down")
                 return self._error_response(503, "unavailable", request_id)
             if self._worker_busy and self._queued_reads >= self.config.max_queued_reads:
                 self._safe_audit(
@@ -1203,7 +1433,7 @@ class GarakService:
                         item_name_digest=name_digest,
                     )
                 )
-                self._record_metric(503, "queue_full")
+                self._record_fetch_result(503, "queue_full")
                 return self._error_response(503, "unavailable", request_id)
 
             self._queued_reads += 1
@@ -1224,7 +1454,7 @@ class GarakService:
                                 item_name_digest=name_digest,
                             )
                         )
-                        self._record_metric(499, "cancelled")
+                        self._record_fetch_result(499, "cancelled")
                         return self._error_response(503, "unavailable", request_id)
                     rem = deadline - self.clock.monotonic()
                     if rem <= 0:
@@ -1242,7 +1472,7 @@ class GarakService:
                                 item_name_digest=name_digest,
                             )
                         )
-                        self._record_metric(503, "queue_timeout")
+                        self._record_fetch_result(503, "queue_timeout")
                         return self._error_response(503, "unavailable", request_id)
                     self._queue_cond.wait(timeout=min(rem, 0.05))
                 self._worker_busy = True
@@ -1266,7 +1496,7 @@ class GarakService:
                         item_name_digest=name_digest,
                     )
                 )
-                self._record_metric(499, "cancelled")
+                self._record_fetch_result(499, "cancelled")
                 return self._error_response(503, "unavailable", request_id)
 
             rem = (arrival + self.config.read_timeout_seconds) - self.clock.monotonic()
@@ -1285,7 +1515,7 @@ class GarakService:
                         item_name_digest=name_digest,
                     )
                 )
-                self._record_metric(503, "read_timeout")
+                self._record_fetch_result(503, "read_timeout")
                 return self._error_response(503, "unavailable", request_id)
 
             with self._lock_until(self._worker_lock, deadline):
@@ -1316,7 +1546,7 @@ class GarakService:
                     item_name_digest=name_digest,
                 )
             )
-            self._record_metric(404, exc.reason)
+            self._record_fetch_result(404, exc.reason)
             return self._error_response(404, "not_found", request_id)
         except AmbiguousMatchError as exc:
             self._safe_audit(
@@ -1334,7 +1564,7 @@ class GarakService:
                     item_name_digest=name_digest,
                 )
             )
-            self._record_metric(409, exc.reason)
+            self._record_fetch_result(409, exc.reason)
             return self._error_response(409, "ambiguous", request_id)
         except UnsupportedValueError as exc:
             self._safe_audit(
@@ -1352,7 +1582,7 @@ class GarakService:
                     item_name_digest=name_digest,
                 )
             )
-            self._record_metric(409, exc.reason)
+            self._record_fetch_result(409, exc.reason)
             return self._error_response(409, "unsupported_value", request_id)
         except VaultError as exc:
             self._safe_audit(
@@ -1370,7 +1600,7 @@ class GarakService:
                     item_name_digest=name_digest,
                 )
             )
-            self._record_metric(503, exc.health_state)
+            self._record_fetch_result(503, exc.health_state)
             return self._error_response(503, "unavailable", request_id)
         finally:
             with self._queue_cond:
@@ -1397,20 +1627,20 @@ class GarakService:
                     item_name_digest=name_digest,
                 )
             )
-            self._record_metric(499, "cancelled")
+            self._record_fetch_result(499, "cancelled")
             return self._error_response(503, "unavailable", request_id)
 
         # 9. Final release check + durable audit-before-release serialized against revocation.
         try:
             self._acquire_lock_until(self._release_lock, deadline)
         except VaultUnavailableError:
-            self._record_metric(503, "read_timeout")
+            self._record_fetch_result(503, "read_timeout")
             return self._error_response(503, "unavailable", request_id)
         with self._held_lock(self._release_lock):
             try:
                 latest_rec = self.keystore.get_key(rec.key_id)
             except StateUnavailableError:
-                self._record_metric(503, "state_unavailable")
+                self._record_fetch_result(503, "state_unavailable")
                 return self._error_response(503, "unavailable", request_id)
 
             if latest_rec is None or latest_rec.is_revoked:
@@ -1436,7 +1666,7 @@ class GarakService:
                     verified_agent_id=rec.agent_id,
                     verified_key_id=rec.key_id,
                 )
-                self._record_metric(401, "key_revoked")
+                self._record_fetch_result(401, "key_revoked")
                 return self._error_response(401, "unauthorized", request_id)
 
             if not latest_rec.permits(item_name):
@@ -1462,7 +1692,7 @@ class GarakService:
                     verified_agent_id=latest_rec.agent_id,
                     verified_key_id=latest_rec.key_id,
                 )
-                self._record_metric(404, "scope_denied")
+                self._record_fetch_result(404, "scope_denied")
                 return self._error_response(404, "not_found", request_id)
 
             # Durable success audit MUST succeed before releasing the secret value!
@@ -1483,7 +1713,7 @@ class GarakService:
                     )
                 )
             except AuditUnavailableError:
-                self._record_metric(503, "audit_unavailable")
+                self._record_fetch_result(503, "audit_unavailable")
                 return self._error_response(503, "unavailable", request_id)
 
             try:
@@ -1507,7 +1737,7 @@ class GarakService:
                 body = {"value": value, "request_id": request_id}
 
         latency_ms = (self.clock.monotonic() - arrival) * 1000.0
-        self._record_metric(200, "ok", latency_ms=latency_ms)
+        self._record_fetch_result(200, "ok", latency_ms=latency_ms)
         return HttpResponse(
             status=200,
             body=body,
