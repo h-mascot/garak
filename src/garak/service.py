@@ -278,6 +278,23 @@ class GarakService:
         self._health_incident_id: str | None = None
         self._health_incident_alerted = False
         self._health_incident_restored = False
+        # A return to ready starts a candidate recovery at this monotonic time.
+        # It closes the incident only after it has held for one threshold; a
+        # not-ready poll before then continues the same incident.
+        self._health_ok_since: float | None = None
+        # Monotonic time of the last not-ready observation of the open incident.
+        # Recovery reports span first to last not-ready observation, so short
+        # ready gaps count but the recovery grace window does not.
+        self._health_incident_last_not_ready: float | None = None
+        # The same observation as wall-clock text. It is written to the open
+        # incident when a return to ready starts the recovery grace, so a
+        # restart inside the grace reports the outage to the last not-ready
+        # poll instead of to the restart.
+        self._health_incident_last_not_ready_wall: str | None = None
+        # True while the open incident record carries that observation. A
+        # not-ready poll removes it again, so a restart during a continuing
+        # outage still reports the outage up to the restart.
+        self._health_incident_last_not_ready_stored = False
         # Lifecycle records are separate from the alert incident state.  The
         # observed state is advanced only after the transition audit is durable,
         # so a temporary audit outage cannot silently lose a transition.
@@ -298,18 +315,43 @@ class GarakService:
         if incident is not None:
             incident_id = incident.get("incident_id")
             first_seen = incident.get("first_seen_at")
+            now_utc = self.clock.utc_now()
             try:
                 parsed = datetime.fromisoformat(str(first_seen).replace("Z", "+00:00"))
-                age = max(0.0, (self.clock.utc_now() - parsed).total_seconds())
+                age = max(0.0, (now_utc - parsed).total_seconds())
             except (TypeError, ValueError, OverflowError):
                 age = 0.0
             if isinstance(incident_id, str) and incident_id:
                 self._health_incident_id = incident_id
                 self._health_incident_started = self.clock.monotonic() - age
                 self._health_incident_alerted = bool(incident.get("alerted", False))
+                # The incident was still open when the previous process
+                # stopped, so the restart is the latest not-ready observation
+                # this process can claim. A first poll that is already
+                # healthy then reports the outage up to here instead of zero
+                # downtime. When ready had already returned, the stored last
+                # not-ready observation is earlier and wins, so time that was
+                # ready is not reported as downtime.
+                self._health_incident_last_not_ready = self.clock.monotonic()
+                last_not_ready = incident.get("last_not_ready_at")
+                if isinstance(last_not_ready, str):
+                    try:
+                        parsed_last = datetime.fromisoformat(
+                            last_not_ready.replace("Z", "+00:00")
+                        )
+                        since_last = max(0.0, (now_utc - parsed_last).total_seconds())
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+                    else:
+                        self._health_incident_last_not_ready = max(
+                            self._health_incident_started,
+                            self.clock.monotonic() - since_last,
+                        )
+                        self._health_incident_last_not_ready_stored = True
                 # An unalerted persisted incident is only a grace-window
-                # marker.  Healthy restart closes it directly; it must not
-                # synthesize a recovery alert that has no outage parent.
+                # marker. Health that stays ready after the restart closes it
+                # through the grace window without a recovery alert, which
+                # would have no outage parent.
                 self._health_incident_restored = bool(incident.get("alerted", False))
         if self.audit.is_healthy:
             if self.keystore.is_healthy:
@@ -498,7 +540,35 @@ class GarakService:
                 return 503, "shutting_down"
             if status_code == 200:
                 if self._health_incident_started is not None:
-                    duration = max(0.0, now - self._health_incident_started)
+                    # One healthy poll is not a recovery.  An outage whose state
+                    # flaps back to ready for less than the alert threshold is one
+                    # incident, and its clock keeps running from the first
+                    # not-ready observation.  The incident closes only after ready
+                    # has held for one full threshold.
+                    if self._health_ok_since is None:
+                        self._health_ok_since = now
+                        if (
+                            self._health_incident_last_not_ready_wall is not None
+                            and not self._health_incident_last_not_ready_stored
+                        ):
+                            # Stored once per return to ready, and again at the
+                            # next return to ready when the write fails. A
+                            # restart inside the grace then reports the outage
+                            # to the last not-ready poll, not to the restart.
+                            self._health_incident_last_not_ready_stored = (
+                                self._store_last_not_ready(
+                                    self._health_incident_last_not_ready_wall
+                                )
+                            )
+                    if now - self._health_ok_since < self.config.health_not_ready_seconds:
+                        self._set_health_snapshot(status_code, state)
+                        return status_code, state
+                    last_not_ready = self._health_incident_last_not_ready
+                    duration = (
+                        max(0.0, last_not_ready - self._health_incident_started)
+                        if last_not_ready is not None
+                        else max(0.0, now - self._health_incident_started)
+                    )
                     incident_id = self._health_incident_id or self._new_health_incident_id()
                     should_emit_recovery = self._health_incident_alerted
                     if should_emit_recovery:
@@ -519,9 +589,26 @@ class GarakService:
                     self._health_incident_id = None
                     self._health_incident_alerted = False
                     self._health_incident_restored = False
+                    self._health_ok_since = None
+                    self._health_incident_last_not_ready = None
+                    self._health_incident_last_not_ready_wall = None
+                    self._health_incident_last_not_ready_stored = False
                 self._set_health_snapshot(status_code, state)
                 return status_code, state
 
+            # A not-ready poll ends any candidate recovery and keeps the open
+            # incident, or starts a new one.
+            self._health_ok_since = None
+            self._health_incident_last_not_ready = now
+            self._health_incident_last_not_ready_wall = _utc_iso(self.clock)
+            if self._health_incident_last_not_ready_stored:
+                # The outage is on again, so the stored observation is no
+                # longer its end. Remove it: from here a restart reports the
+                # outage up to the restart. A failed write is retried on the
+                # next not-ready poll.
+                self._health_incident_last_not_ready_stored = not self._store_last_not_ready(
+                    None
+                )
             if self._health_incident_started is None:
                 self._health_incident_started = now
                 self._health_incident_id = self._new_health_incident_id()
@@ -680,6 +767,19 @@ class GarakService:
         """Isolate alert storage I/O failures so HTTP JSON contracts never break."""
         try:
             return fn(*args, **kwargs) is not None
+        except Exception:
+            return False
+
+    def _store_last_not_ready(self, value: str | None) -> bool:
+        """Write the optional last not-ready observation; True only once it is on disk.
+
+        Unlike _safe_alert this keeps a False result, so a failed write is retried.
+        """
+        try:
+            return (
+                self.alerts.set_open_incident_last_not_ready(last_not_ready_at=value)
+                is True
+            )
         except Exception:
             return False
 

@@ -434,6 +434,10 @@ def test_service_recovery_closes_incident_before_failed_delivery(
 
         service.vault.state = (True, "ready")
         assert service.poll_health_once() == (200, "ready")
+        # Superseded 1.1.5: the recovery follows one threshold of ready, not the
+        # first healthy poll.
+        clock.advance(5.001)
+        assert service.poll_health_once() == (200, "ready")
         recovery = next(
             event for event in alerts.list_alerts() if event["rule"] == "health_recovered"
         )
@@ -502,6 +506,9 @@ def test_service_restart_records_distinct_outage_while_old_recovery_waits(
         )
         first.vault.state = (True, "ready")
         first.poll_health_once()
+        # Superseded 1.1.5: the recovery follows one threshold of ready.
+        clock.advance(5.001)
+        first.poll_health_once()
         first_recovery = next(
             event for event in alerts.list_alerts() if event["rule"] == "health_recovered"
         )
@@ -544,6 +551,9 @@ def test_service_restart_records_distinct_outage_while_old_recovery_waits(
         )
         second.vault.state = (True, "ready")
         assert second.poll_health_once() == (200, "ready")
+        # Superseded 1.1.5: the recovery follows one threshold of ready.
+        clock.advance(5.001)
+        assert second.poll_health_once() == (200, "ready")
         _wait_until(
             restarted_alerts,
             lambda: sum(
@@ -573,6 +583,383 @@ def test_service_restart_records_distinct_outage_while_old_recovery_waits(
         second.shutdown()
 
 
+def test_restart_during_alerted_outage_reports_downtime_to_the_restart(
+    short_home: Path,
+):
+    clock = FakeClock()
+    config = _config(
+        short_home,
+        alerts={"health_not_ready_seconds": 5.0, "delivery": {"type": "none"}},
+    )
+    first, alerts = _service(
+        short_home,
+        clock,
+        vault=_SyntheticVault((False, "locked")),
+        config=config,
+    )
+    try:
+        first.poll_health_once()
+        clock.advance(5.001)
+        first.poll_health_once()
+        assert [event["rule"] for event in alerts.list_alerts()] == [
+            "health_not_ready"
+        ]
+    finally:
+        first.shutdown()
+
+    # The outage is still on 600 s later when the daemon restarts, and the
+    # first poll of the new process already finds health ready.
+    clock.advance(600.0)
+    restarted, recovered = _service(
+        short_home,
+        clock,
+        vault=_SyntheticVault((True, "ready")),
+        config=config,
+    )
+    try:
+        assert restarted.poll_health_once() == (200, "ready")
+        clock.advance(5.001)
+        assert restarted.poll_health_once() == (200, "ready")
+        recoveries = [
+            event
+            for event in recovered.list_alerts()
+            if event["rule"] == "health_recovered"
+        ]
+        assert len(recoveries) == 1
+        # The incident span from its first observation to the restart; the
+        # recovery grace (5 s) is not counted and the alert keeps whole
+        # seconds. Never zero for a real outage.
+        assert recoveries[0]["downtime_seconds"] == 605
+        assert recovered.get_open_incident() is None
+    finally:
+        restarted.shutdown()
+
+
+def test_restart_inside_recovery_grace_reports_downtime_to_the_last_not_ready_poll(
+    short_home: Path,
+):
+    clock = FakeClock()
+    ready = (True, "ready")
+    config = _config(
+        short_home,
+        alerts={"health_not_ready_seconds": 10.0, "delivery": {"type": "none"}},
+    )
+    vault = _SyntheticVault((False, "locked"))
+    first, alerts = _service(short_home, clock, vault=vault, config=config)
+    try:
+        first.poll_health_once()
+        clock.advance(10.001)
+        first.poll_health_once()
+        assert [event["rule"] for event in alerts.list_alerts()] == [
+            "health_not_ready"
+        ]
+        # Health returns at 11 s. The grace (10 s) is still running at 19 s,
+        # when the daemon stops.
+        vault.state = ready
+        clock.advance(1.0)
+        assert first.poll_health_once() == (200, "ready")
+        clock.advance(8.0)
+        assert first.poll_health_once() == (200, "ready")
+        record = alerts.get_open_incident()
+        assert record is not None and "last_not_ready_at" in record
+    finally:
+        first.shutdown()
+
+    restarted, recovered = _service(
+        short_home, clock, vault=_SyntheticVault(ready), config=config
+    )
+    try:
+        assert restarted.poll_health_once() == (200, "ready")
+        # Health must still stay ready for one threshold after the restart.
+        clock.advance(9.0)
+        assert restarted.poll_health_once() == (200, "ready")
+        assert [event["rule"] for event in recovered.list_alerts()] == [
+            "health_not_ready"
+        ]
+        clock.advance(1.001)
+        assert restarted.poll_health_once() == (200, "ready")
+        recoveries = [
+            event
+            for event in recovered.list_alerts()
+            if event["rule"] == "health_recovered"
+        ]
+        assert len(recoveries) == 1
+        # The outage ended at the last not-ready poll (10 s), not at the
+        # restart (19 s): the ready seconds before the restart are not downtime.
+        assert recoveries[0]["downtime_seconds"] == 10
+        assert recovered.get_open_incident() is None
+    finally:
+        restarted.shutdown()
+
+
+def test_not_ready_poll_ends_the_stored_observation_for_a_later_restart(
+    short_home: Path,
+):
+    clock = FakeClock()
+    ready = (True, "ready")
+    locked = (False, "locked")
+    config = _config(
+        short_home,
+        alerts={"health_not_ready_seconds": 10.0, "delivery": {"type": "none"}},
+    )
+    vault = _SyntheticVault(locked)
+    first, alerts = _service(short_home, clock, vault=vault, config=config)
+    try:
+        first.poll_health_once()
+        clock.advance(10.001)
+        first.poll_health_once()
+        vault.state = ready
+        clock.advance(1.0)
+        assert first.poll_health_once() == (200, "ready")
+        record = alerts.get_open_incident()
+        assert record is not None and "last_not_ready_at" in record
+        # The outage is on again before the grace ends: the stored observation
+        # is no longer the end of the outage.
+        vault.state = locked
+        clock.advance(9.0)
+        assert first.poll_health_once() == (503, "locked")
+        record = alerts.get_open_incident()
+        assert record is not None and "last_not_ready_at" not in record
+        clock.advance(30.0)
+        assert first.poll_health_once() == (503, "locked")
+    finally:
+        first.shutdown()
+
+    # The outage is still on when the daemon restarts, and the first poll of
+    # the new process finds health ready.
+    restarted, recovered = _service(
+        short_home, clock, vault=_SyntheticVault(ready), config=config
+    )
+    try:
+        assert restarted.poll_health_once() == (200, "ready")
+        clock.advance(10.001)
+        assert restarted.poll_health_once() == (200, "ready")
+        recoveries = [
+            event
+            for event in recovered.list_alerts()
+            if event["rule"] == "health_recovered"
+        ]
+        assert len(recoveries) == 1
+        # To the restart (50 s), not to the superseded observation at 10 s.
+        assert recoveries[0]["downtime_seconds"] == 50
+    finally:
+        restarted.shutdown()
+
+
+def test_not_ready_poll_after_a_restart_inside_the_grace_extends_the_outage(
+    short_home: Path,
+):
+    clock = FakeClock()
+    ready = (True, "ready")
+    locked = (False, "locked")
+    config = _config(
+        short_home,
+        alerts={"health_not_ready_seconds": 10.0, "delivery": {"type": "none"}},
+    )
+    vault = _SyntheticVault(locked)
+    first, _ = _service(short_home, clock, vault=vault, config=config)
+    try:
+        first.poll_health_once()
+        clock.advance(10.001)
+        first.poll_health_once()
+        vault.state = ready
+        clock.advance(1.0)
+        assert first.poll_health_once() == (200, "ready")
+        clock.advance(8.0)
+        assert first.poll_health_once() == (200, "ready")
+    finally:
+        first.shutdown()
+
+    # The daemon restarts inside the grace and finds the outage back on.
+    restarted_vault = _SyntheticVault(locked)
+    restarted, recovered = _service(
+        short_home, clock, vault=restarted_vault, config=config
+    )
+    try:
+        assert restarted.poll_health_once() == (503, "locked")
+        record = recovered.get_open_incident()
+        assert record is not None and "last_not_ready_at" not in record
+        restarted_vault.state = ready
+        clock.advance(6.0)
+        assert restarted.poll_health_once() == (200, "ready")
+        clock.advance(10.001)
+        assert restarted.poll_health_once() == (200, "ready")
+        recoveries = [
+            event
+            for event in recovered.list_alerts()
+            if event["rule"] == "health_recovered"
+        ]
+        assert len(recoveries) == 1
+        # The later not-ready observation (19 s) supersedes the stored one.
+        assert recoveries[0]["downtime_seconds"] == 19
+    finally:
+        restarted.shutdown()
+
+
+def test_open_incident_keeps_an_optional_last_not_ready_observation(short_home: Path):
+    clock = FakeClock()
+    manager = AlertManager(short_home / "alerts", root=short_home, clock=clock)
+    state_path = short_home / "alerts" / "state.json"
+    incident_id = "inc_abcdef0123456789"
+    # Without an open incident there is nothing to store into, and nothing to remove.
+    assert manager.set_open_incident_last_not_ready(last_not_ready_at="2026-11-23T12:00:00Z") is (
+        False
+    )
+    assert manager.set_open_incident_last_not_ready(last_not_ready_at=None) is True
+    first_seen = clock.utc_now().isoformat().replace("+00:00", "Z")
+    assert manager.persist_open_incident(
+        incident_id=incident_id, first_seen_at=first_seen, alerted=True
+    )
+    # Nothing is stored yet: removing one succeeds without a change.
+    assert manager.set_open_incident_last_not_ready(last_not_ready_at=None) is True
+    clock.advance(12.0)
+    last_seen = clock.utc_now().isoformat().replace("+00:00", "Z")
+    assert manager.set_open_incident_last_not_ready(last_not_ready_at=last_seen) is True
+    stored = manager.get_open_incident()
+    assert stored is not None and stored["alerted"] is True
+    assert stored["last_not_ready_at"] == alerts_module._utc_iso(
+        datetime.fromisoformat(last_seen.replace("Z", "+00:00"))
+    )
+    # A value that is not a timestamp is refused and changes nothing.
+    assert manager.set_open_incident_last_not_ready(last_not_ready_at="not a time") is (
+        False
+    )
+    assert manager.get_open_incident() == stored
+
+    # A new process restores the observation together with the incident.
+    reloaded = AlertManager(short_home / "alerts", root=short_home, clock=clock)
+    assert reloaded.get_open_incident() == stored
+    # A malformed stored value is dropped on load; the incident still restores.
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["open_incident"]["last_not_ready_at"] = "not a time"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    tolerant = AlertManager(short_home / "alerts", root=short_home, clock=clock)
+    incident = tolerant.get_open_incident()
+    assert incident is not None
+    assert incident["incident_id"] == incident_id
+    assert "last_not_ready_at" not in incident
+    # Storing a value overwrites the malformed one; removing it then persists.
+    assert tolerant.set_open_incident_last_not_ready(last_not_ready_at=last_seen) is True
+    assert tolerant.set_open_incident_last_not_ready(last_not_ready_at=None) is True
+    snapshot = json.loads(state_path.read_text(encoding="utf-8"))
+    assert "last_not_ready_at" not in snapshot["open_incident"]
+
+
+def _fail_first_write(alerts: AlertManager) -> list[str | None]:
+    """Make the first write of the stored observation fail; return every attempted value."""
+    real = alerts.set_open_incident_last_not_ready
+    attempts: list[str | None] = []
+
+    def flaky(*, last_not_ready_at: str | None) -> bool:
+        attempts.append(last_not_ready_at)
+        if len(attempts) == 1:
+            return False
+        return real(last_not_ready_at=last_not_ready_at)
+
+    alerts.set_open_incident_last_not_ready = flaky  # type: ignore[method-assign]
+    return attempts
+
+
+def test_failed_store_is_retried_at_the_next_return_to_ready(short_home: Path):
+    clock = FakeClock()
+    ready = (True, "ready")
+    locked = (False, "locked")
+    config = _config(
+        short_home,
+        alerts={"health_not_ready_seconds": 10.0, "delivery": {"type": "none"}},
+    )
+    vault = _SyntheticVault(locked)
+    service, alerts = _service(short_home, clock, vault=vault, config=config)
+    attempts = _fail_first_write(alerts)
+    try:
+        service.poll_health_once()
+        clock.advance(10.001)
+        service.poll_health_once()
+        # Ready returns at 11 s: the first write fails.
+        vault.state = ready
+        clock.advance(1.0)
+        assert service.poll_health_once() == (200, "ready")
+        record = alerts.get_open_incident()
+        assert record is not None and "last_not_ready_at" not in record
+        # Ready returns again at 21 s, before the grace ends: the write is retried.
+        vault.state = locked
+        clock.advance(9.0)
+        assert service.poll_health_once() == (503, "locked")
+        vault.state = ready
+        clock.advance(1.0)
+        assert service.poll_health_once() == (200, "ready")
+        record = alerts.get_open_incident()
+        assert record is not None and "last_not_ready_at" in record
+        # One failed write, one retry; the not-ready poll had nothing to remove.
+        assert attempts == ["2026-11-23T12:00:10.001000Z", "2026-11-23T12:00:20.001000Z"]
+    finally:
+        service.shutdown()
+
+
+def test_failed_removal_is_retried_on_the_next_not_ready_poll(short_home: Path):
+    clock = FakeClock()
+    ready = (True, "ready")
+    locked = (False, "locked")
+    config = _config(
+        short_home,
+        alerts={"health_not_ready_seconds": 10.0, "delivery": {"type": "none"}},
+    )
+    vault = _SyntheticVault(locked)
+    service, alerts = _service(short_home, clock, vault=vault, config=config)
+    real_store = alerts.set_open_incident_last_not_ready
+    attempts: list[str | None] = []
+
+    def flaky(*, last_not_ready_at: str | None) -> bool:
+        attempts.append(last_not_ready_at)
+        if last_not_ready_at is None and attempts.count(None) == 1:
+            return False
+        return real_store(last_not_ready_at=last_not_ready_at)
+
+    alerts.set_open_incident_last_not_ready = flaky  # type: ignore[method-assign]
+    try:
+        service.poll_health_once()
+        clock.advance(10.001)
+        service.poll_health_once()
+        vault.state = ready
+        clock.advance(1.0)
+        assert service.poll_health_once() == (200, "ready")
+        record = alerts.get_open_incident()
+        assert record is not None and "last_not_ready_at" in record
+        # The outage is back at 15 s and the removal fails: the stale value stays.
+        vault.state = locked
+        clock.advance(4.0)
+        assert service.poll_health_once() == (503, "locked")
+        record = alerts.get_open_incident()
+        assert record is not None and "last_not_ready_at" in record
+        # The next not-ready poll retries the removal.
+        clock.advance(30.0)
+        assert service.poll_health_once() == (503, "locked")
+        record = alerts.get_open_incident()
+        assert record is not None and "last_not_ready_at" not in record
+        assert attempts == ["2026-11-23T12:00:10.001000Z", None, None]
+    finally:
+        service.shutdown()
+
+    # The outage is still on at the restart (45 s): reported up to the restart,
+    # not to the stale observation at 10 s.
+    restarted, recovered = _service(
+        short_home, clock, vault=_SyntheticVault(ready), config=config
+    )
+    try:
+        assert restarted.poll_health_once() == (200, "ready")
+        clock.advance(10.001)
+        assert restarted.poll_health_once() == (200, "ready")
+        recoveries = [
+            event
+            for event in recovered.list_alerts()
+            if event["rule"] == "health_recovered"
+        ]
+        assert len(recoveries) == 1
+        assert recoveries[0]["downtime_seconds"] == 45
+    finally:
+        restarted.shutdown()
+
+
 def test_service_ready_restart_keeps_original_recovery_event(short_home: Path):
     clock = FakeClock()
     calls: list[str] = []
@@ -597,6 +984,9 @@ def test_service_ready_restart_keeps_original_recovery_event(short_home: Path):
         clock.advance(5.001)
         first.poll_health_once()
         first.vault.state = (True, "ready")
+        first.poll_health_once()
+        # Superseded 1.1.5: the recovery follows one threshold of ready.
+        clock.advance(5.001)
         first.poll_health_once()
         original = [
             event

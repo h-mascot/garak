@@ -4,6 +4,28 @@
 Vaultwarden/Bitwarden-compatible vault through the `bw` CLI with per-agent
 scoped keys, bounded reads, a durable audit log, and local anomaly alerts.
 
+## Version 1.1.5
+
+Patch release. The health alert now treats a flapping outage as one
+incident. In 1.1.4 a single healthy poll closed an open incident and reset
+its clock, so an outage in which no not-ready stretch reached
+`alerts.health_not_ready_seconds` at a poll raised no alert, and a short
+return to ready inside an alerted outage split it in two: a `health_recovered`
+alert, then a second `health_not_ready` alert once the next not-ready
+stretch reached the threshold. An incident now ends only after health has
+been ready for one full `alerts.health_not_ready_seconds` (300 seconds by
+default): a shorter return keeps the same incident, its clock and its
+alert, so no second outage alert is raised and no recovery is announced
+until ready has held for that long. The recovery alert's `downtime_seconds`
+spans the first to the last not-ready observation, where 1.1.4 counted one
+continuous not-ready stretch. When the daemon restarts during an open
+incident, health must stay ready for one threshold after the restart, and
+the recovery reports the outage up to the restart, or up to the last
+not-ready poll when ready had already returned before it and that poll was
+written to the alert state. No new setting:
+the threshold keeps its key and its default, and now also decides how long
+health must stay ready before a recovery is announced.
+
 ## Version 1.1.4
 
 Patch release. `garak doctor` now accepts large Bitwarden profiles. The
@@ -105,8 +127,18 @@ observation. Healthy responses are `ready` or, when the configured stale-sync
 grace applies, `ready_stale_sync`. Failures identify states such as `state_unavailable`,
 `audit_unavailable`, `locked`, `wrong_server`, `unauthenticated`,
 `vault_unavailable`, or `shutting_down`. The daemon records broker start/stop
-events and durable health transitions. After an alerted not-ready incident
-recovers, the alert stream records a `health_recovered` event. Health probes use
+events and durable health transitions. A not-ready incident ends only after health
+has been ready again for `alerts.health_not_ready_seconds` (300 seconds by
+default): a shorter return to ready keeps the same incident and its clock, so an
+outage whose state flaps still reaches the threshold, and a recovery is announced
+only once ready has held for that long. After an alerted incident recovers, the
+alert stream records a `health_recovered` event whose `downtime_seconds` spans
+the first to the last not-ready observation. When the daemon restarts during an
+open incident, the restart counts as the last not-ready observation; when ready
+had already returned before the restart, the recovery instead reports the outage
+to the last not-ready poll, as long as that poll was written to the alert state.
+Either way health must stay ready for one threshold after the restart. Health
+probes use
 a 10-second budget, 5-second cache, and 60-second sync-freshness window by
 default. A failed vault recovery backs off for 30 seconds by default.
 

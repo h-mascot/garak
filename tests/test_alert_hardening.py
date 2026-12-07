@@ -798,6 +798,12 @@ def test_restored_unalerted_incident_closes_without_phantom_recovery(short_home:
     )
     try:
         assert restarted.poll_health_once() == (200, "ready")
+        # Superseded 1.1.5: one healthy poll used to close the incident at once.
+        # It now only starts the recovery grace, so a short return to ready
+        # inside an outage cannot reset the alert clock.
+        assert recovered.get_open_incident() is not None
+        clock.advance(300.0)
+        assert restarted.poll_health_once() == (200, "ready")
         assert recovered.get_open_incident() is None
         assert recovered.list_alerts() == []
     finally:
@@ -862,7 +868,7 @@ def test_version_option_is_top_level(capsys: pytest.CaptureFixture[str]):
     with pytest.raises(SystemExit) as exc_info:
         cli_main(["--version"])
     assert exc_info.value.code == 0
-    assert capsys.readouterr().out.strip() == "garak 1.1.4"
+    assert capsys.readouterr().out.strip() == "garak 1.1.5"
 
 
 def test_malformed_legacy_alert_shapes_are_safe_for_metrics_and_listing(short_home: Path):

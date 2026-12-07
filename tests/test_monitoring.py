@@ -157,6 +157,15 @@ def test_health_grace_default_wrong_server_coalesces_and_recovers(short_home: Pa
         vault.state = (True, "ready")
         clock.advance(5.0)
         assert service.poll_health_once() == (200, "ready")
+        # Superseded 1.1.5: one healthy poll used to emit the recovery at once.
+        # It now starts the recovery grace (one threshold); the incident stays
+        # open meanwhile and its clock keeps its first observation.
+        assert len(alerts.list_alerts()) == 1
+        assert alerts.get_open_incident() is not None
+
+        clock.advance(300.0)
+        assert service.poll_health_once() == (200, "ready")
+        assert alerts.get_open_incident() is None
         recovered = alerts.list_alerts()
         assert len(recovered) == 2
         assert {event["rule"] for event in recovered} == {
@@ -166,10 +175,189 @@ def test_health_grace_default_wrong_server_coalesces_and_recovers(short_home: Pa
         recovery = recovered[1]
         assert recovery["severity"] == "warning"
         assert recovery["health_state"] == "ready"
-        assert recovery["downtime_seconds"] == 356.0
-        assert recovery["downtime_seconds"] == 356
+        # First to last not-ready observation; the grace window is not downtime.
+        assert recovery["downtime_seconds"] == 351.0
         assert "subject" not in recovery
         assert "correlation_id" not in recovery
+    finally:
+        service.shutdown()
+
+
+def _poll_timeline(
+    service: GarakService,
+    clock: FakeClock,
+    vault: _SyntheticVault,
+    transitions: list[tuple[float, tuple[bool, str]]],
+    *,
+    until: float,
+    step: float = 30.0,
+) -> dict[float, tuple[int, str]]:
+    """Poll every ``step`` seconds along a state timeline and return each result."""
+    observed: dict[float, tuple[int, str]] = {}
+    for offset in range(0, int(until) + 1, int(step)):
+        if offset:
+            clock.advance(step)
+        state = transitions[0][1]
+        for at, candidate in transitions:
+            if at <= offset:
+                state = candidate
+        vault.state = state
+        observed[float(offset)] = service.poll_health_once()
+    return observed
+
+
+# Seconds from the start of the run; the state after each instant. Ready
+# returns for about a minute between busy stretches, so no single not-ready
+# stretch lasts 300 s.
+_FLAPPING_OUTAGE = [
+    (0.0, (True, "ready")),
+    (37.3, (True, "ready_stale_sync")),
+    (67.6, (False, "busy")),
+    (97.9, (True, "ready")),
+    (159.5, (False, "busy")),
+    (233.1, (True, "ready_stale_sync")),
+    (263.6, (False, "busy")),
+    (294.1, (True, "ready")),
+    (356.4, (False, "busy")),
+    (419.0, (True, "ready")),
+    (480.3, (False, "busy")),
+    (665.2, (True, "ready")),
+    (726.7, (False, "busy")),
+    (1023.3, (True, "ready")),
+]
+
+
+def test_flapping_outage_is_one_incident_and_alerts(short_home: Path):
+    clock = FakeClock()
+    vault = _SyntheticVault((True, "ready"))
+    service, alerts = _service(short_home, clock, vault=vault)
+    try:
+        observed = _poll_timeline(service, clock, vault, _FLAPPING_OUTAGE, until=1350.0)
+        rules = [event["rule"] for event in alerts.list_alerts()]
+        assert rules == ["health_not_ready", "health_recovered"]
+
+        not_ready, recovered = alerts.list_alerts()
+        # The first not-ready poll is 90 s in; five minutes of one incident is
+        # reached at 390 s although no not-ready stretch lasts 300 s.
+        assert not_ready["ts"].startswith("2026-11-23T12:06:30")
+        assert not_ready["health_state"] == "busy"
+        assert not_ready["downtime_seconds"] == 300.0
+        assert not_ready["incident_id"] == recovered["incident_id"]
+
+        # Recovery is reported only after ready has held for one threshold.
+        assert recovered["ts"].startswith("2026-11-23T12:22:30")
+        assert recovered["health_state"] == "ready"
+        # First to last not-ready observation (90 s to 1020 s).
+        assert recovered["downtime_seconds"] == 930.0
+        assert observed[1350.0] == (200, "ready")
+        assert alerts.get_open_incident() is None
+    finally:
+        service.shutdown()
+
+
+def test_alert_arrives_while_the_flapping_outage_is_still_on(short_home: Path):
+    clock = FakeClock()
+    vault = _SyntheticVault((True, "ready"))
+    service, alerts = _service(short_home, clock, vault=vault)
+    try:
+        _poll_timeline(service, clock, vault, _FLAPPING_OUTAGE, until=360.0)
+        assert alerts.list_alerts() == []
+        # Five minutes of one incident: the first not-ready poll is 90 s in and
+        # the last ready poll was at 330 s, so the alert lands at 390 s.
+        clock.advance(30.0)
+        vault.state = (False, "busy")
+        assert service.poll_health_once() == (503, "busy")
+        not_ready = alerts.list_alerts()
+        assert [event["rule"] for event in not_ready] == ["health_not_ready"]
+        assert not_ready[0]["ts"].startswith("2026-11-23T12:06:30")
+    finally:
+        service.shutdown()
+
+
+def test_short_ready_gap_inside_outage_is_not_a_recovery(short_home: Path):
+    clock = FakeClock()
+    busy = (False, "busy")
+    ready = (True, "ready")
+    vault = _SyntheticVault(busy)
+    service, alerts = _service(short_home, clock, vault=vault)
+    try:
+        for offset in range(0, 1531, 30):
+            if offset:
+                clock.advance(30.0)
+            # 61 s of ready after the alert, then not ready for 14 minutes.
+            vault.state = ready if offset in (330, 360) or offset >= 1230 else busy
+            service.poll_health_once()
+            rules = [event["rule"] for event in alerts.list_alerts()]
+            if offset < 300:
+                assert rules == []
+            elif offset < 1530:
+                # One outage alert; the short gap produced no recovery.
+                assert rules == ["health_not_ready"]
+            else:
+                assert rules == ["health_not_ready", "health_recovered"]
+        not_ready, recovered = alerts.list_alerts()
+        assert not_ready["ts"].startswith("2026-11-23T12:05:00")
+        assert recovered["ts"].startswith("2026-11-23T12:25:30")
+        assert recovered["downtime_seconds"] == 1200.0
+        assert alerts.get_open_incident() is None
+    finally:
+        service.shutdown()
+
+
+def test_recovery_grace_is_one_threshold_and_needs_no_new_setting(short_home: Path):
+    clock = FakeClock()
+    busy = (False, "busy")
+    ready = (True, "ready")
+    vault = _SyntheticVault(busy)
+    service, alerts = _service(short_home, clock, vault=vault)
+    try:
+        # Default threshold: ready for 299 s keeps the incident, 300 s closes it.
+        for _ in range(11):
+            clock.advance(30.0)
+            service.poll_health_once()
+        assert [event["rule"] for event in alerts.list_alerts()] == ["health_not_ready"]
+        vault.state = ready
+        assert service.poll_health_once() == (200, "ready")
+        clock.advance(299.0)
+        assert service.poll_health_once() == (200, "ready")
+        assert [event["rule"] for event in alerts.list_alerts()] == ["health_not_ready"]
+        clock.advance(1.0)
+        assert service.poll_health_once() == (200, "ready")
+        assert [event["rule"] for event in alerts.list_alerts()] == [
+            "health_not_ready",
+            "health_recovered",
+        ]
+    finally:
+        service.shutdown()
+
+
+def test_recovery_grace_follows_the_configured_threshold(short_home: Path):
+    busy = (False, "busy")
+    ready = (True, "ready")
+    clock = FakeClock()
+    vault = _SyntheticVault(busy)
+    config = _config(
+        short_home,
+        alerts={"health_not_ready_seconds": 60.0, "delivery": {"type": "none"}},
+    )
+    service, alerts = _service(short_home, clock, vault=vault, config=config)
+    try:
+        # The grace follows the configured threshold (60 s), not a fixed value.
+        assert service.poll_health_once() == (503, "busy")
+        clock.advance(60.0)
+        assert service.poll_health_once() == (503, "busy")
+        assert [event["rule"] for event in alerts.list_alerts()] == ["health_not_ready"]
+        vault.state = ready
+        assert service.poll_health_once() == (200, "ready")
+        clock.advance(59.0)
+        assert service.poll_health_once() == (200, "ready")
+        assert [event["rule"] for event in alerts.list_alerts()] == ["health_not_ready"]
+        clock.advance(1.0)
+        assert service.poll_health_once() == (200, "ready")
+        assert [event["rule"] for event in alerts.list_alerts()] == [
+            "health_not_ready",
+            "health_recovered",
+        ]
     finally:
         service.shutdown()
 

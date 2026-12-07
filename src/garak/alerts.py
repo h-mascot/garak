@@ -1209,6 +1209,12 @@ class AlertManager:
                 }
                 if not _GENERATED_INCIDENT_ID_RE.fullmatch(incident_id):
                     migrated_snapshot = True
+                # Optional: the last not-ready observation, stored when a
+                # return to ready starts the recovery grace. A malformed value
+                # is dropped; the incident itself still restores.
+                last_not_ready_at = self._canonical_utc(incident.get("last_not_ready_at"))
+                if last_not_ready_at is not None:
+                    self._open_incident["last_not_ready_at"] = last_not_ready_at
             else:
                 self._invalid_state_rows += 1
 
@@ -1552,6 +1558,44 @@ class AlertManager:
             try:
                 self._save_state_locked()
             except Exception:
+                self._note_maintenance_failure_locked("state_unavailable")
+                return False
+            return True
+
+    def set_open_incident_last_not_ready(self, *, last_not_ready_at: str | None) -> bool:
+        """Store or remove the last not-ready observation of the open incident.
+
+        The service stores it when a return to ready starts the recovery grace
+        and removes it when a not-ready poll ends that grace. A daemon that
+        restarts inside the grace then reports the outage to the stored
+        observation, and a restart during a continuing outage still reports
+        the outage up to the restart. Removing a value that is not stored
+        succeeds without a write, with or without an open incident.
+        """
+        with self._lock:
+            if self._open_incident is None:
+                return last_not_ready_at is None
+            if last_not_ready_at is None:
+                if "last_not_ready_at" not in self._open_incident:
+                    return True
+                updated = {
+                    key: value
+                    for key, value in self._open_incident.items()
+                    if key != "last_not_ready_at"
+                }
+            else:
+                parsed = self._canonical_utc(last_not_ready_at)
+                if parsed is None:
+                    self._invalid_state_rows += 1
+                    return False
+                updated = dict(self._open_incident)
+                updated["last_not_ready_at"] = parsed
+            previous = self._open_incident
+            self._open_incident = updated
+            try:
+                self._save_state_locked()
+            except Exception:
+                self._open_incident = previous
                 self._note_maintenance_failure_locked("state_unavailable")
                 return False
             return True
