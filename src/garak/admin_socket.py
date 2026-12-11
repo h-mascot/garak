@@ -591,6 +591,13 @@ class AdminSocketServer:
                 )
                 return {"ok": True, "data": data}
 
+            if action == "role.set":
+                data = self._service.admin_set_role(agent_id=req.get("agent_id"), role=req.get("role"), peer_uid=peer_uid)
+                return {"ok": True, "data": data}
+
+            if action == "role.list":
+                return {"ok": True, "data": self._service.admin_list_roles(peer_uid=peer_uid)}
+
             if action == "key.list":
                 # A bare v1.0.0 request means the original unpaged list.  A
                 # caller opting into pagination must provide a positive page.

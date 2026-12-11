@@ -58,11 +58,12 @@ _GENERATED_EVENT_ID_RE = re.compile(r"^alrt_[0-9a-f]{16}$")
 _GENERATED_INCIDENT_ID_RE = re.compile(r"^inc_[0-9a-f]{16}$")
 _LEGACY_ID_RE = re.compile(r"^legacy:[0-9a-f]{16}$")
 _BROKER_REQUEST_ID_RE = re.compile(r"req_[0-9a-f]{24}\Z")
-_PEER_ALERT_RULES = frozenset({"unknown_source", "repeated_denials"})
+_PEER_ALERT_RULES = frozenset({"unknown_source", "repeated_denials", "secret_create"})
 
 ALERT_RULES = frozenset(
     {
         "rapid_distinct_reads",
+        "secret_create",
         "unknown_source",
         "repeated_denials",
         "health_not_ready",
@@ -72,7 +73,7 @@ ALERT_RULES = frozenset(
         "unknown",
     }
 )
-ALERT_SEVERITIES = frozenset({"warning", "critical", "unknown"})
+ALERT_SEVERITIES = frozenset({"info", "warning", "critical", "unknown"})
 DELIVERY_STATUSES = frozenset({"pending", "delivered", "acknowledged", "unknown"})
 HEALTH_STATES = frozenset(
     {
@@ -2028,6 +2029,15 @@ class AlertManager:
             self._delivery_modes.pop(event_id, None)
             return False
         return True
+
+    def record_write(self, *, peer_ip: str, request_id: str, agent_id: str | None, key_id: str | None, outcome: str) -> None:
+        with self._lock:
+            self._emit_or_coalesce_locked(
+                rule="secret_create", severity="info" if outcome == "created" else "critical",
+                subject=request_id, count=1, peer_ip=peer_ip, agent_id=agent_id,
+                key_id=key_id, correlation_id=request_id, now=self._clock.monotonic(),
+            )
+        self.wait_for_delivery()
 
     def record_successful_read(
         self,

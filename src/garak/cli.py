@@ -184,6 +184,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Explicit active replacement key ID completing a same-agent rotation",
     )
 
+    p_role = sub.add_parser("role", help="Manage agent roles")
+    p_role.add_argument("--socket", type=Path, default=None)
+    role_sub = p_role.add_subparsers(dest="role_cmd", required=True)
+    p_role_set = role_sub.add_parser("set")
+    p_role_set.add_argument("--agent", required=True)
+    p_role_set.add_argument("--role", required=True, choices=("read-only", "read-write"))
+    role_sub.add_parser("list")
+
     # --- garak status ---
     p_status = sub.add_parser("status", help="Show broker health and operational metrics")
     p_status.add_argument("--socket", type=Path, default=None)
@@ -482,6 +490,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             sys.stdout.write(json.dumps(resp, indent=2) + "\n")
             return 0
+
+    if args.command == "role":
+        try:
+            resp = client.role_set(agent_id=args.agent, role=args.role) if args.role_cmd == "set" else client.role_list()
+        except AdminClientError as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 1
+        sys.stdout.write(json.dumps(resp, indent=2) + "\n")
+        return 0
 
     if args.command == "status":
         try:

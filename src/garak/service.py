@@ -1184,6 +1184,92 @@ class GarakService:
             headers={"Cache-Control": "no-store"},
         )
 
+    def handle_create(self, *, peer_ip: str, auth_header: str | None, content_type: str | None, raw_body: bytes, cancel_event: threading.Event | None = None) -> HttpResponse:
+        request_id = _new_request_id()
+        rec = None
+        role = None
+        name = None
+        item_type = None
+        def finish(status: int, reason: str) -> HttpResponse:
+            outcome = "created" if status == 201 else "denied" if status < 500 else "error"
+            record = self._base_audit(request_id=request_id, operation="secret_create", result=outcome,
+                reason=reason, http_status=status, peer_ip=peer_ip,
+                agent_id=rec.agent_id if rec else None, agent_name=rec.agent_name if rec else None,
+                key_id=rec.key_id if rec else None, item_name=name, extra={"item_type": item_type, "outcome": outcome, "role": role})
+            audited = self._safe_audit(record)
+            self._safe_alert(self.alerts.record_write, peer_ip=peer_ip, request_id=request_id,
+                agent_id=rec.agent_id if rec else None, key_id=rec.key_id if rec else None, outcome=outcome)
+            if not audited:
+                status, reason = 503, "unavailable"
+            self._record_metric(status, reason)
+            if status == 201:
+                return HttpResponse(status=201, body={"request_id": request_id}, headers={"Cache-Control": "no-store"})
+            return self._error_response(status, reason, request_id)
+        if peer_ip not in self.config.allowed_peers:
+            return finish(403, "source_denied")
+        if not self.keystore.is_healthy:
+            return finish(503, "unavailable")
+        _, token = extract_bearer_token(auth_header)
+        try:
+            auth = self.keystore.authenticate_token(token)
+        except StateUnavailableError:
+            return finish(503, "unavailable")
+        if auth.status != "valid" or auth.record is None:
+            return finish(401, "unauthorized")
+        rec = auth.record
+        role = self.keystore.get_agent_role(rec.agent_id)
+        if not self.keystore.authorize_action(rec, "secret_create"):
+            return finish(403, "forbidden")
+        try:
+            if not content_type or content_type.split(";", 1)[0].strip().lower() != "application/json" or not raw_body or len(raw_body) > self.config.max_body_bytes:
+                raise ValueError()
+            data = json.loads(raw_body.decode("utf-8"), object_pairs_hook=_no_duplicate_keys_hook, parse_constant=_reject_json_constant)
+            if not isinstance(data, dict) or set(data) - {"name", "type", "username", "password", "uri", "notes"}:
+                raise ValueError()
+            candidate = data.get("name")
+            kind = data.get("type")
+            if not isinstance(candidate, str) or not candidate.strip() or _has_control_chars(candidate) or len(candidate.encode()) > self.config.max_item_name_bytes:
+                raise ValueError()
+            if kind == "login":
+                if set(data) - {"name", "type", "username", "password", "uri"} or not isinstance(data.get("password"), str) or not data["password"] or any(not isinstance(data[k], str) for k in ("username", "uri") if k in data):
+                    raise ValueError()
+                item = {"name": candidate, "type": 1, "login": {k: data[k] for k in ("username", "password") if k in data}}
+                if "uri" in data:
+                    item["login"]["uris"] = [{"uri": data["uri"]}]
+            elif kind == "secure_note":
+                if set(data) != {"name", "type", "notes"} or not isinstance(data["notes"], str) or not data["notes"]:
+                    raise ValueError()
+                item = {"name": candidate, "type": 2, "secureNote": {"type": 0}, "notes": data["notes"]}
+            else:
+                raise ValueError()
+            name, item_type = candidate, kind
+        except (ValueError, UnicodeError, TypeError):
+            return finish(400, "bad_request")
+        if not self.audit.probe_and_recover():
+            return finish(503, "unavailable")
+        try:
+            self.audit.write(self._base_audit(
+                request_id=request_id, operation="secret_create", result="pending",
+                reason="write_started", http_status=None, peer_ip=peer_ip,
+                agent_id=rec.agent_id, agent_name=rec.agent_name, key_id=rec.key_id,
+                item_name=name, extra={"item_type": item_type, "outcome": "pending", "role": role},
+            ))
+        except AuditUnavailableError:
+            return finish(503, "unavailable")
+        try:
+            with self._release_lock:
+                current = self.keystore.get_key(rec.key_id)
+                role = self.keystore.get_agent_role(rec.agent_id)
+                if current is None or current.is_revoked or not self.keystore.authorize_action(current, "secret_create"):
+                    return finish(403, "forbidden")
+                with self._worker_lock:
+                    self.vault.create_item(item, timeout_seconds=self.config.read_timeout_seconds)
+        except FileExistsError:
+            return finish(409, "conflict")
+        except (VaultError, StateUnavailableError):
+            return finish(503, "unavailable")
+        return finish(201, "created")
+
     def handle_fetch(
         self,
         *,
@@ -1843,6 +1929,8 @@ class GarakService:
                 # Only new pending rows carry lifecycle_kind.  Older rows are
                 # replayed with their historical admin operation and never gain a
                 # newly inferred lifecycle assertion during recovery.
+                if ev["event_type"] == "role_set":
+                    extra.update(old_role=payload["old_role"], new_role=payload["new_role"])
                 lifecycle_kind = payload.get("lifecycle_kind")
                 retain_handoff = (
                     ev["event_type"] == "key_create"
@@ -2095,7 +2183,7 @@ class GarakService:
 
         return {
             "request_id": request_id,
-            "key": record.to_public_dict(),
+            "key": {**record.to_public_dict(), "role": self.keystore.get_agent_role(record.agent_id)},
             "token": raw_token,
             **(
                 {"handoff_id": op_id, "handoff_pending": True}
@@ -2103,6 +2191,19 @@ class GarakService:
                 else {}
             ),
         }
+
+    def admin_set_role(self, *, agent_id: str, role: str, peer_uid: int) -> dict[str, Any]:
+        request_id = _new_request_id()
+        if not self.audit.probe_and_recover():
+            raise AuditUnavailableError("audit_unavailable")
+        with self._release_lock:
+            payload = self.keystore.set_agent_role(agent_id, role, peer_uid=peer_uid, request_id=request_id, created_at_iso=_utc_iso(self.clock))
+            self.audit.write(self._base_audit(request_id=request_id, operation="admin_role_set", result="ok", reason="role_set", http_status=None, peer_uid=peer_uid, agent_id=payload["agent_id"], extra={"op_id": payload["op_id"], "old_role": payload["old_role"], "new_role": payload["new_role"]}))
+            self.keystore.clear_pending_admin_event(payload["op_id"])
+        return payload
+
+    def admin_list_roles(self, *, peer_uid: int) -> dict[str, Any]:
+        return {"request_id": _new_request_id(), "roles": self.keystore.list_roles()}
 
     def admin_ack_key_handoff(
         self,
@@ -2189,6 +2290,7 @@ class GarakService:
                     break
                 for record in records:
                     public = record.to_public_dict()
+                    public["role"] = self.keystore.get_agent_role(public["agent_id"])
                     encoded_row = json.dumps(
                         public, separators=(",", ":"), ensure_ascii=False
                     ).encode("utf-8")
@@ -2231,6 +2333,7 @@ class GarakService:
                     break
                 for index, record in enumerate(records):
                     public = record.to_public_dict()
+                    public["role"] = self.keystore.get_agent_role(public["agent_id"])
                     encoded_row = json.dumps(
                         public, separators=(",", ":"), ensure_ascii=False
                     ).encode("utf-8")

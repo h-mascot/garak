@@ -224,6 +224,12 @@ class AdminClient:
         return self.request(
             {"action": "key.handoff", "key_id": key_id, "handoff_id": handoff_id}
         )
+    def role_set(self, *, agent_id: str, role: str) -> dict[str, Any]:
+        return self.request({"action": "role.set", "agent_id": agent_id, "role": role})
+
+    def role_list(self) -> dict[str, Any]:
+        return self.request({"action": "role.list"})
+
 
     def status(self) -> dict[str, Any]:
         return self.request({"action": "status"})

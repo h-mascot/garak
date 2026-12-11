@@ -195,6 +195,7 @@ class VaultAdapter(Protocol):
         timeout_seconds: float,
         max_value_bytes: int,
     ) -> str: ...
+    def create_item(self, item: dict[str, Any], *, timeout_seconds: float) -> None: ...
     def lock_on_shutdown(self) -> None: ...
     def metrics(self) -> dict[str, Any]: ...
 
@@ -300,6 +301,7 @@ class BitwardenCLIAdapter:
         timeout: float,
         session: str | None = None,
         master: str | None = None,
+        input_bytes: bytes | None = None,
     ) -> tuple[int, bytes, bytes]:
         cmd = [self._config.bw_binary, *args]
         env = self._base_env(session=session, master=master)
@@ -309,7 +311,7 @@ class BitwardenCLIAdapter:
         try:
             proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
@@ -324,6 +326,7 @@ class BitwardenCLIAdapter:
                 deadline=deadline,
                 max_stdout_bytes=BW_MAX_STDOUT_BYTES,
                 max_stderr_bytes=BW_MAX_STDERR_BYTES,
+                input_bytes=input_bytes,
             )
         except _ChildOutputLimit:
             raise VaultUnavailableError("bw_output_too_large") from None
@@ -851,6 +854,45 @@ class BitwardenCLIAdapter:
                 self._release_profile_flock(flock_fd)
         finally:
             self._op_lock.release()
+
+    def create_item(self, item: dict[str, Any], *, timeout_seconds: float) -> None:
+        deadline = self._clock.monotonic() + timeout_seconds
+        with self._op_lock:
+            fd = self._acquire_profile_flock(blocking=True)
+            try:
+                self._ensure_session_locked(deadline)
+                self._sync_locked(deadline)
+                def run(args: list[str], data: bytes | None = None) -> bytes:
+                    rc, out, _ = self._run_bw(args, timeout=self._step_timeout(deadline, BW_LIST_TIMEOUT), session=self._session, input_bytes=data)
+                    if rc != 0:
+                        raise VaultUnavailableError("create_operation_failed")
+                    return out
+                entries = parse_bw_json(run(["list", "items", "--nointeraction"]), expected_start="[")
+                if not isinstance(entries, list):
+                    raise VaultUnavailableError("invalid_items")
+                if any(isinstance(e, dict) and isinstance(e.get("name"), str) and e["name"].strip().casefold() == item["name"].strip().casefold() and not e.get("deletedDate") for e in entries):
+                    raise FileExistsError("duplicate_item")
+                folders = parse_bw_json(run(["list", "folders", "--nointeraction"]), expected_start="[")
+                if not isinstance(folders, list):
+                    raise VaultUnavailableError("invalid_folders")
+                matches = [f for f in folders if isinstance(f, dict) and f.get("name") == "agent-created"]
+                if len(matches) > 1:
+                    raise VaultUnavailableError("ambiguous_folder")
+                def encode(value: dict[str, Any]) -> bytes:
+                    return run(["encode"], json.dumps(value, separators=(",", ":")).encode()).strip()
+                if matches:
+                    folder = matches[0]
+                else:
+                    folder = parse_bw_json(run(["create", "folder", "--nointeraction"], encode({"name": "agent-created"})), expected_start="{")
+                if not isinstance(folder, dict) or not isinstance(folder.get("id"), str) or not folder["id"]:
+                    raise VaultUnavailableError("invalid_folder")
+                payload = dict(item, folderId=folder["id"])
+                run(["create", "item", "--nointeraction"], encode(payload))
+                self._index = None
+                self._sync_locked(deadline)
+            finally:
+                self._invalidate_health_cache()
+                self._release_profile_flock(fd)
 
     def start_background_sync(self) -> None:
         """Opt-in warmer: keep the last successful sync younger than fetch_sync_max_age_seconds.

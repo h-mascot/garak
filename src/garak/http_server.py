@@ -418,7 +418,7 @@ class _GarakRequestHandler(BaseHTTPRequestHandler):
             self._send_http_response(resp)
             return
 
-        if path == "/v1/secrets/fetch":
+        if path in {"/v1/secrets/fetch", "/v1/secrets/create"}:
             if method != "POST":
                 resp = service.handle_unknown_route(peer_ip, method_not_allowed=True)
                 self._send_http_response(resp)
@@ -450,7 +450,8 @@ class _GarakRequestHandler(BaseHTTPRequestHandler):
                 self.connection
             )
             try:
-                resp = service.handle_fetch(
+                handler = service.handle_fetch if path.endswith("/fetch") else service.handle_create
+                resp = handler(
                     peer_ip=peer_ip,
                     auth_header=self.headers.get("Authorization"),
                     content_type=self.headers.get("Content-Type"),

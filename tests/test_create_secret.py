@@ -1,0 +1,272 @@
+import json
+import os
+
+import pytest
+
+from garak.alerts import AlertManager
+from garak.audit import AuditWriter
+from garak.clock import FakeClock
+from garak.config import GarakConfig
+from garak.keystore import KeyStore
+from garak.service import GarakService
+
+
+class Vault:
+    def __init__(self):
+        self.items = {}
+
+    def create_item(self, item, *, timeout_seconds):
+        if item['name'] in self.items:
+            raise FileExistsError()
+        self.items[item['name']] = item
+
+
+def test_create_authorization_validation_audit_alerts(short_home):
+    clock = FakeClock()
+    cfg = GarakConfig(home_dir=short_home, allowed_peers=frozenset({'127.0.0.1'}))
+    store = KeyStore(cfg.db_path, cfg.verifier_key_path, root=cfg.home_dir)
+    audit = AuditWriter(cfg.audit_dir, cfg.state_dir, root=cfg.home_dir, max_bytes=cfg.audit_max_bytes, clock=clock)
+    events = []
+    alerts = AlertManager(cfg.alerts_dir, root=cfg.home_dir, clock=clock, notifier=events.append)
+    vault = Vault()
+    service = GarakService(cfg, vault=vault, keystore=store, audit=audit, alerts=alerts, clock=clock)
+    def key(agent, **kw):
+        return service.admin_create_key(agent_id=agent, agent_name=agent, scopes=[], peer_uid=os.geteuid(), **kw)
+    writer = key('data')
+    service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+    reader = key('book')
+    assert reader['key']['role'] == 'read-only'
+    with pytest.raises(ValueError):
+        service.admin_set_role(agent_id='other', role='invalid', peer_uid=os.geteuid())
+    def send(token, body, peer='127.0.0.1'):
+        return service.handle_create(peer_ip=peer, auth_header='Bearer ' + token, content_type='application/json', raw_body=body)
+    secret = 'test-secret-never-log-971'
+    body = json.dumps({'name': 'example', 'type': 'login', 'password': secret}).encode()
+    assert send(reader['token'], body).status == 403
+    assert send(writer['token'], body, '192.0.2.1').status == 403
+    assert send('bad', body).status == 401
+    assert send(writer['token'], b'{').status == 400
+    assert send(writer['token'], json.dumps({'name': 'x', 'type': 'card'}).encode()).status == 400
+    assert send(writer['token'], body).status == 201
+    assert send(writer['token'], body).status == 409
+    note = json.dumps({'name': 'note', 'type': 'secure_note', 'notes': secret}).encode()
+    assert send(writer['token'], note).status == 201
+    assert len(events) == 8
+    assert secret not in json.dumps(events)
+    records = [json.loads(line) for file in cfg.audit_dir.glob('audit-*.jsonl') for line in file.read_text().splitlines()]
+    assert len([r for r in records if r['operation'] == 'secret_create' and r['outcome'] != 'pending']) == 8
+    assert secret not in json.dumps(records)
+    audit.close()
+    store.close()
+
+
+def test_bitwarden_create_uses_folder_and_stdin():
+    import base64
+    import threading
+    from garak.vault import BitwardenCLIAdapter
+
+    adapter = object.__new__(BitwardenCLIAdapter)
+    adapter._clock = FakeClock()
+    adapter._op_lock = threading.Lock()
+    adapter._session = 'session'
+    adapter._index = None
+    adapter._acquire_profile_flock = lambda **kw: 1
+    adapter._release_profile_flock = lambda fd: None
+    adapter._ensure_session_locked = lambda deadline: None
+    adapter._invalidate_health_cache = lambda: None
+    calls = []
+    adapter._sync_locked = lambda deadline: calls.append(('sync',))
+    def run(args, *, timeout, session, input_bytes=None):
+        calls.append((tuple(args), input_bytes))
+        if args[:2] == ['list', 'items']:
+            return 0, b'[]', b''
+        if args[:2] == ['list', 'folders']:
+            return 0, b'[]', b''
+        if args == ['encode']:
+            return 0, base64.b64encode(input_bytes), b''
+        if args[:2] == ['create', 'folder']:
+            assert json.loads(base64.b64decode(input_bytes)) == {'name': 'agent-created'}
+            return 0, b'{"id":"folder-id"}', b''
+        if args[:2] == ['create', 'item']:
+            payload = json.loads(base64.b64decode(input_bytes))
+            assert payload['folderId'] == 'folder-id'
+            return 0, b'{}', b''
+        raise AssertionError(args)
+    adapter._run_bw = run
+    adapter.create_item({'name': 'x', 'type': 1, 'login': {'password': 'secret'}}, timeout_seconds=20)
+    assert sum(c[0] == 'sync' for c in calls) == 2
+    assert sum(c[0] == ('encode',) for c in calls) == 2
+
+
+def test_http_admin_and_real_bw_cli(harness):
+    import importlib.util
+    from garak.admin_client import AdminClient, AdminClientError
+    from garak.admin_socket import AdminSocketServer
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-create'
+    state = root / 'vault.json'
+    calls = root / 'calls.jsonl'
+    state.write_text(json.dumps({'items': [], 'folders': []}))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, json, sys
+state_path = {str(state)!r}
+state = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f: f.write(json.dumps(a) + "\\n")
+if a[0] == 'status': print(json.dumps({{'serverUrl':{harness.config.vault_url!r},'userEmail':{harness.config.vault_account!r},'status':'locked'}}))
+elif a[0] == 'unlock': print('session')
+elif a[0] == 'sync': print('Synced')
+elif a[0] == 'lock': print('Locked')
+elif a[0] == 'list': print(json.dumps(state[a[1]]))
+elif a[0] == 'encode': print(base64.b64encode(sys.stdin.buffer.read()).decode())
+elif a[0] == 'create':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = 'id-' + str(len(state[a[1] + 's']))
+    state[a[1] + 's'].append(obj)
+    with open(state_path, 'w') as f: json.dump(state, f)
+    print(json.dumps(obj))
+''')
+    script.chmod(0o700)
+    from dataclasses import replace
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None)
+    cfg.home_dir.chmod(0o700)
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider)
+    harness.service.vault = adapter
+    events = []
+    harness.alerts.notifier = events.append
+    harness.alerts._start_delivery_worker()
+    server = AdminSocketServer(cfg.admin_socket_path, harness.service, root=cfg.home_dir)
+    server.start()
+    client = AdminClient(cfg.admin_socket_path)
+    secret = 'never-expose-password-3819'
+    try:
+        writers = [client.key_create(agent_id=a, agent_name=a, scopes=[]) for a in ('Data', 'Book')]
+        for agent in ('Data', 'Book'):
+            client.role_set(agent_id=agent, role='read-write')
+        reader = client.key_create(agent_id='Worf', agent_name='Worf', scopes=[])
+        with pytest.raises(AdminClientError):
+            client.role_set(agent_id='Worf', role='invalid')
+        assert any(r['agent_id'] == 'worf' and r['role'] == 'read-only' for r in client.role_list()['roles'])
+        def post(token, value):
+            raw = value if isinstance(value, bytes) else json.dumps(value).encode()
+            status, _, body = harness.http_request('POST', '/v1/secrets/create', body=raw, headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+            assert secret not in json.dumps(body)
+            return status
+        for i, writer in enumerate(writers):
+            assert post(writer['token'], {'name': f'login-{i}', 'type': 'login', 'username': secret, 'password': secret}) == 201
+            assert post(writer['token'], {'name': f'note-{i}', 'type': 'secure_note', 'notes': secret}) == 201
+        assert post(writers[0]['token'], {'name': ' LOGIN-0 ', 'type': 'login', 'password': secret}) == 409
+        assert post(reader['token'], {'name': 'x', 'type': 'login', 'password': secret}) == 403
+        assert post('invalid', b'{}') == 401
+        for value in (b'{', b'{}', b'x' * (cfg.max_body_bytes + 1), {'name': ' ', 'type': 'login', 'password': secret}, {'name': 'x', 'type': 'card'}, {'name': 'x', 'type': 'login'}):
+            assert post(writers[0]['token'], value) in (400, 413)
+        client.key_revoke(key_id=writers[0]['key']['key_id'])
+        assert post(writers[0]['token'], b'{}') == 401
+        db = json.loads(state.read_text())
+        assert len(db['items']) == 4
+        assert len(db['folders']) == 1 and db['folders'][0]['name'] == 'agent-created'
+        assert all(x['folderId'] == db['folders'][0]['id'] for x in db['items'])
+        commands = [json.loads(x) for x in calls.read_text().splitlines()]
+        assert sum(c[0] == 'encode' for c in commands) == 5
+        assert sum(c[:2] == ['create', 'item'] for c in commands) == 4
+        assert sum(c[0] == 'sync' for c in commands) >= 8
+        records = [r for r in harness.read_all_audit_records() if r['operation'] == 'secret_create' and r['outcome'] != 'pending']
+        assert len(records) == len(events) == 14
+        assert all({'operation', 'agent_id', 'key_id', 'peer_ip', 'item_name', 'item_type', 'outcome', 'request_id'} <= r.keys() for r in records)
+        assert secret not in json.dumps(records) and secret not in json.dumps(events)
+        spec = importlib.util.spec_from_file_location('discord_adapter', 'deploy/discord-alert-adapter.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        rendered = [module.format_message(event) for event in events]
+        assert 'secret was created' in str(rendered[0])
+        assert any('denied or failed' in str(x) for x in rendered)
+        assert secret not in str(rendered)
+    finally:
+        server.stop()
+
+
+def test_existing_keystore_migrates_with_write_disabled(short_home):
+    import sqlite3
+    cfg = GarakConfig(home_dir=short_home)
+    store = KeyStore(cfg.db_path, cfg.verifier_key_path, root=cfg.home_dir)
+    record, token = store.create_key(agent_id='Data', agent_name='Data', scopes=[], created_at_iso='2026-01-01')
+    store.close()
+    with sqlite3.connect(cfg.db_path) as conn:
+        conn.execute('DROP TABLE agent_roles')
+    store = KeyStore(cfg.db_path, cfg.verifier_key_path, root=cfg.home_dir)
+    try:
+        assert store.authenticate_token(token).record is not None
+        assert store.get_agent_role(record.agent_id) == 'read-only'
+    finally:
+        store.close()
+
+
+def test_tampered_capability_and_audit_failure_fail_closed(harness, monkeypatch):
+    from garak.errors import AuditUnavailableError
+    service = harness.service
+    vault = Vault()
+    service.vault = vault
+    worf = service.admin_create_key(agent_id='Worf', agent_name='Worf', scopes=[], peer_uid=os.geteuid())
+    writer = service.admin_create_key(agent_id='Data', agent_name='Data', scopes=[], peer_uid=os.geteuid())
+    service.admin_set_role(agent_id='Data', role='read-write', peer_uid=os.geteuid())
+    body = json.dumps({'name': 'test', 'type': 'login', 'password': 'hidden'}).encode()
+    def send(token):
+        return service.handle_create(peer_ip='127.0.0.1', auth_header='Bearer ' + token, content_type='application/json', raw_body=body)
+    assert send(worf['token']).status == 403
+    def fail(record):
+        raise AuditUnavailableError('unavailable')
+    monkeypatch.setattr(service.audit, 'write', fail)
+    assert send(writer['token']).status == 503
+    assert not vault.items
+    service.vault = harness.vault
+
+@pytest.mark.parametrize('agent', ['data', 'book', 'henry', 'worf'])
+def test_role_change_applies_to_existing_keys_and_is_audited(harness, agent):
+    from garak.admin_client import AdminClient
+    from garak.admin_socket import AdminSocketServer
+    service = harness.service
+    vault = Vault()
+    service.vault = vault
+    harness.home_dir.chmod(0o700)
+    server = AdminSocketServer(harness.config.admin_socket_path, service, root=harness.home_dir)
+    server.start()
+    try:
+        client = AdminClient(harness.config.admin_socket_path)
+        key = client.key_create(agent_id=agent.upper(), agent_name=agent, scopes=['*'])
+        body = json.dumps({'name': agent, 'type': 'login', 'password': 'hidden-value'}).encode()
+        def send():
+            return service.handle_create(peer_ip='127.0.0.1', auth_header='Bearer ' + key['token'], content_type='application/json', raw_body=body)
+        assert key['key']['role'] == 'read-only'
+        assert send().status == 403
+        change = client.role_set(agent_id=agent, role='read-write')
+        assert send().status == 201
+        assert client.key_list()['keys'][-1]['role'] == 'read-write'
+        client.role_set(agent_id=agent, role='read-only')
+        assert send().status == 403
+        records = [r for r in harness.read_all_audit_records() if r['operation'] == 'admin_role_set' and r['agent_id'] == agent]
+        assert [(r['old_role'], r['new_role']) for r in records] == [('read-only', 'read-write'), ('read-write', 'read-only')]
+        assert records[0]['request_id'] == change['request_id']
+        assert records[0]['peer_uid'] == os.geteuid()
+    finally:
+        server.stop()
+        service.vault = harness.vault
+
+
+def test_legacy_write_flag_migrates(short_home):
+    import sqlite3
+    cfg = GarakConfig(home_dir=short_home)
+    store = KeyStore(cfg.db_path, cfg.verifier_key_path, root=cfg.home_dir)
+    store.create_key(agent_id='Worf', agent_name='Worf', scopes=[], created_at_iso='2026-01-01')
+    store.close()
+    with sqlite3.connect(cfg.db_path) as conn:
+        conn.execute('DROP TABLE agent_roles')
+        conn.execute('ALTER TABLE keys ADD COLUMN can_write INTEGER NOT NULL DEFAULT 0')
+        conn.execute('UPDATE keys SET can_write = 1')
+    store = KeyStore(cfg.db_path, cfg.verifier_key_path, root=cfg.home_dir)
+    try:
+        assert store.get_agent_role(' WORF ') == 'read-write'
+        assert 'can_write' not in {r[1] for r in store._conn.execute('PRAGMA table_info(keys)')}
+    finally:
+        store.close()

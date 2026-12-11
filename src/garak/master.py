@@ -34,6 +34,7 @@ def _communicate_bounded(
     deadline: float,
     max_stdout_bytes: int,
     max_stderr_bytes: int,
+    input_bytes: bytes | None = None,
 ) -> tuple[int | None, bytes, bytes]:
     """Read both child pipes incrementally until an absolute deadline.
 
@@ -71,6 +72,11 @@ def _communicate_bounded(
         assert process.stderr is not None
         selector.register(process.stdout, selectors.EVENT_READ, "stdout")
         selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+        if input_bytes is not None:
+            assert process.stdin is not None
+            os.set_blocking(process.stdin.fileno(), False)
+            selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
+        input_offset = 0
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -81,6 +87,15 @@ def _communicate_bounded(
                 timed_out = True
                 break
             for key, _ in events:
+                if key.data == "stdin":
+                    try:
+                        input_offset += os.write(key.fileobj.fileno(), input_bytes[input_offset:input_offset + 65536])
+                    except (BrokenPipeError, OSError):
+                        input_offset = len(input_bytes)
+                    if input_offset == len(input_bytes):
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                    continue
                 try:
                     data = os.read(key.fileobj.fileno(), 65536)
                 except (BlockingIOError, OSError):

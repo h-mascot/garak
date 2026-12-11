@@ -122,11 +122,12 @@ class TestHarness:
                 if method == "GET"
                 else self.service.handle_unknown_route(peer_ip, method_not_allowed=True)
             )
-        elif path == "/v1/secrets/fetch":
+        elif path in {"/v1/secrets/fetch", "/v1/secrets/create"}:
             if method != "POST":
                 response = self.service.handle_unknown_route(peer_ip, method_not_allowed=True)
             else:
-                response = self.service.handle_fetch(
+                handler = self.service.handle_fetch if path.endswith("/fetch") else self.service.handle_create
+                response = handler(
                     peer_ip=peer_ip,
                     auth_header=request_headers.get("authorization"),
                     content_type=request_headers.get("content-type"),

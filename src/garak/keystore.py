@@ -315,6 +315,14 @@ class KeyStore:
                 "ON admin_key_operations(key_id)"
             )
 
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(keys)")}
+            conn.execute("CREATE TABLE IF NOT EXISTS agent_roles (agent_id TEXT PRIMARY KEY, role TEXT NOT NULL CHECK (role IN ('read-only', 'read-write')))")
+            if "can_write" in columns:
+                for row in conn.execute("SELECT agent_id FROM keys WHERE can_write = 1").fetchall():
+                    conn.execute("INSERT OR IGNORE INTO agent_roles VALUES (?, 'read-write')", (row[0].strip().casefold(),))
+                conn.execute("ALTER TABLE keys DROP COLUMN can_write")
+            conn.execute("COMMIT")
             self._enforce_db_permissions()
             self._conn = conn
             self._healthy = True
@@ -466,6 +474,45 @@ class KeyStore:
                 raise
 
             return record, full_token
+
+    def get_agent_role(self, agent_id: str) -> str:
+        with self._lock:
+            conn, _ = self._require_healthy()
+            row = conn.execute("SELECT role FROM agent_roles WHERE agent_id = ?", (agent_id.strip().casefold(),)).fetchone()
+            return row[0] if row else "read-only"
+
+    def authorize_action(self, record: KeyRecord, action: str) -> bool:
+        return action == "secret_create" and self.get_agent_role(record.agent_id) == "read-write"
+
+    def list_roles(self) -> list[dict[str, str]]:
+        with self._lock:
+            conn, _ = self._require_healthy()
+            agents = {row[0].strip().casefold() for row in conn.execute("SELECT agent_id FROM keys")}
+            agents.update(row[0] for row in conn.execute("SELECT agent_id FROM agent_roles"))
+            return [{"agent_id": agent, "role": self.get_agent_role(agent)} for agent in sorted(agents)]
+
+    def set_agent_role(self, agent_id: str, role: str, *, peer_uid: int, request_id: str, created_at_iso: str) -> dict[str, Any]:
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise ValueError("invalid_agent_id")
+        if role not in ("read-only", "read-write"):
+            raise ValueError("invalid_role")
+        agent_id = agent_id.strip().casefold()
+        with self._lock:
+            conn, _ = self._require_healthy()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                old_role = self.get_agent_role(agent_id)
+                op_id = "role:" + request_id
+                payload = {"op_id": op_id, "request_id": request_id, "agent_id": agent_id, "old_role": old_role, "new_role": role, "peer_uid": peer_uid}
+                conn.execute("INSERT INTO agent_roles VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET role = excluded.role", (agent_id, role))
+                conn.execute("INSERT INTO pending_admin_events VALUES (?, 'role_set', ?, ?)", (op_id, json.dumps(payload, separators=(",", ":")), created_at_iso))
+                conn.execute("COMMIT")
+                self._enforce_db_permissions()
+                return payload
+            except sqlite3.DatabaseError as exc:
+                conn.execute("ROLLBACK")
+                self._fail_state("db_write_error")
+                raise StateUnavailableError("db_write_error") from exc
 
     def authenticate_token(self, raw_token: str | None) -> AuthResult:
         with self._lock:
