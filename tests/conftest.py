@@ -38,6 +38,7 @@ os.environ.update(
 
 from garak.alerts import AlertManager
 from garak.audit import AuditWriter
+from garak.http_server import _POST_ROUTES
 from garak.clock import FakeClock
 from garak.config import GarakConfig, ListenerAddress
 from garak.keystore import KeyStore
@@ -122,12 +123,11 @@ class TestHarness:
                 if method == "GET"
                 else self.service.handle_unknown_route(peer_ip, method_not_allowed=True)
             )
-        elif path in {"/v1/secrets/fetch", "/v1/secrets/create"}:
+        elif path in _POST_ROUTES:
             if method != "POST":
                 response = self.service.handle_unknown_route(peer_ip, method_not_allowed=True)
             else:
-                handler = self.service.handle_fetch if path.endswith("/fetch") else self.service.handle_create
-                response = handler(
+                response = getattr(self.service, _POST_ROUTES[path])(
                     peer_ip=peer_ip,
                     auth_header=request_headers.get("authorization"),
                     content_type=request_headers.get("content-type"),

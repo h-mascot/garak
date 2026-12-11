@@ -4,6 +4,77 @@
 Vaultwarden/Bitwarden-compatible vault through the `bw` CLI with per-agent
 scoped keys, bounded reads, a durable audit log, and local anomaly alerts.
 
+## Version 1.2.2
+
+Feature release. Garak can now tell duplicate items apart, rename an item,
+search the vault by name or tag, and list what a key can actually read. The
+read path still returns values only through `POST /v1/secrets/fetch`; the new
+metadata endpoints return names, types, usernames, ids, and tags, never a
+password, note, URI, or custom field value.
+
+- **Qualified fetch.** `POST /v1/secrets/fetch` accepts an optional
+  `match_username` (trimmed, at most 256 characters, no control characters,
+  case-insensitive exact match on the login username; non-login items are
+  ignored) or an optional `item_id` (UUID). The two are mutually exclusive.
+  The name's scope check still runs before any lookup: an out-of-scope name is
+  404 `not_found` whatever selector accompanies it, and an `item_id` whose item
+  does not carry the requested name is 404 as well. The CLI flags are
+  `garak get NAME --match-username USER` and `garak get NAME --item-id UUID`.
+- **Structured 409.** When two or more live items share the requested name
+  (or the name and username), fetch and rename answer 409 with
+  `{"error": "ambiguous_item", "message", "request_id", "candidates",
+  "truncated"}`. Each candidate carries only `item_id`, `username`, and
+  `item_type` (`login`, `secure_note`, `card`, `identity`, or `other`); at most
+  25 are returned and `truncated` says whether more exist. Candidates are
+  produced only after the scope check passed. The CLI prints them to stderr and
+  exits 4. Duplicate custom fields inside one item keep the historical
+  `{"error": {"code": "ambiguous"}}` shape. Audit records carry
+  `candidate_count`, never a username.
+- **Rename.** `POST /v1/secrets/rename` with
+  `{"name", "new_name", "match_username", "item_id"}` changes only the name of
+  exactly one live item and returns `{"item_id", "old_name", "new_name",
+  "request_id"}`. It requires a `read-write` agent (`403 role_denied`) and both
+  names in scope (`403 scope_denied`, checked before any lookup). A target
+  name already held by another live item is 409 `target_name_exists`
+  (case-insensitive, like create); an ambiguous source is the structured 409;
+  a missing source is 404. The adapter fetches the full item, replaces only
+  `name`, and pipes the `bw encode` output to `bw edit item <id>` over stdin,
+  never argv; the name index is dropped before the edit is attempted and the
+  item is synced first so the edit cannot clobber a newer upstream change. The
+  audit log records a pending `rename` row before the write and a committed
+  row (`operation: "rename"`, `outcome: "renamed"`) after it, and the
+  `secret_rename` alert rule mirrors `secret_create`. CLI: `garak rename OLD
+  NEW [--match-username USER | --item-id UUID]`.
+- **Search.** `POST /v1/secrets/search` with `query` (case-insensitive
+  substring of the item name) and/or `tag` (case-insensitive exact match on a
+  Bitwarden folder name, collection name, or a non-hidden custom text field
+  named `tag`/`tags`, comma-separated); at least one is required and both are
+  ANDed. Deleted items are excluded, and results are strictly filtered to the
+  caller's scopes before anything is counted, so `total_matched` and the
+  `duplicate_name` flag describe only what the key may read. `limit` defaults
+  to 50 (max 200). Results are ordered by `(name.casefold(), item_id)`. CLI:
+  `garak search [--query S] [--tag T] [--limit N] [--json]`.
+- **List and inventory.** `POST /v1/secrets/list` returns the visible items
+  (`item_id`, `name`, `item_type`, `username`, `readable_by_garak`,
+  `readable_fields`, `duplicate_name`, `unreadable_reason`) with a summary
+  (`visible_total`, `readable_by_garak`, `readable_unambiguous`,
+  `login_with_username`, `duplicate_name_groups`, `duplicate_items_total`,
+  `vault_total`). `vault_total` is included only for a `*` key and is `null`
+  otherwise. `readable_fields` names the built-in `password`/`username`
+  selectors and non-hidden text custom fields; hidden custom fields and
+  `KEY=value` note entries make an item readable but are never named.
+  `filter` is `all`, `readable`, `unreadable`, or `duplicates`; `limit`
+  defaults to 200 (max 1000) and `offset` pages through the same deterministic
+  order. `garak report --inventory [--json]` reads the unscoped full-vault
+  summary plus duplicate name groups (ids and types only, no usernames) over
+  the local admin socket; it accepts `--socket` or derives the socket from
+  `--config`. The inventory has its own 110-second admin deadline because it
+  reads the whole vault through the single CLI worker. CLI: `garak list
+  [--filter F] [--summary-only] [--limit N] [--offset N] [--json]`.
+- Search, list, and rename share the per-key rate limit, the bounded read
+  queue, and the single `bw` worker with fetch; their audit rows record counts
+  only, never the query text, item names, or usernames.
+
 ## Version 1.1.6
 
 Patch release. Health alerts now match what the broker is actually doing, and
@@ -138,8 +209,10 @@ agent ──HTTP──▶ `garakd` ──`bw` CLI──▶ Vaultwarden/Bitwarden
 
 ## Design invariants
 
-- **Read-only.** Garak fetches existing vault items; it cannot create, modify,
-  or delete anything upstream.
+- **Read path stays read-only.** Fetching never mutates the vault. The only
+  writes are the explicit, `read-write`-gated create (1.2.0) and rename
+  (1.2.2) endpoints; nothing can delete an item, and rename changes nothing
+  but the name.
 - **Scoped keys.** Each consumer gets a key (`gk_...`) with explicit item-name
   scopes, `*` for all names, or an empty scope that permits nothing. Scope
   denials and missing items both return 404. Key creation requires an explicit
@@ -400,7 +473,10 @@ garak install --dry-run --config "$(python3 -c 'from pathlib import Path; print(
 
 | Command | What it does |
 |---|---|
-| `garak get NAME [--field F] [--check] [--timeout S] [--receipt-fd FD]` | Fetch the login password or an exact custom field; `--check` returns only `ok`/an error label. |
+| `garak get NAME [--field F \| --username] [--match-username USER \| --item-id UUID] [--check] [--timeout S] [--receipt-fd FD]` | Fetch the login password, the login username, or an exact custom field; the selectors pick one of several items with the same name. `--check` returns only `ok`/an error label. A 409 prints the value-free candidates to stderr and exits 4. |
+| `garak rename OLD NEW [--match-username USER \| --item-id UUID]` | Change only the name of one in-scope item (read-write key). |
+| `garak search [--query SUBSTR] [--tag TAG] [--limit N] [--json]` | Find in-scope items by name substring and/or tag; metadata only. |
+| `garak list [--filter all\|readable\|unreadable\|duplicates] [--summary-only] [--limit N] [--offset N] [--json]` | List in-scope items with a readability summary; metadata only. |
 | `garak key create --agent A (--scope ITEM ... \| --empty-scope) [--key-fd FD]` | Mint a scoped key and write raw key material once to a protected non-TTY descriptor. |
 | `garak key list [--limit N] [--offset N]` | List key metadata and scopes. Supply either option to request a page. |
 | `garak key revoke KEY_ID [--replaced-by ID]` | Revoke a key, optionally recording its rotation replacement. |
@@ -409,6 +485,7 @@ garak install --dry-run --config "$(python3 -c 'from pathlib import Path; print(
 | `garak alert ack EVENT_ID` | Acknowledge one local alert as `local-operator`. |
 | `garak alert retry` | Retry delivery of pending alerts. |
 | `garak report [--config PATH] [--from ISO] [--to ISO] [--agent ID] [--result LABEL] [--limit N] [--json]` | Read a bounded, sanitized report from private audit and alert state. |
+| `garak report --inventory [--socket PATH] [--json]` | Read the unscoped full-vault inventory summary and duplicate name groups over the local admin socket (never values). |
 | `garak doctor [--home PATH] [--config PATH] [--service-label LABEL] [--json]` | Run local installation diagnostics. |
 | `garak install --config PATH [--launch-agent] [--dry-run\|--apply]` | Preview or install a private runtime and optional supervisor definition. |
 | `garakd [--config PATH]` | Run the broker daemon. |

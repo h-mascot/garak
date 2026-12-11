@@ -1,6 +1,6 @@
 """Garak v1: local read-only secrets broker for agent runtimes."""
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 SCHEMA_VERSION = 1
 
 import os as _os

@@ -58,12 +58,16 @@ _GENERATED_EVENT_ID_RE = re.compile(r"^alrt_[0-9a-f]{16}$")
 _GENERATED_INCIDENT_ID_RE = re.compile(r"^inc_[0-9a-f]{16}$")
 _LEGACY_ID_RE = re.compile(r"^legacy:[0-9a-f]{16}$")
 _BROKER_REQUEST_ID_RE = re.compile(r"req_[0-9a-f]{24}\Z")
-_PEER_ALERT_RULES = frozenset({"unknown_source", "repeated_denials", "secret_create"})
+_PEER_ALERT_RULES = frozenset(
+    {"unknown_source", "repeated_denials", "secret_create", "secret_rename"}
+)
+_WRITE_SEVERITY = {"created": "info", "renamed": "info"}
 
 ALERT_RULES = frozenset(
     {
         "rapid_distinct_reads",
         "secret_create",
+        "secret_rename",
         "unknown_source",
         "repeated_denials",
         "health_not_ready",
@@ -2030,10 +2034,13 @@ class AlertManager:
             return False
         return True
 
-    def record_write(self, *, peer_ip: str, request_id: str, agent_id: str | None, key_id: str | None, outcome: str) -> None:
+    def record_write(self, *, peer_ip: str, request_id: str, agent_id: str | None, key_id: str | None, outcome: str, rule: str = "secret_create") -> None:
+        """Record one vault write request (create or rename) for the write-alert rule."""
+        if rule not in ("secret_create", "secret_rename"):
+            rule = "secret_create"
         with self._lock:
             self._emit_or_coalesce_locked(
-                rule="secret_create", severity="info" if outcome == "created" else "critical",
+                rule=rule, severity=_WRITE_SEVERITY.get(outcome, "critical"),
                 subject=request_id, count=1, peer_ip=peer_ip, agent_id=agent_id,
                 key_id=key_id, correlation_id=request_id, now=self._clock.monotonic(),
             )

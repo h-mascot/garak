@@ -27,14 +27,31 @@ from garak.errors import (
     ItemNotFoundError,
     KeyNotFoundError,
     StateUnavailableError,
+    TargetNameExistsError,
     UnsupportedValueError,
     VaultError,
     VaultUnavailableError,
 )
-from garak.keystore import KeyStore
+from garak.inventory import (
+    LIST_FILTERS,
+    ambiguous_item_body,
+    duplicate_name_groups,
+    inventory_summary,
+    item_list_dict,
+    item_search_dict,
+    sort_items,
+)
+from garak.keystore import KeyRecord, KeyStore, scope_permits
 from garak.labels import sanitize_label, valid_agent_id
 from garak.ratelimit import SlidingWindowRateLimiter
-from garak.vault import FieldSelector, VaultAdapter
+from garak.inventory import duplicate_names
+from garak.vault import (
+    FieldSelector,
+    VaultAdapter,
+    VaultCatalog,
+    item_has_tag,
+    item_is_readable,
+)
 
 
 def _utc_iso(clock: Clock) -> str:
@@ -91,6 +108,14 @@ def _admin_key_list_empty_envelope_size(
     )
 
 
+class _ReadRejected(Exception):
+    """Internal: a catalog read was refused before touching the vault."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
 class AdminRequestAbort(RuntimeError):
     """A local admin request could not reach its durable commit point."""
 
@@ -126,15 +151,37 @@ def _has_control_chars(s: str) -> bool:
     return any(ord(c) < 0x20 or ord(c) == 0x7F for c in s)
 
 
-def parse_and_validate_fetch_body(
-    content_type: str | None,
-    raw_body: bytes,
-    *,
-    max_body_bytes: int,
-    max_item_name_bytes: int,
-    max_field_name_bytes: int,
-) -> tuple[str, FieldSelector, bool]:
-    """Strictly validate POST /v1/secrets/fetch input."""
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+MAX_MATCH_USERNAME_CHARS = 256
+SEARCH_LIMIT_DEFAULT = 50
+SEARCH_LIMIT_MAX = 200
+LIST_LIMIT_DEFAULT = 200
+LIST_LIMIT_MAX = 1000
+MAX_LIST_OFFSET = 1_000_000
+
+
+@dataclass(frozen=True)
+class FetchRequest:
+    name: str
+    selector: FieldSelector
+    is_check: bool
+    match_username: str | None = None
+    item_id: str | None = None
+
+
+@dataclass(frozen=True)
+class RenameRequest:
+    name: str
+    new_name: str
+    match_username: str | None
+    item_id: str | None
+
+
+def _parse_json_object(
+    content_type: str | None, raw_body: bytes, *, max_body_bytes: int
+) -> dict[str, Any]:
     if not content_type:
         raise ValueError("missing_content_type")
     media_type = content_type.split(";", 1)[0].strip().lower()
@@ -160,20 +207,85 @@ def parse_and_validate_fetch_body(
 
     if not isinstance(payload, dict):
         raise ValueError("body_must_be_object")
+    return payload
 
-    allowed_top = {"name", "selector", "check"}
+
+def _validate_item_name(value: Any, *, max_item_name_bytes: int) -> str:
+    if not isinstance(value, str) or len(value) == 0:
+        raise ValueError("invalid_name")
+    if _has_control_chars(value):
+        raise ValueError("control_chars_in_name")
+    if len(value.encode("utf-8")) > max_item_name_bytes:
+        raise ValueError("name_too_long")
+    return value
+
+
+def _validate_optional_text(
+    value: Any, *, max_chars: int, label: str
+) -> str:
+    """An optional bounded string selector: absent/null allowed, else trimmed and printable."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"invalid_{label}")
+    if _has_control_chars(value):
+        raise ValueError(f"control_chars_in_{label}")
+    trimmed = value.strip()
+    if not trimmed:
+        raise ValueError(f"invalid_{label}")
+    if len(trimmed) > max_chars:
+        raise ValueError(f"{label}_too_long")
+    return trimmed
+
+
+def _validate_item_selector(
+    payload: dict[str, Any], *, max_match_username_chars: int
+) -> tuple[str | None, str | None]:
+    """Validate the optional, mutually exclusive ``match_username``/``item_id`` pair."""
+    match_username = payload.get("match_username")
+    item_id = payload.get("item_id")
+    if match_username is not None and item_id is not None:
+        raise ValueError("conflicting_item_selector")
+    if match_username is not None:
+        match_username = _validate_optional_text(
+            match_username,
+            max_chars=max_match_username_chars,
+            label="match_username",
+        )
+    if item_id is not None:
+        if not isinstance(item_id, str) or _UUID_RE.fullmatch(item_id.strip()) is None:
+            raise ValueError("invalid_item_id")
+        item_id = item_id.strip().lower()
+    return match_username, item_id
+
+
+def _validate_limit(value: Any, *, default: int, maximum: int, label: str) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+        raise ValueError(f"invalid_{label}")
+    return value
+
+
+def parse_fetch_request(
+    content_type: str | None,
+    raw_body: bytes,
+    *,
+    max_body_bytes: int,
+    max_item_name_bytes: int,
+    max_field_name_bytes: int,
+    max_match_username_chars: int = MAX_MATCH_USERNAME_CHARS,
+) -> FetchRequest:
+    """Strictly validate POST /v1/secrets/fetch input, including item selectors."""
+    payload = _parse_json_object(content_type, raw_body, max_body_bytes=max_body_bytes)
+
+    allowed_top = {"name", "selector", "check", "match_username", "item_id"}
     if not set(payload.keys()).issubset(allowed_top):
         raise ValueError("extra_properties")
 
     if "name" not in payload:
         raise ValueError("missing_name")
-    name = payload["name"]
-    if not isinstance(name, str) or len(name) == 0:
-        raise ValueError("invalid_name")
-    if _has_control_chars(name):
-        raise ValueError("control_chars_in_name")
-    if len(name.encode("utf-8")) > max_item_name_bytes:
-        raise ValueError("name_too_long")
+    name = _validate_item_name(payload["name"], max_item_name_bytes=max_item_name_bytes)
 
     is_check = False
     if "check" in payload:
@@ -209,7 +321,128 @@ def parse_and_validate_fetch_body(
         else:
             raise ValueError("unsupported_selector_kind")
 
-    return name, selector, is_check
+    match_username, item_id = _validate_item_selector(
+        payload, max_match_username_chars=max_match_username_chars
+    )
+    return FetchRequest(
+        name=name,
+        selector=selector,
+        is_check=is_check,
+        match_username=match_username,
+        item_id=item_id,
+    )
+
+
+def parse_and_validate_fetch_body(
+    content_type: str | None,
+    raw_body: bytes,
+    *,
+    max_body_bytes: int,
+    max_item_name_bytes: int,
+    max_field_name_bytes: int,
+) -> tuple[str, FieldSelector, bool]:
+    """Validate a fetch body and return the historical ``(name, selector, check)`` triple."""
+    request = parse_fetch_request(
+        content_type,
+        raw_body,
+        max_body_bytes=max_body_bytes,
+        max_item_name_bytes=max_item_name_bytes,
+        max_field_name_bytes=max_field_name_bytes,
+    )
+    return request.name, request.selector, request.is_check
+
+
+def parse_and_validate_rename_body(
+    content_type: str | None,
+    raw_body: bytes,
+    *,
+    max_body_bytes: int,
+    max_item_name_bytes: int,
+    max_match_username_chars: int = MAX_MATCH_USERNAME_CHARS,
+) -> RenameRequest:
+    """Strictly validate POST /v1/secrets/rename input."""
+    payload = _parse_json_object(content_type, raw_body, max_body_bytes=max_body_bytes)
+    if not set(payload.keys()).issubset({"name", "new_name", "match_username", "item_id"}):
+        raise ValueError("extra_properties")
+    if "name" not in payload:
+        raise ValueError("missing_name")
+    if "new_name" not in payload:
+        raise ValueError("missing_new_name")
+    name = _validate_item_name(payload["name"], max_item_name_bytes=max_item_name_bytes)
+    new_name = _validate_item_name(
+        payload["new_name"], max_item_name_bytes=max_item_name_bytes
+    )
+    match_username, item_id = _validate_item_selector(
+        payload, max_match_username_chars=max_match_username_chars
+    )
+    return RenameRequest(name=name, new_name=new_name, match_username=match_username, item_id=item_id)
+
+
+def parse_and_validate_search_body(
+    content_type: str | None,
+    raw_body: bytes,
+    *,
+    max_body_bytes: int,
+    max_text_bytes: int,
+) -> tuple[str | None, str | None, int]:
+    """Strictly validate POST /v1/secrets/search input; at least one filter is required."""
+    payload = _parse_json_object(content_type, raw_body, max_body_bytes=max_body_bytes)
+    if not set(payload.keys()).issubset({"query", "tag", "limit"}):
+        raise ValueError("extra_properties")
+
+    def optional_text(key: str) -> str | None:
+        value = payload.get(key)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(f"invalid_{key}")
+        if _has_control_chars(value):
+            raise ValueError(f"control_chars_in_{key}")
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError(f"invalid_{key}")
+        if len(trimmed.encode("utf-8")) > max_text_bytes:
+            raise ValueError(f"{key}_too_long")
+        return trimmed
+
+    query = optional_text("query")
+    tag = optional_text("tag")
+    if query is None and tag is None:
+        raise ValueError("missing_search_filter")
+    limit = _validate_limit(
+        payload.get("limit"), default=SEARCH_LIMIT_DEFAULT, maximum=SEARCH_LIMIT_MAX, label="limit"
+    )
+    return query, tag, limit
+
+
+def parse_and_validate_list_body(
+    content_type: str | None,
+    raw_body: bytes,
+    *,
+    max_body_bytes: int,
+) -> tuple[str, int, int]:
+    """Strictly validate POST /v1/secrets/list input."""
+    payload = _parse_json_object(content_type, raw_body, max_body_bytes=max_body_bytes)
+    if not set(payload.keys()).issubset({"filter", "limit", "offset"}):
+        raise ValueError("extra_properties")
+    item_filter = payload.get("filter", "all")
+    if item_filter is None:
+        item_filter = "all"
+    if not isinstance(item_filter, str) or item_filter not in LIST_FILTERS:
+        raise ValueError("invalid_filter")
+    limit = _validate_limit(
+        payload.get("limit"), default=LIST_LIMIT_DEFAULT, maximum=LIST_LIMIT_MAX, label="limit"
+    )
+    offset = payload.get("offset", 0)
+    if offset is None:
+        offset = 0
+    if (
+        isinstance(offset, bool)
+        or not isinstance(offset, int)
+        or not 0 <= offset <= MAX_LIST_OFFSET
+    ):
+        raise ValueError("invalid_offset")
+    return item_filter, limit, offset
 
 
 def extract_bearer_token(auth_header: str | None) -> tuple[str, str | None]:
@@ -1400,7 +1633,7 @@ class GarakService:
 
         # 4. Input validation (400 bad_request).
         try:
-            item_name, selector, is_check = parse_and_validate_fetch_body(
+            request = parse_fetch_request(
                 content_type,
                 raw_body,
                 max_body_bytes=self.config.max_body_bytes,
@@ -1423,6 +1656,12 @@ class GarakService:
             )
             self._record_fetch_result(400, "bad_request")
             return self._error_response(400, "bad_request", request_id)
+
+        item_name = request.name
+        selector = request.selector
+        is_check = request.is_check
+        match_username = request.match_username
+        item_id = request.item_id
 
         operation = "check" if is_check else "fetch"
         name_digest = self.keystore.name_digest(item_name)
@@ -1618,6 +1857,8 @@ class GarakService:
                     # budget avoids shortening it by queue wait time.
                     timeout_seconds=self.config.read_timeout_seconds,
                     max_value_bytes=self.config.max_value_bytes,
+                    match_username=match_username,
+                    item_id=item_id,
                 )
         except ItemNotFoundError as exc:
             # Missing item/field is NOT an auth/scope denial; returns identical 404 shape.
@@ -1639,6 +1880,16 @@ class GarakService:
             self._record_fetch_result(404, exc.reason)
             return self._error_response(404, "not_found", request_id)
         except AmbiguousMatchError as exc:
+            candidate_count = None
+            response: HttpResponse | None = None
+            if exc.reason == "ambiguous_item":
+                # Structured 409: id/username/type only, capped at 25, never
+                # a value.  The scope check already passed for this name.
+                body, candidate_count = ambiguous_item_body(request_id, exc.candidates)
+                response = HttpResponse(
+                    status=409, body=body, headers={"Cache-Control": "no-store"}
+                )
+            extra = {"candidate_count": candidate_count} if candidate_count is not None else None
             self._safe_audit(
                 self._base_audit(
                     request_id=request_id,
@@ -1652,9 +1903,12 @@ class GarakService:
                     key_id=rec.key_id,
                     item_name=None,
                     item_name_digest=name_digest,
+                    extra=extra,
                 )
             )
             self._record_fetch_result(409, exc.reason)
+            if response is not None:
+                return response
             return self._error_response(409, "ambiguous", request_id)
         except UnsupportedValueError as exc:
             self._safe_audit(
@@ -1833,6 +2087,701 @@ class GarakService:
             body=body,
             headers={"Cache-Control": "no-store"},
         )
+
+    # --- v1.2.2: rename, search, list, and admin inventory ---
+
+    def _admit_request(
+        self,
+        *,
+        peer_ip: str,
+        auth_header: str | None,
+        request_id: str,
+        operation: str,
+    ) -> tuple[KeyRecord | None, HttpResponse | None]:
+        """Peer, keystore, and credential checks for the rename/search/list endpoints.
+
+        Mirrors the fetch pipeline's precedence: peer policy, keystore health,
+        then a uniform 401 before any input parsing or scope decision.
+        """
+        denied = self.check_peer_allowed(peer_ip, request_id)
+        if denied is not None:
+            return None, denied
+        if not self.keystore.is_healthy:
+            self._safe_audit(
+                self._base_audit(
+                    request_id=request_id,
+                    operation=operation,
+                    result="error",
+                    reason="state_unavailable",
+                    http_status=503,
+                    peer_ip=peer_ip,
+                )
+            )
+            self._record_metric(503, "state_unavailable")
+            return None, self._error_response(503, "unavailable", request_id)
+        _, token = extract_bearer_token(auth_header)
+        try:
+            auth = self.keystore.authenticate_token(token)
+        except StateUnavailableError:
+            self._safe_audit(
+                self._base_audit(
+                    request_id=request_id,
+                    operation=operation,
+                    result="error",
+                    reason="state_unavailable",
+                    http_status=503,
+                    peer_ip=peer_ip,
+                )
+            )
+            self._record_metric(503, "state_unavailable")
+            return None, self._error_response(503, "unavailable", request_id)
+        if auth.status != "valid" or auth.record is None:
+            if auth.status == "revoked" and auth.record is not None:
+                # Unverified key IDs are never copied into audit or alerts;
+                # a revoked key is verified and may be named.
+                revoked = auth.record
+                reason = "key_revoked"
+                self._safe_audit(
+                    self._base_audit(
+                        request_id=request_id,
+                        operation=operation,
+                        result="revoked",
+                        reason=reason,
+                        http_status=401,
+                        peer_ip=peer_ip,
+                        agent_id=revoked.agent_id,
+                        agent_name=revoked.agent_name,
+                        key_id=revoked.key_id,
+                    )
+                )
+                self._safe_alert(
+                    self.alerts.record_auth_or_scope_denial,
+                    peer_ip=peer_ip,
+                    request_id=request_id,
+                    verified_agent_id=revoked.agent_id,
+                    verified_key_id=revoked.key_id,
+                )
+            else:
+                reason = (
+                    "malformed_credentials"
+                    if auth.status == "malformed"
+                    else "invalid_credentials"
+                )
+                self._safe_audit(
+                    self._base_audit(
+                        request_id=request_id,
+                        operation=operation,
+                        result="denied",
+                        reason=reason,
+                        http_status=401,
+                        peer_ip=peer_ip,
+                    )
+                )
+                self._safe_alert(
+                    self.alerts.record_auth_or_scope_denial,
+                    peer_ip=peer_ip,
+                    request_id=request_id,
+                )
+            self._record_metric(401, reason)
+            return None, self._error_response(401, "unauthorized", request_id)
+        return auth.record, None
+
+    def _record_verified_denial(self, rec: KeyRecord, *, peer_ip: str, request_id: str) -> None:
+        self._safe_alert(
+            self.alerts.record_auth_or_scope_denial,
+            peer_ip=peer_ip,
+            request_id=request_id,
+            verified_agent_id=rec.agent_id,
+            verified_key_id=rec.key_id,
+        )
+
+    @contextmanager
+    def _read_admission(
+        self, *, deadline: float, cancel_event: threading.Event | None
+    ):
+        """Bounded queue admission plus the single CLI worker for catalog reads.
+
+        Search, list, and the admin inventory share the fetch pipeline's
+        bounded queue (max 8 queued reads behind one serialized worker) so a
+        metadata read can never run ``bw`` concurrently with a fetch.
+        """
+        with self._queue_cond:
+            if not self._accepting:
+                raise _ReadRejected("shutting_down")
+            if self._worker_busy and self._queued_reads >= self.config.max_queued_reads:
+                raise _ReadRejected("queue_full")
+            self._queued_reads += 1
+            try:
+                while self._worker_busy:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _ReadRejected("cancelled_in_queue")
+                    rem = deadline - self.clock.monotonic()
+                    if rem <= 0:
+                        raise _ReadRejected("queue_timeout")
+                    self._queue_cond.wait(timeout=min(rem, 0.05))
+                self._worker_busy = True
+            finally:
+                self._queued_reads -= 1
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _ReadRejected("cancelled_before_lookup")
+            self._acquire_lock_until(self._worker_lock, deadline)
+            try:
+                yield
+            finally:
+                self._worker_lock.release()
+        finally:
+            with self._queue_cond:
+                self._worker_busy = False
+                self._queue_cond.notify()
+
+    def _load_catalog(
+        self,
+        *,
+        arrival: float,
+        deadline: float,
+        cancel_event: threading.Event | None,
+        include_collections: bool,
+    ) -> VaultCatalog:
+        with self._read_admission(deadline=deadline, cancel_event=cancel_event):
+            return self.vault.list_items(
+                arrival_monotonic=arrival,
+                timeout_seconds=self.config.read_timeout_seconds,
+                include_collections=include_collections,
+            )
+
+    def handle_rename(
+        self,
+        *,
+        peer_ip: str,
+        auth_header: str | None,
+        content_type: str | None,
+        raw_body: bytes,
+        cancel_event: threading.Event | None = None,
+    ) -> HttpResponse:
+        """POST /v1/secrets/rename: change only the name of exactly one in-scope item."""
+        request_id = _new_request_id()
+        arrival = self.clock.monotonic()
+        deadline = arrival + self.config.read_timeout_seconds
+        operation = "rename"
+        rec: KeyRecord | None = None
+        role: str | None = None
+        name: str | None = None
+        new_name: str | None = None
+        name_digest: str | None = None
+        new_name_digest: str | None = None
+        renamed_item_id: str | None = None
+
+        def finish(
+            status: int,
+            reason: str,
+            *,
+            public_code: str | None = None,
+            candidates: list[dict[str, Any]] | None = None,
+            retry_after: int | None = None,
+        ) -> HttpResponse:
+            if status == 200:
+                result, outcome = "ok", "renamed"
+            elif status == 404:
+                result, outcome = "not_found", "denied"
+            elif status < 500:
+                result, outcome = "denied", "denied"
+            else:
+                result, outcome = "error", "error"
+            body: dict[str, Any] | None = None
+            extra: dict[str, Any] = {"outcome": outcome, "role": role}
+            if new_name_digest is not None:
+                extra["new_name_digest"] = new_name_digest
+            if status == 409 and reason == "ambiguous_item":
+                # Structured 409: id/username/type only, capped at 25.  Audit
+                # records the count, never a username.
+                body, extra["candidate_count"] = ambiguous_item_body(request_id, candidates)
+            audited = self._safe_audit(
+                self._base_audit(
+                    request_id=request_id,
+                    operation=operation,
+                    result=result,
+                    reason=reason,
+                    http_status=status,
+                    peer_ip=peer_ip,
+                    agent_id=rec.agent_id if rec else None,
+                    agent_name=rec.agent_name if rec else None,
+                    key_id=rec.key_id if rec else None,
+                    item_name=new_name if status == 200 else None,
+                    item_name_digest=name_digest,
+                    extra={**extra, "old_name": name} if status == 200 else extra,
+                )
+            )
+            self._safe_alert(
+                self.alerts.record_write,
+                rule="secret_rename",
+                peer_ip=peer_ip,
+                request_id=request_id,
+                agent_id=rec.agent_id if rec else None,
+                key_id=rec.key_id if rec else None,
+                outcome=outcome,
+            )
+            if not audited:
+                status, reason, body = 503, "unavailable", None
+            self._record_metric(status, reason)
+            if status == 409 and body is not None:
+                return HttpResponse(
+                    status=409, body=body, headers={"Cache-Control": "no-store"}
+                )
+            if status == 200:
+                return HttpResponse(
+                    status=200,
+                    body={
+                        "item_id": renamed_item_id,
+                        "old_name": name,
+                        "new_name": new_name,
+                        "request_id": request_id,
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            if status in (499, 503):
+                public_code = "unavailable"
+                status = 503
+            headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
+            return self._error_response(status, public_code or reason, request_id, extra_headers=headers)
+
+        rec, denied = self._admit_request(
+            peer_ip=peer_ip,
+            auth_header=auth_header,
+            request_id=request_id,
+            operation=operation,
+        )
+        if denied is not None:
+            return denied
+        assert rec is not None
+
+        # RBAC precedes input parsing, like the create endpoint.
+        try:
+            role = self.keystore.get_agent_role(rec.agent_id)
+        except StateUnavailableError:
+            return finish(503, "state_unavailable")
+        if not self.keystore.authorize_action(rec, "secret_rename"):
+            self._record_verified_denial(rec, peer_ip=peer_ip, request_id=request_id)
+            return finish(403, "role_denied")
+
+        try:
+            request = parse_and_validate_rename_body(
+                content_type,
+                raw_body,
+                max_body_bytes=self.config.max_body_bytes,
+                max_item_name_bytes=self.config.max_item_name_bytes,
+            )
+        except ValueError as exc:
+            return finish(400, f"bad_request:{exc}", public_code="bad_request")
+        name = request.name
+        new_name = request.new_name
+        name_digest = self.keystore.name_digest(name)
+        new_name_digest = self.keystore.name_digest(new_name)
+
+        # Both names must be in scope before any vault lookup.  An out-of-scope
+        # old or new name is a 403, not a probe of what exists.
+        if not (scope_permits(rec.scopes, name) and scope_permits(rec.scopes, new_name)):
+            self._record_verified_denial(rec, peer_ip=peer_ip, request_id=request_id)
+            return finish(403, "scope_denied")
+
+        allowed, retry_after = self.rate_limiter.check_and_record(rec.key_id)
+        if not allowed:
+            return finish(429, "rate_limited", retry_after=retry_after)
+        if not self._accepting:
+            return finish(503, "shutting_down")
+        if not self.audit.is_healthy and not self.audit.probe_and_recover():
+            return finish(503, "audit_unavailable")
+
+        # Durable "write started" record before the vault is touched.
+        try:
+            self.audit.write(
+                self._base_audit(
+                    request_id=request_id,
+                    operation=operation,
+                    result="pending",
+                    reason="write_started",
+                    http_status=None,
+                    peer_ip=peer_ip,
+                    agent_id=rec.agent_id,
+                    agent_name=rec.agent_name,
+                    key_id=rec.key_id,
+                    item_name=None,
+                    item_name_digest=name_digest,
+                    extra={
+                        "outcome": "pending",
+                        "role": role,
+                        "new_name_digest": new_name_digest,
+                    },
+                )
+            )
+        except AuditUnavailableError:
+            return finish(503, "unavailable")
+
+        try:
+            self._acquire_lock_until(self._release_lock, deadline)
+        except VaultUnavailableError:
+            return finish(503, "read_timeout")
+        with self._held_lock(self._release_lock):
+            # Re-check revocation, role, and scope under the release lock so a
+            # concurrent revoke/role change serializes with the write.
+            try:
+                current = self.keystore.get_key(rec.key_id)
+                role = self.keystore.get_agent_role(rec.agent_id)
+            except StateUnavailableError:
+                return finish(503, "state_unavailable")
+            if current is None or current.is_revoked:
+                self._record_verified_denial(rec, peer_ip=peer_ip, request_id=request_id)
+                return finish(401, "key_revoked", public_code="unauthorized")
+            if not self.keystore.authorize_action(current, "secret_rename"):
+                self._record_verified_denial(rec, peer_ip=peer_ip, request_id=request_id)
+                return finish(403, "role_denied")
+            if not (
+                scope_permits(current.scopes, name)
+                and scope_permits(current.scopes, new_name)
+            ):
+                self._record_verified_denial(rec, peer_ip=peer_ip, request_id=request_id)
+                return finish(403, "scope_denied")
+            if cancel_event is not None and cancel_event.is_set():
+                return finish(499, "cancelled_before_write")
+            try:
+                with self._lock_until(self._worker_lock, deadline):
+                    result = self.vault.rename_item(
+                        name=name,
+                        new_name=new_name,
+                        match_username=request.match_username,
+                        item_id=request.item_id,
+                        timeout_seconds=self.config.read_timeout_seconds,
+                    )
+            except ItemNotFoundError as exc:
+                return finish(404, exc.reason, public_code="not_found")
+            except AmbiguousMatchError as exc:
+                return finish(409, exc.reason, candidates=exc.candidates)
+            except (TargetNameExistsError, FileExistsError):
+                return finish(409, "target_name_exists")
+            except VaultError as exc:
+                return finish(503, exc.health_state)
+        assert result is not None
+        renamed_item_id = result["item_id"]
+        return finish(200, "ok")
+
+    def handle_search(
+        self,
+        *,
+        peer_ip: str,
+        auth_header: str | None,
+        content_type: str | None,
+        raw_body: bytes,
+        cancel_event: threading.Event | None = None,
+    ) -> HttpResponse:
+        """POST /v1/secrets/search: name substring and/or tag over in-scope items."""
+        request_id = _new_request_id()
+        arrival = self.clock.monotonic()
+        deadline = arrival + self.config.read_timeout_seconds
+        operation = "search"
+        rec: KeyRecord | None = None
+
+        def finish(
+            status: int,
+            reason: str,
+            *,
+            body: dict[str, Any] | None = None,
+            extra: dict[str, Any] | None = None,
+            retry_after: int | None = None,
+        ) -> HttpResponse:
+            result = "ok" if status == 200 else "denied" if status in (401, 403, 429) else "error"
+            audited = self._safe_audit(
+                self._base_audit(
+                    request_id=request_id,
+                    operation=operation,
+                    result=result,
+                    reason=reason,
+                    http_status=status,
+                    peer_ip=peer_ip,
+                    agent_id=rec.agent_id if rec else None,
+                    agent_name=rec.agent_name if rec else None,
+                    key_id=rec.key_id if rec else None,
+                    extra=extra,
+                )
+            )
+            if not audited and status == 200:
+                status, reason, body = 503, "unavailable", None
+            self._record_metric(status, reason)
+            if status == 200 and body is not None:
+                return HttpResponse(
+                    status=200, body=body, headers={"Cache-Control": "no-store"}
+                )
+            headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
+            if status in (499, 503):
+                return self._error_response(503, "unavailable", request_id, extra_headers=headers)
+            return self._error_response(status, reason, request_id, extra_headers=headers)
+
+        rec, denied = self._admit_request(
+            peer_ip=peer_ip,
+            auth_header=auth_header,
+            request_id=request_id,
+            operation=operation,
+        )
+        if denied is not None:
+            return denied
+        assert rec is not None
+
+        try:
+            query, tag, limit = parse_and_validate_search_body(
+                content_type,
+                raw_body,
+                max_body_bytes=self.config.max_body_bytes,
+                max_text_bytes=self.config.max_item_name_bytes,
+            )
+        except ValueError as exc:
+            return finish(400, f"bad_request:{exc}", extra={"bad_request": True})
+
+        allowed, retry_after = self.rate_limiter.check_and_record(rec.key_id)
+        if not allowed:
+            return finish(429, "rate_limited", retry_after=retry_after)
+        if not self.audit.is_healthy and not self.audit.probe_and_recover():
+            return finish(503, "audit_unavailable")
+
+        try:
+            catalog = self._load_catalog(
+                arrival=arrival,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                include_collections=tag is not None,
+            )
+        except _ReadRejected as exc:
+            cancelled = exc.reason.startswith("cancelled")
+            return finish(499 if cancelled else 503, exc.reason)
+        except VaultError as exc:
+            return finish(503, exc.health_state)
+
+        # Scope filtering happens before any counting: out-of-scope items are
+        # never returned and never contribute to total_matched or duplicate flags.
+        visible = [
+            summary
+            for summary in catalog.items
+            if scope_permits(rec.scopes, summary.name)
+        ]
+        duplicates = duplicate_names(visible)
+        needle = query.casefold() if query is not None else None
+        matched = sort_items(
+            [
+                summary
+                for summary in visible
+                if (needle is None or needle in summary.name.casefold())
+                and (tag is None or item_has_tag(summary, tag, catalog))
+            ]
+        )
+        truncated = len(matched) > limit
+        page = matched[:limit]
+        body = {
+            "matches": [
+                item_search_dict(summary, catalog, duplicate=summary.name in duplicates)
+                for summary in page
+            ],
+            "total_matched": len(matched),
+            "truncated": truncated,
+            "request_id": request_id,
+        }
+        return finish(
+            200,
+            "ok",
+            body=body,
+            extra={
+                "matched": len(matched),
+                "returned": len(page),
+                "has_query": query is not None,
+                "has_tag": tag is not None,
+            },
+        )
+
+    def handle_list(
+        self,
+        *,
+        peer_ip: str,
+        auth_header: str | None,
+        content_type: str | None,
+        raw_body: bytes,
+        cancel_event: threading.Event | None = None,
+    ) -> HttpResponse:
+        """POST /v1/secrets/list: scope-filtered inventory of visible items."""
+        request_id = _new_request_id()
+        arrival = self.clock.monotonic()
+        deadline = arrival + self.config.read_timeout_seconds
+        operation = "list"
+        rec: KeyRecord | None = None
+
+        def finish(
+            status: int,
+            reason: str,
+            *,
+            body: dict[str, Any] | None = None,
+            extra: dict[str, Any] | None = None,
+            retry_after: int | None = None,
+        ) -> HttpResponse:
+            result = "ok" if status == 200 else "denied" if status in (401, 403, 429) else "error"
+            audited = self._safe_audit(
+                self._base_audit(
+                    request_id=request_id,
+                    operation=operation,
+                    result=result,
+                    reason=reason,
+                    http_status=status,
+                    peer_ip=peer_ip,
+                    agent_id=rec.agent_id if rec else None,
+                    agent_name=rec.agent_name if rec else None,
+                    key_id=rec.key_id if rec else None,
+                    extra=extra,
+                )
+            )
+            if not audited and status == 200:
+                status, reason, body = 503, "unavailable", None
+            self._record_metric(status, reason)
+            if status == 200 and body is not None:
+                return HttpResponse(
+                    status=200, body=body, headers={"Cache-Control": "no-store"}
+                )
+            headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
+            if status in (499, 503):
+                return self._error_response(503, "unavailable", request_id, extra_headers=headers)
+            return self._error_response(status, reason, request_id, extra_headers=headers)
+
+        rec, denied = self._admit_request(
+            peer_ip=peer_ip,
+            auth_header=auth_header,
+            request_id=request_id,
+            operation=operation,
+        )
+        if denied is not None:
+            return denied
+        assert rec is not None
+
+        try:
+            item_filter, limit, offset = parse_and_validate_list_body(
+                content_type, raw_body, max_body_bytes=self.config.max_body_bytes
+            )
+        except ValueError as exc:
+            return finish(400, f"bad_request:{exc}")
+
+        allowed, retry_after = self.rate_limiter.check_and_record(rec.key_id)
+        if not allowed:
+            return finish(429, "rate_limited", retry_after=retry_after)
+        if not self.audit.is_healthy and not self.audit.probe_and_recover():
+            return finish(503, "audit_unavailable")
+
+        try:
+            catalog = self._load_catalog(
+                arrival=arrival,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                include_collections=False,
+            )
+        except _ReadRejected as exc:
+            cancelled = exc.reason.startswith("cancelled")
+            return finish(499 if cancelled else 503, exc.reason)
+        except VaultError as exc:
+            return finish(503, exc.health_state)
+
+        visible = [
+            summary
+            for summary in catalog.items
+            if scope_permits(rec.scopes, summary.name)
+        ]
+        duplicates = duplicate_names(visible)
+        # The vault size is disclosed only to an unscoped key, for which it is
+        # already implied by the visible set.
+        unscoped = "*" in rec.scopes
+        summary = inventory_summary(
+            visible, vault_total=len(catalog.items) if unscoped else None
+        )
+        rows = sort_items(visible)
+        if item_filter == "readable":
+            rows = [row for row in rows if item_is_readable(row)]
+        elif item_filter == "unreadable":
+            rows = [row for row in rows if not item_is_readable(row)]
+        elif item_filter == "duplicates":
+            rows = [row for row in rows if row.name in duplicates]
+        truncated = offset + limit < len(rows)
+        page = rows[offset : offset + limit]
+        body = {
+            "summary": summary,
+            "items": [
+                item_list_dict(row, duplicate=row.name in duplicates) for row in page
+            ],
+            "truncated": truncated,
+            "request_id": request_id,
+        }
+        return finish(
+            200,
+            "ok",
+            body=body,
+            extra={
+                "filter": item_filter,
+                "offset": offset,
+                "returned": len(page),
+                "visible_total": summary["visible_total"],
+            },
+        )
+
+    def admin_inventory(self, *, peer_uid: int) -> dict[str, Any]:
+        """Unscoped, value-free full-vault inventory for the local admin socket."""
+        request_id = _new_request_id()
+        arrival = self.clock.monotonic()
+        deadline = arrival + self.config.read_timeout_seconds
+        try:
+            catalog = self._load_catalog(
+                arrival=arrival,
+                deadline=deadline,
+                cancel_event=None,
+                include_collections=False,
+            )
+        except _ReadRejected as exc:
+            reason: str = exc.reason
+            self._safe_audit(
+                self._base_audit(
+                    request_id=request_id,
+                    operation="admin_inventory",
+                    result="error",
+                    reason=reason,
+                    http_status=None,
+                    peer_uid=peer_uid,
+                )
+            )
+            raise VaultUnavailableError(reason) from None
+        except VaultError as exc:
+            self._safe_audit(
+                self._base_audit(
+                    request_id=request_id,
+                    operation="admin_inventory",
+                    result="error",
+                    reason=exc.health_state,
+                    http_status=None,
+                    peer_uid=peer_uid,
+                )
+            )
+            raise
+        items = sort_items(list(catalog.items))
+        groups, truncated = duplicate_name_groups(items)
+        summary = inventory_summary(items, vault_total=len(items))
+        self._safe_audit(
+            self._base_audit(
+                request_id=request_id,
+                operation="admin_inventory",
+                result="ok",
+                reason="ok",
+                http_status=None,
+                peer_uid=peer_uid,
+                extra={
+                    "visible_total": len(items),
+                    "duplicate_name_groups": summary["duplicate_name_groups"],
+                },
+            )
+        )
+        return {
+            "request_id": request_id,
+            "summary": summary,
+            "duplicate_name_groups": groups,
+            "truncated": truncated,
+        }
 
     # --- Local Unix Admin Operations ---
 

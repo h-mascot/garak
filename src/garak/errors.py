@@ -111,9 +111,28 @@ class ItemNotFoundError(GarakError):
 
 
 class AmbiguousMatchError(GarakError):
-    """Multiple exact items or custom fields matched."""
+    """Multiple exact items or custom fields matched.
 
-    def __init__(self, reason: str = "ambiguous") -> None:
+    ``candidates`` is optional value-free item metadata (id, username, type)
+    for an item-level ambiguity.  It is projected into a structured 409 only
+    after the caller's scope was checked, and is never part of the exception
+    message.
+    """
+
+    def __init__(
+        self,
+        reason: str = "ambiguous",
+        candidates: list[dict[str, object]] | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.candidates = candidates
+
+
+class TargetNameExistsError(GarakError):
+    """A rename target name is already held by another live item."""
+
+    def __init__(self, reason: str = "target_name_exists") -> None:
         super().__init__(reason)
         self.reason = reason
 

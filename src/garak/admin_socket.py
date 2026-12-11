@@ -18,6 +18,7 @@ from garak.errors import (
     AuditUnavailableError,
     KeyNotFoundError,
     StateUnavailableError,
+    VaultError,
 )
 from garak.labels import valid_agent_id, valid_agent_name
 from garak.security import ensure_private_dir, get_unix_peer_uid
@@ -35,6 +36,10 @@ MAX_ADMIN_REPLY_BYTES = ADMIN_KEY_LIST_MAX_BYTES
 MAX_ADMIN_CONNECTIONS = 32
 MAX_ADMIN_DISPATCHES = 32
 ADMIN_REQUEST_DEADLINE_SECONDS = 5.0
+# The inventory reads the whole vault through the single CLI worker (bounded
+# by the read timeout), so it gets its own wire deadline instead of the 5s
+# used by key/status mutations.  Everything else keeps the short deadline.
+ADMIN_INVENTORY_DEADLINE_SECONDS = 110.0
 _HANDOFF_ID_RE = re.compile(r"create:op_[0-9a-f]{32}\Z")
 _SAFE_VALUE_ERRORS = frozenset(
     {
@@ -423,6 +428,8 @@ class AdminSocketServer:
                 )
                 return
 
+            if req.get("action") == "inventory":
+                deadline = time.monotonic() + ADMIN_INVENTORY_DEADLINE_SECONDS
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._send_json(
@@ -665,6 +672,11 @@ class AdminSocketServer:
                 data = self._service.admin_status(peer_uid=peer_uid)
                 return {"ok": True, "data": data}
 
+            if action == "inventory":
+                # Unscoped, value-free inventory over the local admin socket.
+                data = self._service.admin_inventory(peer_uid=peer_uid)
+                return {"ok": True, "data": data}
+
             if action == "alert.list":
                 pending_only = bool(req.get("pending_only", False))
                 data = self._service.admin_list_alerts(
@@ -709,6 +721,8 @@ class AdminSocketServer:
             return {"ok": False, "error": "audit_unavailable"}
         except StateUnavailableError:
             return {"ok": False, "error": "state_unavailable"}
+        except VaultError:
+            return {"ok": False, "error": "vault_unavailable"}
         except AdminRequestTimeout:
             return {"ok": False, "error": "request_timeout"}
         except AdminPeerError:

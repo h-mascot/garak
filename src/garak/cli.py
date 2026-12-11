@@ -10,14 +10,25 @@ from pathlib import Path
 
 from garak import DEFAULT_CLIENT_TIMEOUT_SECONDS, __version__
 from garak.admin_client import AdminClient, AdminClientError, is_fd_tty
-from garak.client import EXIT_USAGE_OR_UNSAFE, run_get_command
+from garak.client import (
+    LIST_FILTERS,
+    LIST_LIMIT_MAX,
+    SEARCH_LIMIT_MAX,
+    EXIT_USAGE_OR_UNSAFE,
+    run_get_command,
+    run_list_command,
+    run_rename_command,
+    run_search_command,
+)
 from garak.errors import ConfigError, render_config_error
 from garak.report import (
     ReportError,
+    admin_socket_from_config,
     build_report_from_config,
     default_report_range,
     parse_report_datetime,
     render_human,
+    render_inventory,
 )
 
 
@@ -65,6 +76,55 @@ def _nonnegative_offset(value: str) -> int:
     return parsed
 
 
+def _search_limit(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("limit must be a positive integer") from exc
+    if parsed < 1 or parsed > SEARCH_LIMIT_MAX:
+        raise argparse.ArgumentTypeError(f"limit must be between 1 and {SEARCH_LIMIT_MAX}")
+    return parsed
+
+
+def _list_limit(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("limit must be a positive integer") from exc
+    if parsed < 1 or parsed > LIST_LIMIT_MAX:
+        raise argparse.ArgumentTypeError(f"limit must be between 1 and {LIST_LIMIT_MAX}")
+    return parsed
+
+
+def _item_id(value: str) -> str:
+    import re as _re
+
+    if _re.fullmatch(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        value.strip(),
+    ) is None:
+        raise argparse.ArgumentTypeError("item id must be a UUID")
+    return value.strip().lower()
+
+
+def _add_item_selector(parser: argparse.ArgumentParser) -> None:
+    """``--match-username``/``--item-id``: mutually exclusive item disambiguators."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--match-username",
+        dest="match_username",
+        default=None,
+        help="Case-insensitive exact login.username used to pick one of several items with the same name",
+    )
+    group.add_argument(
+        "--item-id",
+        dest="item_id",
+        type=_item_id,
+        default=None,
+        help="Vault item UUID; the item must still carry the requested name",
+    )
+
+
 def _reject_removed_alert_ack_option(argv: list[str]) -> bool:
     """Reject the removed operator option without echoing supplied arguments."""
 
@@ -110,6 +170,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fetch the built-in login username instead of the login password",
     )
+    _add_item_selector(p_get)
     p_get.add_argument(
         "--check",
         action="store_true",
@@ -126,6 +187,78 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Optional file descriptor for writing a value-free JSON request receipt",
+    )
+
+    # --- garak rename ---
+    p_rename = sub.add_parser(
+        "rename", help="Change only the name of one in-scope vault item (read-write key)"
+    )
+    p_rename.add_argument("name", help="Exact current Vaultwarden item name")
+    p_rename.add_argument("new_name", help="New item name (must not already exist)")
+    _add_item_selector(p_rename)
+    p_rename.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_CLIENT_TIMEOUT_SECONDS,
+        help=f"Request timeout in seconds (default: {int(DEFAULT_CLIENT_TIMEOUT_SECONDS)})",
+    )
+
+    # --- garak search ---
+    p_search = sub.add_parser(
+        "search", help="Find in-scope items by name substring and/or tag (no values)"
+    )
+    p_search.add_argument("--query", default=None, help="Case-insensitive substring of the item name")
+    p_search.add_argument(
+        "--tag",
+        default=None,
+        help="Case-insensitive tag: folder name, collection name, or a non-hidden tag/tags custom field",
+    )
+    p_search.add_argument(
+        "--limit",
+        type=_search_limit,
+        default=None,
+        help=f"Maximum matches to return (default 50, max {SEARCH_LIMIT_MAX})",
+    )
+    p_search.add_argument("--json", action="store_true", help="Emit the response object as JSON")
+    p_search.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_CLIENT_TIMEOUT_SECONDS,
+        help=f"Request timeout in seconds (default: {int(DEFAULT_CLIENT_TIMEOUT_SECONDS)})",
+    )
+
+    # --- garak list ---
+    p_list = sub.add_parser("list", help="List in-scope vault items with readability (no values)")
+    p_list.add_argument(
+        "--filter",
+        dest="item_filter",
+        choices=LIST_FILTERS,
+        default="all",
+        help="Which visible items to return (default: all)",
+    )
+    p_list.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="Print only the inventory summary counts",
+    )
+    p_list.add_argument(
+        "--limit",
+        type=_list_limit,
+        default=None,
+        help=f"Maximum items to return (default 200, max {LIST_LIMIT_MAX})",
+    )
+    p_list.add_argument(
+        "--offset",
+        type=_nonnegative_offset,
+        default=None,
+        help="Number of sorted items to skip (default: 0)",
+    )
+    p_list.add_argument("--json", action="store_true", help="Emit the response object as JSON")
+    p_list.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_CLIENT_TIMEOUT_SECONDS,
+        help=f"Request timeout in seconds (default: {int(DEFAULT_CLIENT_TIMEOUT_SECONDS)})",
     )
 
     # --- garak key ---
@@ -245,6 +378,20 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_report.add_argument("--json", action="store_true", help="Emit the report object as JSON")
+    p_report.add_argument(
+        "--inventory",
+        action="store_true",
+        help=(
+            "Instead of an audit report, read the unscoped full-vault inventory "
+            "(names, types, duplicate groups; never values) over the local admin socket"
+        ),
+    )
+    p_report.add_argument(
+        "--socket",
+        type=Path,
+        default=None,
+        help="Admin socket path for --inventory (default: the config's home, else ~/.garak/admin.sock)",
+    )
 
     # --- garak doctor ---
     p_doctor = sub.add_parser("doctor", help="Validate the installed private runtime")
@@ -281,9 +428,64 @@ def main(argv: list[str] | None = None) -> int:
             field_name=args.field_name,
             username=args.username,
             check=args.check,
+            match_username=args.match_username,
+            item_id=args.item_id,
             timeout=args.timeout,
             receipt_fd=args.receipt_fd,
         )
+
+    if args.command == "rename":
+        return run_rename_command(
+            item_name=args.name,
+            new_name=args.new_name,
+            match_username=args.match_username,
+            item_id=args.item_id,
+            timeout=args.timeout,
+        )
+
+    if args.command == "search":
+        if args.query is None and args.tag is None:
+            sys.stderr.write("error: search requires --query and/or --tag\n")
+            return EXIT_USAGE_OR_UNSAFE
+        return run_search_command(
+            query=args.query,
+            tag=args.tag,
+            limit=args.limit,
+            as_json=args.json,
+            timeout=args.timeout,
+        )
+
+    if args.command == "list":
+        return run_list_command(
+            item_filter=args.item_filter,
+            limit=args.limit,
+            offset=args.offset,
+            summary_only=args.summary_only,
+            as_json=args.json,
+            timeout=args.timeout,
+        )
+
+    if args.command == "report" and args.inventory:
+        try:
+            if args.socket is not None:
+                sock_path: Path = args.socket
+            elif args.config is not None:
+                sock_path = admin_socket_from_config(args.config)
+            else:
+                sock_path = _default_socket_path()
+        except ConfigError as exc:
+            sys.stderr.write(render_config_error(exc))
+            return EXIT_USAGE_OR_UNSAFE
+        try:
+            inventory = AdminClient(sock_path).inventory()
+        except AdminClientError as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 1
+        if args.json:
+            sys.stdout.write(json.dumps(inventory, indent=2, sort_keys=True) + "\n")
+        else:
+            sys.stdout.write(render_inventory(inventory))
+        return 0
 
     if args.command == "report":
         try:

@@ -35,6 +35,11 @@ STABLE_REASONS = frozenset(
     {
         "already_revoked",
         "ambiguous",
+        "ambiguous_item",
+        "item_name_mismatch",
+        "role_denied",
+        "target_name_exists",
+        "username_not_found",
         "audit_outage_gap",
         "audit_unavailable",
         "bad_request",
@@ -87,6 +92,8 @@ LIFECYCLE_KINDS = (
 )
 ALERT_RULES = (
     "rapid_distinct_reads",
+    "secret_create",
+    "secret_rename",
     "unknown_source",
     "repeated_denials",
     "health_not_ready",
@@ -95,7 +102,7 @@ ALERT_RULES = (
     "fetch_recovered",
     "unknown",
 )
-ALERT_SEVERITIES = ("warning", "critical", "unknown")
+ALERT_SEVERITIES = ("info", "warning", "critical", "unknown")
 SAFE_LIFECYCLE_VALUES = frozenset(
     set(STABLE_REASONS)
     | set(RESULT_LABELS)
@@ -868,6 +875,45 @@ def build_report_from_config(
         root=config.home_dir,
         **kwargs,
     )
+
+
+def admin_socket_from_config(config_path: Path) -> Path:
+    """Resolve the admin socket of the runtime a config file describes."""
+    try:
+        config = _read_bounded_config(config_path)
+    except FileNotFoundError:
+        raise ConfigError("configuration", "not_found")
+    except ReportError:
+        raise
+    return config.admin_socket_path
+
+
+def render_inventory(inventory: dict[str, Any]) -> str:
+    """Render the admin inventory as a concise, value-free operator summary."""
+    summary = inventory.get("summary") if isinstance(inventory.get("summary"), dict) else {}
+    lines = [
+        "Inventory: "
+        + ", ".join(
+            f"{key}={value if value is not None else 'none'}" for key, value in summary.items()
+        )
+    ]
+    groups = inventory.get("duplicate_name_groups")
+    groups = groups if isinstance(groups, list) else []
+    lines.append(f"Duplicate name groups: {len(groups)}")
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        count = group.get("count")
+        lines.append(f"  {group.get('name')!s} x{count if isinstance(count, int) else '?'}")
+        members = group.get("items") if isinstance(group.get("items"), list) else []
+        for member in members:
+            if isinstance(member, dict):
+                lines.append(
+                    f"    item_id={member.get('item_id')} item_type={member.get('item_type')}"
+                )
+    if inventory.get("truncated") is True:
+        lines.append("Note: duplicate groups were truncated at the inventory cap.")
+    return "\n".join(lines) + "\n"
 
 
 def render_human(report: dict[str, Any]) -> str:

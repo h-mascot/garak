@@ -20,6 +20,7 @@ from garak.errors import (
     AmbiguousMatchError,
     ItemNotFoundError,
     MasterUnavailableError,
+    TargetNameExistsError,
     UnsupportedValueError,
     VaultError,
     VaultLockedError,
@@ -41,6 +42,21 @@ BW_FIELD_TEXT = 0
 BW_FIELD_HIDDEN = 1
 BW_ITEM_LOGIN = 1
 BW_ITEM_SECURE_NOTE = 2
+BW_ITEM_CARD = 3
+BW_ITEM_IDENTITY = 4
+# Value-free label for a Bitwarden item type. Types Garak does not model
+# (for example SSH keys) are reported as "other" rather than mislabelled.
+_ITEM_TYPE_LABELS = {
+    BW_ITEM_LOGIN: "login",
+    BW_ITEM_SECURE_NOTE: "secure_note",
+    BW_ITEM_CARD: "card",
+    BW_ITEM_IDENTITY: "identity",
+}
+_ITEM_TYPE_OTHER = "other"
+# Custom text fields (any casing) whose comma-separated values act as tags.
+_TAG_FIELD_NAMES = frozenset({"tag", "tags"})
+MAX_TAG_LENGTH = 256
+CANDIDATES_CAP = 25
 
 # Per-step Bitwarden CLI caps (bounded by remaining overall request deadline).
 BW_STATUS_TIMEOUT = 30.0
@@ -48,6 +64,7 @@ BW_UNLOCK_TIMEOUT = 30.0
 BW_SYNC_TIMEOUT = 60.0
 BW_LIST_TIMEOUT = 60.0
 BW_GET_TIMEOUT = 90.0
+BW_EDIT_TIMEOUT = 90.0
 BW_LOCK_TIMEOUT = 20.0
 # CLI output is read incrementally so a noisy child cannot make the broker
 # retain unbounded data while it is still running.  Vault list/get responses
@@ -63,6 +80,246 @@ LOCK_WAIT_SECONDS = 0.01
 class FieldSelector:
     kind: Literal["password", "username", "custom"]
     name: str | None = None
+
+
+@dataclass(frozen=True)
+class ItemSummary:
+    """Value-free metadata for one live (non-deleted) vault item.
+
+    Only identifiers, the item name, type, login username, folder/collection
+    ids, and tag labels are retained.  Custom field *names* are kept for
+    non-hidden text fields only; hidden field names, every field value, note
+    text, and URIs are dropped as soon as the summary is built.
+    """
+
+    item_id: str
+    name: str
+    item_type: int
+    username: str | None
+    folder_id: str | None
+    collection_ids: tuple[str, ...]
+    tags: tuple[str, ...]
+    has_password: bool
+    text_fields: tuple[str, ...]
+    has_hidden_fields: bool
+    has_env_notes: bool
+
+
+@dataclass(frozen=True)
+class VaultCatalog:
+    """One bounded snapshot of item metadata plus folder/collection names."""
+
+    items: tuple[ItemSummary, ...]
+    folder_names: dict[str, str]
+    collection_names: dict[str, str]
+
+
+def item_type_label(item_type: int) -> str:
+    return _ITEM_TYPE_LABELS.get(item_type, _ITEM_TYPE_OTHER)
+
+
+def _non_empty_str(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _item_tags(entry: dict[str, Any]) -> tuple[str, ...]:
+    """Tag labels from non-hidden custom text fields named ``tag``/``tags``.
+
+    Hidden fields are never indexed.  Values are split on commas and trimmed;
+    only the tag labels are retained.
+    """
+    tags: list[str] = []
+    fields = entry.get("fields")
+    for field in fields if isinstance(fields, list) else []:
+        if not isinstance(field, dict) or field.get("type") != BW_FIELD_TEXT:
+            continue
+        fname = field.get("name")
+        if not isinstance(fname, str) or fname.strip().casefold() not in _TAG_FIELD_NAMES:
+            continue
+        value = field.get("value")
+        if not isinstance(value, str):
+            continue
+        for part in value.split(","):
+            part = part.strip()
+            if part and len(part) <= MAX_TAG_LENGTH and part not in tags:
+                tags.append(part)
+    return tuple(tags)
+
+
+def _notes_have_env_pairs(notes: str) -> bool:
+    """Whether a note carries at least one KEY=value line; values are never retained."""
+    for line in notes.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[len("export ") :]
+        key, sep, _value = stripped.partition("=")
+        if sep and key.strip():
+            return True
+    return False
+
+
+def summarize_item(entry: Any) -> ItemSummary | None:
+    """Project one ``bw list items`` entry onto value-free metadata."""
+    if not isinstance(entry, dict):
+        return None
+    item_id = entry.get("id")
+    name = entry.get("name")
+    if not isinstance(item_id, str) or not item_id or not isinstance(name, str):
+        return None
+    raw_type = entry.get("type")
+    if isinstance(raw_type, bool) or not isinstance(raw_type, int):
+        raw_type = 0
+    item_type = raw_type
+    username: str | None = None
+    has_password = False
+    if item_type == BW_ITEM_LOGIN:
+        login = entry.get("login")
+        if isinstance(login, dict):
+            username = _non_empty_str(login.get("username"))
+            has_password = _non_empty_str(login.get("password")) is not None
+    folder_id = _non_empty_str(entry.get("folderId"))
+    raw_collections = entry.get("collectionIds")
+    if isinstance(raw_collections, list):
+        collection_ids = tuple(
+            dict.fromkeys(c for c in raw_collections if isinstance(c, str) and c)
+        )
+    else:
+        collection_ids = ()
+    text_fields: list[str] = []
+    has_hidden_fields = False
+    fields = entry.get("fields")
+    for field in fields if isinstance(fields, list) else []:
+        if not isinstance(field, dict):
+            continue
+        value = field.get("value")
+        if not isinstance(value, str) or not value:
+            continue
+        ftype = field.get("type")
+        if ftype == BW_FIELD_TEXT:
+            fname = field.get("name")
+            if isinstance(fname, str) and fname and fname not in text_fields:
+                text_fields.append(fname)
+        elif ftype == BW_FIELD_HIDDEN:
+            has_hidden_fields = True
+    return ItemSummary(
+        item_id=item_id,
+        name=name,
+        item_type=item_type,
+        username=username,
+        folder_id=folder_id,
+        collection_ids=collection_ids,
+        tags=_item_tags(entry),
+        has_password=has_password,
+        text_fields=tuple(text_fields),
+        has_hidden_fields=has_hidden_fields,
+        has_env_notes=_notes_have_env_pairs(entry.get("notes"))
+        if isinstance(entry.get("notes"), str)
+        else False,
+    )
+
+
+def summarize_live_items(entries: list[Any]) -> list[ItemSummary]:
+    """Summarize every non-deleted entry, dropping raw records from scope."""
+    summaries: list[ItemSummary] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("deletedDate"):
+            continue
+        summary = summarize_item(entry)
+        if summary is not None:
+            summaries.append(summary)
+    return summaries
+
+
+def item_is_readable(summary: ItemSummary) -> bool:
+    """Whether any Garak selector can return a value for this item."""
+    return bool(
+        summary.has_password
+        or summary.username
+        or summary.text_fields
+        or summary.has_hidden_fields
+        or summary.has_env_notes
+    )
+
+
+def item_readable_fields(summary: ItemSummary) -> list[str]:
+    """Discoverable selectors: built-ins plus non-hidden text custom field names.
+
+    Hidden custom fields and KEY=value note entries are deliberately not
+    named here; they still make the item readable through a selector the
+    caller must already know.
+    """
+    fields: list[str] = []
+    if summary.has_password:
+        fields.append("password")
+    if summary.username:
+        fields.append("username")
+    fields.extend(summary.text_fields)
+    return fields
+
+
+def item_unreadable_reason(summary: ItemSummary) -> str | None:
+    if item_is_readable(summary):
+        return None
+    if summary.item_type in (BW_ITEM_LOGIN, BW_ITEM_SECURE_NOTE):
+        return "no_readable_field"
+    return "unsupported_item_type"
+
+
+def candidate_public_dict(summary: ItemSummary) -> dict[str, Any]:
+    """The only item metadata a structured 409 may carry."""
+    return {
+        "item_id": summary.item_id,
+        "username": summary.username,
+        "item_type": item_type_label(summary.item_type),
+    }
+
+
+def select_named_item(
+    summaries: list[ItemSummary], *, name: str, match_username: str | None
+) -> ItemSummary:
+    """Resolve exactly one live item by exact name, optionally by username.
+
+    ``match_username`` is a case-insensitive exact match on the login username;
+    non-login items are ignored when it is given.
+    """
+    matches = [summary for summary in summaries if summary.name == name]
+    if not matches:
+        raise ItemNotFoundError("item_not_found")
+    if match_username is not None:
+        wanted = match_username.casefold()
+        matches = [
+            summary
+            for summary in matches
+            if summary.item_type == BW_ITEM_LOGIN
+            and summary.username is not None
+            and summary.username.casefold() == wanted
+        ]
+        if not matches:
+            raise ItemNotFoundError("username_not_found")
+    if len(matches) > 1:
+        raise AmbiguousMatchError(
+            "ambiguous_item",
+            candidates=[candidate_public_dict(summary) for summary in matches],
+        )
+    return matches[0]
+
+
+def item_has_tag(summary: ItemSummary, tag: str, catalog: VaultCatalog) -> bool:
+    """Case-insensitive exact tag match on custom tags, folder, or collections."""
+    wanted = tag.strip().casefold()
+    if not wanted:
+        return False
+    if any(existing.casefold() == wanted for existing in summary.tags):
+        return True
+    folder_name = catalog.folder_names.get(summary.folder_id or "")
+    if folder_name is not None and folder_name.casefold() == wanted:
+        return True
+    return any(
+        catalog.collection_names.get(collection_id, "").casefold() == wanted
+        for collection_id in summary.collection_ids
+    )
 
 
 def parse_env_notes(notes: str, field: str) -> str | None:
@@ -203,8 +460,26 @@ class VaultAdapter(Protocol):
         arrival_monotonic: float,
         timeout_seconds: float,
         max_value_bytes: int,
+        match_username: str | None = None,
+        item_id: str | None = None,
     ) -> str: ...
     def create_item(self, item: dict[str, Any], *, timeout_seconds: float) -> None: ...
+    def rename_item(
+        self,
+        *,
+        name: str,
+        new_name: str,
+        timeout_seconds: float,
+        match_username: str | None = None,
+        item_id: str | None = None,
+    ) -> dict[str, str]: ...
+    def list_items(
+        self,
+        *,
+        arrival_monotonic: float,
+        timeout_seconds: float,
+        include_collections: bool = False,
+    ) -> VaultCatalog: ...
     def lock_on_shutdown(self) -> None: ...
     def metrics(self) -> dict[str, Any]: ...
 
@@ -239,7 +514,8 @@ class BitwardenCLIAdapter:
     - Serializes all CLI operations under an in-process lock and cross-process flock.
     - Passes master only via short-lived child env (`--passwordenv`), never in argv.
     - Never calls `bw logout`; calls `bw lock` on orderly shutdown.
-    - Never runs vault mutations (create/edit/delete).
+    - The read path never mutates the vault.  Create and rename are explicit,
+      role-gated operations whose encoded payload travels over stdin, never argv.
     - Never includes stdout/stderr payloads in exceptions or logs.
     """
 
@@ -546,6 +822,67 @@ class BitwardenCLIAdapter:
             and (self._clock.monotonic() - self._index_built_at) < ttl
         )
 
+    def _list_summaries_locked(self, deadline: float) -> list[ItemSummary]:
+        """Return value-free metadata for every live item and refresh the name index.
+
+        Deleted (trashed) items are excluded.  Only identifiers, names, types,
+        and usernames are retained; the raw records are dropped immediately.
+        """
+        rc, stdout, stderr = self._run_bw(
+            ["list", "items", "--nointeraction"],
+            timeout=self._step_timeout(deadline, BW_LIST_TIMEOUT),
+            session=self._session,
+        )
+        if rc != 0:
+            if _is_session_invalidated_output(stderr, stdout):
+                raise VaultLockedError("session_invalidated")
+            raise VaultUnavailableError("list_items_failed")
+        try:
+            raw_items = parse_bw_json(stdout, expected_start="[")
+        except Exception as exc:
+            raise VaultUnavailableError("list_items_invalid_json") from exc
+        if not isinstance(raw_items, list):
+            raise VaultUnavailableError("list_items_invalid_shape")
+
+        summaries = summarize_live_items(raw_items)
+        del raw_items
+        del stdout
+
+        if self._config.item_index_ttl_seconds > 0:
+            by_name: dict[str, list[str]] = {}
+            for summary in summaries:
+                by_name.setdefault(summary.name, []).append(summary.item_id)
+            self._index = by_name
+            self._index_built_at = self._clock.monotonic()
+        return summaries
+
+    def _get_item_by_id_locked(self, item_id: str, deadline: float) -> dict[str, Any]:
+        """Fetch one full item by id; the caller drops it as soon as possible."""
+        rc, item_stdout, item_stderr = self._run_bw(
+            ["get", "item", item_id, "--nointeraction"],
+            timeout=self._step_timeout(deadline, BW_GET_TIMEOUT),
+            session=self._session,
+        )
+        if rc != 0:
+            if _is_session_invalidated_output(item_stderr, item_stdout):
+                raise VaultLockedError("session_invalidated")
+            if b"not found" in (item_stderr + b"\n" + item_stdout).lower():
+                raise ItemNotFoundError("item_not_found")
+            raise VaultUnavailableError("get_item_failed")
+        try:
+            item = parse_bw_json(item_stdout, expected_start="{")
+        except Exception as exc:
+            raise VaultUnavailableError("get_item_invalid_json") from exc
+        if not isinstance(item, dict):
+            raise VaultUnavailableError("get_item_invalid_json")
+        return item
+
+    @staticmethod
+    def _release_item(item: dict[str, Any]) -> None:
+        """Drop a full item record promptly (best effort on CPython)."""
+        item.clear()
+        del item
+
     def _lookup_field_locked(
         self,
         name: str,
@@ -554,8 +891,27 @@ class BitwardenCLIAdapter:
         deadline: float,
         max_value_bytes: int,
         use_index: bool = False,
+        match_username: str | None = None,
+        item_id: str | None = None,
     ) -> str:
-        if use_index and self._index_usable():
+        if item_id is not None:
+            # Explicit selector: the fetched item must carry the requested
+            # (scope-checked) name, otherwise it is indistinguishable from absent.
+            item = self._get_item_by_id_locked(item_id, deadline)
+            if item.get("name") != name or item.get("deletedDate"):
+                self._release_item(item)
+                raise ItemNotFoundError("item_name_mismatch")
+            try:
+                return extract_field_from_item(
+                    item,
+                    expected_name=name,
+                    selector=selector,
+                    max_value_bytes=max_value_bytes,
+                )
+            finally:
+                self._release_item(item)
+
+        if use_index and match_username is None and self._index_usable():
             assert self._index is not None
             ids = self._index.get(name, [])
             if len(ids) != 1:
@@ -579,80 +935,40 @@ class BitwardenCLIAdapter:
                 or item.get("name") != name
                 or item.get("deletedDate")
             ):
-                del item
+                self._release_item(item)
                 raise _StaleIndex()
+            try:
+                return extract_field_from_item(
+                    item,
+                    expected_name=name,
+                    selector=selector,
+                    max_value_bytes=max_value_bytes,
+                )
+            finally:
+                self._release_item(item)
+
+        summaries = self._list_summaries_locked(deadline)
+        try:
+            target = select_named_item(
+                summaries, name=name, match_username=match_username
+            )
+            target_id = target.item_id
+        finally:
+            del summaries
+
+        item = self._get_item_by_id_locked(target_id, deadline)
+        if item.get("deletedDate"):
+            self._release_item(item)
+            raise ItemNotFoundError("item_not_found")
+        try:
             return extract_field_from_item(
                 item,
                 expected_name=name,
                 selector=selector,
                 max_value_bytes=max_value_bytes,
             )
-
-        rc, stdout, stderr = self._run_bw(
-            ["list", "items", "--nointeraction"],
-            timeout=self._step_timeout(deadline, BW_LIST_TIMEOUT),
-            session=self._session,
-        )
-        if rc != 0:
-            if _is_session_invalidated_output(stderr, stdout):
-                raise VaultLockedError("session_invalidated")
-            raise VaultUnavailableError("list_items_failed")
-
-        try:
-            raw_items = parse_bw_json(stdout, expected_start="[")
-        except Exception as exc:
-            raise VaultUnavailableError("list_items_invalid_json") from exc
-        if not isinstance(raw_items, list):
-            raise VaultUnavailableError("list_items_invalid_shape")
-
-        # Retain only (id, name) metadata and immediately drop full records.
-        index: list[tuple[str, str]] = []
-        for entry in raw_items:
-            if isinstance(entry, dict):
-                item_id = entry.get("id")
-                item_name = entry.get("name")
-                if isinstance(item_id, str) and isinstance(item_name, str):
-                    index.append((item_id, item_name))
-        del raw_items
-        del stdout
-
-        if self._config.item_index_ttl_seconds > 0:
-            by_name: dict[str, list[str]] = {}
-            for item_id, item_name in index:
-                by_name.setdefault(item_name, []).append(item_id)
-            self._index = by_name
-            self._index_built_at = self._clock.monotonic()
-
-        matches = [item_id for item_id, item_name in index if item_name == name]
-        del index
-        if len(matches) == 0:
-            raise ItemNotFoundError("item_not_found")
-        if len(matches) > 1:
-            raise AmbiguousMatchError("ambiguous_item")
-
-        target_id = matches[0]
-        rc, item_stdout, item_stderr = self._run_bw(
-            ["get", "item", target_id, "--nointeraction"],
-            timeout=self._step_timeout(deadline, BW_GET_TIMEOUT),
-            session=self._session,
-        )
-        if rc != 0:
-            if _is_session_invalidated_output(item_stderr, item_stdout):
-                raise VaultLockedError("session_invalidated")
-            raise VaultUnavailableError("get_item_failed")
-
-        try:
-            item = parse_bw_json(item_stdout, expected_start="{")
-        except Exception as exc:
-            raise VaultUnavailableError("get_item_invalid_json") from exc
-        del item_stdout
-
-        return extract_field_from_item(
-            item,
-            expected_name=name,
-            selector=selector,
-            max_value_bytes=max_value_bytes,
-        )
+        finally:
+            self._release_item(item)
 
     def _invalidate_health_cache(self) -> None:
         with self._health_sf_lock:
@@ -789,11 +1105,26 @@ class BitwardenCLIAdapter:
         arrival_monotonic: float,
         timeout_seconds: float,
         max_value_bytes: int,
+        match_username: str | None = None,
+        item_id: str | None = None,
     ) -> str:
         # ``arrival_monotonic`` is the request's absolute start point.  Using
         # call-time + timeout here would let queue/lock contention extend the
         # caller's deadline.
         deadline = arrival_monotonic + timeout_seconds
+        # The name->UUID index cannot answer a username- or id-qualified lookup.
+        use_index = match_username is None and item_id is None
+
+        def lookup() -> str:
+            return self._lookup_field_locked(
+                name,
+                selector,
+                deadline=deadline,
+                max_value_bytes=max_value_bytes,
+                use_index=use_index,
+                match_username=match_username,
+                item_id=item_id,
+            )
 
         self._acquire_op_lock_until(deadline)
         flock_fd: int | None = None
@@ -801,34 +1132,10 @@ class BitwardenCLIAdapter:
             flock_fd = self._acquire_profile_flock(deadline=deadline)
             try:
                 self._ensure_session_locked(deadline)
-                needs_sync = not (
-                    self._sync_ok
-                    and self._last_sync_started_at is not None
-                    and self._last_sync_started_at >= arrival_monotonic
-                )
-                max_age = self._config.fetch_sync_max_age_seconds
-                if (
-                    needs_sync
-                    and max_age > 0
-                    and self._sync_ok
-                    and self._last_sync_completed_at is not None
-                    and (self._clock.monotonic() - self._last_sync_completed_at) < max_age
-                ):
-                    needs_sync = False  # reuse a recent successful sync (opt-in)
-                    skipped_sync = True
-                else:
-                    skipped_sync = False
                 try:
-                    if needs_sync:
-                        self._sync_locked(deadline)
+                    skipped_sync = self._sync_for_read_locked(deadline, arrival_monotonic)
                     try:
-                        return self._lookup_field_locked(
-                            name,
-                            selector,
-                            deadline=deadline,
-                            max_value_bytes=max_value_bytes,
-                            use_index=True,
-                        )
+                        return lookup()
                     except _StaleIndex:
                         retry = True
                     except ItemNotFoundError:
@@ -840,29 +1147,43 @@ class BitwardenCLIAdapter:
                         self._index = None
                         if skipped_sync:
                             self._sync_locked(deadline)
-                        return self._lookup_field_locked(
-                            name,
-                            selector,
-                            deadline=deadline,
-                            max_value_bytes=max_value_bytes,
-                        )
+                        return lookup()
                     raise AssertionError("unreachable")
                 except VaultLockedError:
                     # Single serialized recovery under the same lock, then sync + lookup.
                     self._recover_once_locked(deadline)
                     self._sync_locked(deadline)
-                    return self._lookup_field_locked(
-                        name,
-                        selector,
-                        deadline=deadline,
-                        max_value_bytes=max_value_bytes,
-                    )
+                    return lookup()
             finally:
                 self._invalidate_health_cache()
                 assert flock_fd is not None
                 self._release_profile_flock(flock_fd)
         finally:
             self._op_lock.release()
+
+    def _sync_for_read_locked(self, deadline: float, arrival_monotonic: float) -> bool:
+        """Sync unless a sync already started after arrival.
+
+        Returns True when a recent successful sync was reused instead (only
+        possible when ``fetch_sync_max_age_seconds`` is enabled).
+        """
+        needs_sync = not (
+            self._sync_ok
+            and self._last_sync_started_at is not None
+            and self._last_sync_started_at >= arrival_monotonic
+        )
+        max_age = self._config.fetch_sync_max_age_seconds
+        if (
+            needs_sync
+            and max_age > 0
+            and self._sync_ok
+            and self._last_sync_completed_at is not None
+            and (self._clock.monotonic() - self._last_sync_completed_at) < max_age
+        ):
+            return True  # reuse a recent successful sync (opt-in)
+        if needs_sync:
+            self._sync_locked(deadline)
+        return False
 
     def create_item(self, item: dict[str, Any], *, timeout_seconds: float) -> None:
         deadline = self._clock.monotonic() + timeout_seconds
@@ -902,6 +1223,207 @@ class BitwardenCLIAdapter:
             finally:
                 self._invalidate_health_cache()
                 self._release_profile_flock(fd)
+
+    def rename_item(
+        self,
+        *,
+        name: str,
+        new_name: str,
+        timeout_seconds: float,
+        match_username: str | None = None,
+        item_id: str | None = None,
+    ) -> dict[str, str]:
+        """Rename exactly one live item, changing nothing but its name.
+
+        The full item is fetched, only ``name`` is replaced, and the encoded
+        item is piped to ``bw edit item <id>`` over stdin (never argv).  The
+        name index is dropped before the post-edit sync so no later request
+        can resolve through the stale mapping.
+        """
+        deadline = self._clock.monotonic() + timeout_seconds
+        self._acquire_op_lock_until(deadline)
+        flock_fd: int | None = None
+        state: dict[str, str] = {}
+        try:
+            flock_fd = self._acquire_profile_flock(deadline=deadline)
+            try:
+                self._ensure_session_locked(deadline)
+                try:
+                    # ``bw edit`` rewrites the whole item.  Always sync first so
+                    # the edit can never overwrite a newer upstream change with
+                    # stale content.
+                    self._sync_locked(deadline)
+                    return self._rename_locked(
+                        deadline,
+                        name=name,
+                        new_name=new_name,
+                        match_username=match_username,
+                        item_id=item_id,
+                        state=state,
+                    )
+                except VaultLockedError:
+                    self._recover_once_locked(deadline)
+                    self._sync_locked(deadline)
+                    return self._rename_locked(
+                        deadline,
+                        name=name,
+                        new_name=new_name,
+                        match_username=match_username,
+                        item_id=item_id,
+                        state=state,
+                    )
+            finally:
+                self._invalidate_health_cache()
+                assert flock_fd is not None
+                self._release_profile_flock(flock_fd)
+        finally:
+            self._op_lock.release()
+
+    def _rename_locked(
+        self,
+        deadline: float,
+        *,
+        name: str,
+        new_name: str,
+        match_username: str | None,
+        item_id: str | None,
+        state: dict[str, str],
+    ) -> dict[str, str]:
+        summaries = self._list_summaries_locked(deadline)
+        attempted_id = state.get("attempted_id")
+        if attempted_id is not None and item_id is None:
+            # A previous attempt may have committed before its session
+            # dropped: the same item now carrying new_name is a done rename.
+            for summary in summaries:
+                if summary.item_id == attempted_id and summary.name == new_name:
+                    del summaries
+                    return {"item_id": attempted_id, "old_name": name, "new_name": new_name}
+        if item_id is None:
+            target = select_named_item(summaries, name=name, match_username=match_username)
+            target_id = target.item_id
+        else:
+            target_id = item_id
+        wanted = new_name.strip().casefold()
+        if any(
+            summary.item_id != target_id and summary.name.strip().casefold() == wanted
+            for summary in summaries
+        ):
+            del summaries
+            raise TargetNameExistsError("target_name_exists")
+        del summaries
+
+        item = self._get_item_by_id_locked(target_id, deadline)
+        if item.get("name") != name or item.get("deletedDate"):
+            self._release_item(item)
+            raise ItemNotFoundError(
+                "item_name_mismatch" if item_id is not None else "item_not_found"
+            )
+        item["name"] = new_name  # the only field this operation ever changes
+        state["attempted_id"] = target_id
+        try:
+            payload = json.dumps(
+                item, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+        finally:
+            self._release_item(item)
+        rc, encoded, _encode_stderr = self._run_bw(
+            ["encode"],
+            timeout=self._step_timeout(deadline, BW_LIST_TIMEOUT),
+            input_bytes=payload,
+        )
+        del payload
+        if rc != 0:
+            del encoded
+            raise VaultUnavailableError("encode_failed")
+        # A mutation is about to be attempted: the name->UUID index must not
+        # outlive it, whether the edit succeeds, fails, or the session drops.
+        self._index = None
+        rc, edit_stdout, edit_stderr = self._run_bw(
+            ["edit", "item", target_id, "--nointeraction"],
+            timeout=self._step_timeout(deadline, BW_EDIT_TIMEOUT),
+            session=self._session,
+            input_bytes=encoded.strip(),
+        )
+        del encoded
+        if rc != 0:
+            if _is_session_invalidated_output(edit_stderr, edit_stdout):
+                raise VaultLockedError("session_invalidated")
+            raise VaultUnavailableError("edit_operation_failed")
+        del edit_stdout
+        self._sync_locked(deadline)
+        return {"item_id": target_id, "old_name": name, "new_name": new_name}
+
+    def list_items(
+        self,
+        *,
+        arrival_monotonic: float,
+        timeout_seconds: float,
+        include_collections: bool = False,
+    ) -> VaultCatalog:
+        """Return value-free metadata for every live item (names, types, usernames, tags)."""
+        deadline = arrival_monotonic + timeout_seconds
+        self._acquire_op_lock_until(deadline)
+        flock_fd: int | None = None
+        try:
+            flock_fd = self._acquire_profile_flock(deadline=deadline)
+            try:
+                self._ensure_session_locked(deadline)
+                try:
+                    self._sync_for_read_locked(deadline, arrival_monotonic)
+                    return self._catalog_locked(deadline, include_collections)
+                except VaultLockedError:
+                    self._recover_once_locked(deadline)
+                    self._sync_locked(deadline)
+                    return self._catalog_locked(deadline, include_collections)
+            finally:
+                self._invalidate_health_cache()
+                assert flock_fd is not None
+                self._release_profile_flock(flock_fd)
+        finally:
+            self._op_lock.release()
+
+    def _catalog_locked(
+        self, deadline: float, include_collections: bool
+    ) -> VaultCatalog:
+        summaries = self._list_summaries_locked(deadline)
+        folder_names = self._list_names_locked(deadline, "folders")
+        collection_names = (
+            self._list_names_locked(deadline, "collections")
+            if include_collections
+            else {}
+        )
+        return VaultCatalog(
+            items=tuple(summaries),
+            folder_names=folder_names,
+            collection_names=collection_names,
+        )
+
+    def _list_names_locked(self, deadline: float, kind: str) -> dict[str, str]:
+        """Map id -> name for ``bw list folders``/``collections``."""
+        rc, stdout, stderr = self._run_bw(
+            ["list", kind, "--nointeraction"],
+            timeout=self._step_timeout(deadline, BW_LIST_TIMEOUT),
+            session=self._session,
+        )
+        if rc != 0:
+            if _is_session_invalidated_output(stderr, stdout):
+                raise VaultLockedError("session_invalidated")
+            raise VaultUnavailableError(f"list_{kind}_failed")
+        try:
+            raw = parse_bw_json(stdout, expected_start="[")
+        except Exception as exc:
+            raise VaultUnavailableError(f"list_{kind}_invalid_json") from exc
+        if not isinstance(raw, list):
+            raise VaultUnavailableError(f"list_{kind}_invalid_shape")
+        names: dict[str, str] = {}
+        for entry in raw:
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("id"), str)
+                and isinstance(entry.get("name"), str)
+            ):
+                names[entry["id"]] = entry["name"]
+        return names
 
     def start_background_sync(self) -> None:
         """Opt-in warmer: keep the last successful sync younger than fetch_sync_max_age_seconds.
@@ -1038,6 +1560,11 @@ class FakeVaultAdapter:
         self.sync_count: int = 0
         self.lock_count: int = 0
         self.logout_count: int = 0
+        # Optional folder/collection names for tag search tests (id -> name).
+        self.folders: dict[str, str] = {}
+        self.collections: dict[str, str] = {}
+        # (item_id, old_name, new_name) for every committed fake rename.
+        self.rename_calls: list[tuple[str, str, str]] = []
 
     def set_items(self, items: list[dict[str, Any]]) -> None:
         self._upstream_items = copy.deepcopy(items)
@@ -1166,6 +1693,8 @@ class FakeVaultAdapter:
         *,
         timeout: float,
         max_value_bytes: int,
+        match_username: str | None = None,
+        item_id: str | None = None,
     ) -> str:
         if self.lookup_delay_seconds > 0:
             if self.lookup_delay_seconds > timeout:
@@ -1175,19 +1704,24 @@ class FakeVaultAdapter:
         if self._session is None or self._session_invalidated:
             raise VaultLockedError("session_invalidated")
 
-        index = [(it["id"], it["name"]) for it in self._cached_items]
-        matches = [item_id for item_id, item_name in index if item_name == name]
-        if len(matches) == 0:
-            raise ItemNotFoundError("item_not_found")
-        if len(matches) > 1:
-            raise AmbiguousMatchError("ambiguous_item")
-
-        target_id = matches[0]
-        target_item = next(
-            (it for it in self._cached_items if it["id"] == target_id), None
-        )
-        if target_item is None:
-            raise ItemNotFoundError("item_deleted")
+        if item_id is not None:
+            target_item = next(
+                (it for it in self._cached_items if it["id"] == item_id), None
+            )
+            if target_item is None:
+                raise ItemNotFoundError("item_not_found")
+            if target_item.get("name") != name or target_item.get("deletedDate"):
+                raise ItemNotFoundError("item_name_mismatch")
+        else:
+            summaries = summarize_live_items(self._cached_items)
+            target = select_named_item(
+                summaries, name=name, match_username=match_username
+            )
+            target_item = next(
+                (it for it in self._cached_items if it["id"] == target.item_id), None
+            )
+            if target_item is None:
+                raise ItemNotFoundError("item_deleted")
         return extract_field_from_item(
             target_item,
             expected_name=name,
@@ -1299,6 +1833,8 @@ class FakeVaultAdapter:
         arrival_monotonic: float,
         timeout_seconds: float,
         max_value_bytes: int,
+        match_username: str | None = None,
+        item_id: str | None = None,
     ) -> str:
         # Preserve the caller's absolute request deadline across queue and
         # lock waits; do not restart the budget when the worker begins.
@@ -1334,6 +1870,8 @@ class FakeVaultAdapter:
                         selector,
                         timeout=remaining(),
                         max_value_bytes=max_value_bytes,
+                        match_username=match_username,
+                        item_id=item_id,
                     )
                 except VaultLockedError:
                     self._recover_once_locked(deadline)
@@ -1343,6 +1881,8 @@ class FakeVaultAdapter:
                         selector,
                         timeout=remaining(),
                         max_value_bytes=max_value_bytes,
+                        match_username=match_username,
+                        item_id=item_id,
                     )
             finally:
                 with self._health_sf_lock:
@@ -1350,6 +1890,140 @@ class FakeVaultAdapter:
                     self._health_cached_at = None
         finally:
             self._op_lock.release()
+
+    def _acquire_until(self, deadline: float) -> None:
+        initial_remaining = deadline - self._clock.monotonic()
+        if initial_remaining <= 0:
+            raise VaultUnavailableError("read_timeout")
+        wall_deadline = time.monotonic() + initial_remaining
+        while not self._op_lock.acquire(blocking=False):
+            if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
+                raise VaultUnavailableError("read_timeout")
+            time.sleep(min(LOCK_WAIT_SECONDS, max(0.0, wall_deadline - time.monotonic())))
+
+    def rename_item(
+        self,
+        *,
+        name: str,
+        new_name: str,
+        timeout_seconds: float,
+        match_username: str | None = None,
+        item_id: str | None = None,
+    ) -> dict[str, str]:
+        deadline = self._clock.monotonic() + timeout_seconds
+
+        def remaining() -> float:
+            rem = deadline - self._clock.monotonic()
+            if rem <= 0:
+                raise VaultUnavailableError("read_timeout")
+            return rem
+
+        self._acquire_until(deadline)
+        try:
+            try:
+                self._ensure_session_locked(deadline)
+                try:
+                    self._sync_locked(remaining())
+                    return self._rename_locked(
+                        name=name,
+                        new_name=new_name,
+                        match_username=match_username,
+                        item_id=item_id,
+                    )
+                except VaultLockedError:
+                    self._recover_once_locked(deadline)
+                    self._sync_locked(remaining())
+                    return self._rename_locked(
+                        name=name,
+                        new_name=new_name,
+                        match_username=match_username,
+                        item_id=item_id,
+                    )
+            finally:
+                with self._health_sf_lock:
+                    self._health_cached_result = None
+                    self._health_cached_at = None
+        finally:
+            self._op_lock.release()
+
+    def _rename_locked(
+        self,
+        *,
+        name: str,
+        new_name: str,
+        match_username: str | None,
+        item_id: str | None,
+    ) -> dict[str, str]:
+        summaries = summarize_live_items(self._cached_items)
+        if item_id is None:
+            target = select_named_item(
+                summaries, name=name, match_username=match_username
+            )
+            target_id = target.item_id
+        else:
+            target_id = item_id
+        wanted = new_name.strip().casefold()
+        if any(
+            summary.item_id != target_id and summary.name.strip().casefold() == wanted
+            for summary in summaries
+        ):
+            raise TargetNameExistsError("target_name_exists")
+        target_item = next(
+            (it for it in self._cached_items if it["id"] == target_id), None
+        )
+        if target_item is None:
+            raise ItemNotFoundError("item_not_found")
+        if target_item.get("name") != name or target_item.get("deletedDate"):
+            raise ItemNotFoundError(
+                "item_name_mismatch" if item_id is not None else "item_not_found"
+            )
+        # Only the name changes, in the synced view and upstream alike.
+        for store in (self._cached_items, self._upstream_items):
+            for entry in store:
+                if entry.get("id") == target_id:
+                    entry["name"] = new_name
+        self.rename_calls.append((target_id, name, new_name))
+        return {"item_id": target_id, "old_name": name, "new_name": new_name}
+
+    def list_items(
+        self,
+        *,
+        arrival_monotonic: float,
+        timeout_seconds: float,
+        include_collections: bool = False,
+    ) -> VaultCatalog:
+        deadline = arrival_monotonic + timeout_seconds
+
+        def remaining() -> float:
+            rem = deadline - self._clock.monotonic()
+            if rem <= 0:
+                raise VaultUnavailableError("read_timeout")
+            return rem
+
+        self._acquire_until(deadline)
+        try:
+            try:
+                self._ensure_session_locked(deadline)
+                try:
+                    self._sync_locked(remaining())
+                    return self._catalog_locked()
+                except VaultLockedError:
+                    self._recover_once_locked(deadline)
+                    self._sync_locked(remaining())
+                    return self._catalog_locked()
+            finally:
+                with self._health_sf_lock:
+                    self._health_cached_result = None
+                    self._health_cached_at = None
+        finally:
+            self._op_lock.release()
+
+    def _catalog_locked(self) -> VaultCatalog:
+        return VaultCatalog(
+            items=tuple(summarize_live_items(self._cached_items)),
+            folder_names=dict(self.folders),
+            collection_names=dict(self.collections),
+        )
 
     def lock_on_shutdown(self) -> None:
         with self._op_lock:

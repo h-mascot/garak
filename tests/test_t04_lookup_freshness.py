@@ -108,9 +108,14 @@ def test_t04_exact_match_special_names_custom_fields_newlines_and_limits(
         st, _, body = _fetch(harness, key, sel_req)
         assert st == 404 and body["error"]["code"] == "not_found"
 
-    # Duplicate items and duplicate custom fields -> 409 ambiguous (never select first!).
+    # Duplicate items -> structured 409 ambiguous_item (never select first!);
+    # duplicate custom fields within one item keep the historical 409 ambiguous.
     st, _, body = _fetch(harness, key, {"name": "dup/item"})
-    assert st == 409 and body["error"]["code"] == "ambiguous"
+    assert st == 409
+    assert body["error"] == "ambiguous_item"
+    assert body["truncated"] is False
+    assert [c["item_id"] for c in body["candidates"]] == ["u-dup-1", "u-dup-2"]
+    assert all(c["item_type"] == "login" and "password" not in c for c in body["candidates"])
 
     st, _, body = _fetch(
         harness,

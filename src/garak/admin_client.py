@@ -21,6 +21,7 @@ class AdminClientError(GarakError):
 
 MAX_ADMIN_REPLY_BYTES = 1_048_576
 ADMIN_REQUEST_DEADLINE_SECONDS = 5.0
+ADMIN_INVENTORY_DEADLINE_SECONDS = 110.0
 _BROKER_REQUEST_ID_RE = re.compile(r"req_[0-9a-f]{24}\Z")
 
 _ADMIN_ERROR_CODES = frozenset(
@@ -66,6 +67,7 @@ _ADMIN_ERROR_CODES = frozenset(
         "invalid_argument",
         "audit_unavailable",
         "state_unavailable",
+        "vault_unavailable",
         "response_too_large",
     }
 )
@@ -98,7 +100,12 @@ class AdminClient:
         self._socket_path = socket_path
         self._timeout = timeout
 
-    def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def request(
+        self,
+        payload: dict[str, Any],
+        *,
+        deadline_seconds: float = ADMIN_REQUEST_DEADLINE_SECONDS,
+    ) -> dict[str, Any]:
         try:
             validate_private_file(self._socket_path, allow_socket=True)
         except (SecurityPathError, OSError):
@@ -107,7 +114,7 @@ class AdminClient:
         raw = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode(
             "utf-8"
         )
-        deadline = time.monotonic() + min(self._timeout, ADMIN_REQUEST_DEADLINE_SECONDS)
+        deadline = time.monotonic() + min(self._timeout, deadline_seconds)
         sock: socket.socket | None = None
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -233,6 +240,13 @@ class AdminClient:
 
     def status(self) -> dict[str, Any]:
         return self.request({"action": "status"})
+
+    def inventory(self) -> dict[str, Any]:
+        """Unscoped, value-free vault inventory (names, types, duplicate groups)."""
+        return self.request(
+            {"action": "inventory"},
+            deadline_seconds=ADMIN_INVENTORY_DEADLINE_SECONDS,
+        )
 
     def alert_list(self, *, pending_only: bool = False) -> dict[str, Any]:
         return self.request({"action": "alert.list", "pending_only": pending_only})

@@ -481,8 +481,15 @@ class KeyStore:
             row = conn.execute("SELECT role FROM agent_roles WHERE agent_id = ?", (agent_id.strip().casefold(),)).fetchone()
             return row[0] if row else "read-only"
 
+    # Every vault mutation is listed here; anything else is denied for every role.
+    WRITE_ACTIONS = frozenset({"secret_create", "secret_rename"})
+
     def authorize_action(self, record: KeyRecord, action: str) -> bool:
-        return action == "secret_create" and self.get_agent_role(record.agent_id) == "read-write"
+        """Only a ``read-write`` agent may perform a write action."""
+        return (
+            action in self.WRITE_ACTIONS
+            and self.get_agent_role(record.agent_id) == "read-write"
+        )
 
     def list_roles(self) -> list[dict[str, str]]:
         with self._lock:

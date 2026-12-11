@@ -29,6 +29,15 @@ SOCKET_READ_TIMEOUT = 15.0
 _ALLOWED_HTTP_METHODS = frozenset(
     {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
 )
+# Every secret-bearing route is POST-only with a JSON body; the service method
+# name is resolved here so the transport never builds a path from input.
+_POST_ROUTES = {
+    "/v1/secrets/fetch": "handle_fetch",
+    "/v1/secrets/create": "handle_create",
+    "/v1/secrets/rename": "handle_rename",
+    "/v1/secrets/search": "handle_search",
+    "/v1/secrets/list": "handle_list",
+}
 
 
 def _new_transport_request_id() -> str:
@@ -418,7 +427,8 @@ class _GarakRequestHandler(BaseHTTPRequestHandler):
             self._send_http_response(resp)
             return
 
-        if path in {"/v1/secrets/fetch", "/v1/secrets/create"}:
+        handler_name = _POST_ROUTES.get(path)
+        if handler_name is not None:
             if method != "POST":
                 resp = service.handle_unknown_route(peer_ip, method_not_allowed=True)
                 self._send_http_response(resp)
@@ -450,7 +460,7 @@ class _GarakRequestHandler(BaseHTTPRequestHandler):
                 self.connection
             )
             try:
-                handler = service.handle_fetch if path.endswith("/fetch") else service.handle_create
+                handler = getattr(service, handler_name)
                 resp = handler(
                     peer_ip=peer_ip,
                     auth_header=self.headers.get("Authorization"),
