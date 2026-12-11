@@ -191,6 +191,10 @@ def parse_and_validate_fetch_body(
             if set(sel.keys()) != {"kind"}:
                 raise ValueError("extra_selector_properties")
             selector = FieldSelector(kind="password", name=None)
+        elif kind == "username":
+            if set(sel.keys()) != {"kind"}:
+                raise ValueError("extra_selector_properties")
+            selector = FieldSelector(kind="username", name=None)
         elif kind == "custom":
             if set(sel.keys()) != {"kind", "name"}:
                 raise ValueError("invalid_custom_selector")

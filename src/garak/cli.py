@@ -98,11 +98,17 @@ def _build_parser() -> argparse.ArgumentParser:
     # --- garak get ---
     p_get = sub.add_parser("get", help="Fetch a single secret field from Garak")
     p_get.add_argument("name", help="Exact case-sensitive Vaultwarden item name")
-    p_get.add_argument(
+    sel_group = p_get.add_mutually_exclusive_group()
+    sel_group.add_argument(
         "--field",
         dest="field_name",
         default=None,
         help="Optional exact custom field name (default: login password)",
+    )
+    sel_group.add_argument(
+        "--username",
+        action="store_true",
+        help="Fetch the built-in login username instead of the login password",
     )
     p_get.add_argument(
         "--check",
@@ -273,6 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_get_command(
             item_name=args.name,
             field_name=args.field_name,
+            username=args.username,
             check=args.check,
             timeout=args.timeout,
             receipt_fd=args.receipt_fd,

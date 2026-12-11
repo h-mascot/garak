@@ -95,6 +95,7 @@ def fetch_secret(
     api_key: str,
     item_name: str,
     field_name: str | None = None,
+    username: bool = False,
     check: bool = False,
     timeout: float = DEFAULT_CLIENT_TIMEOUT_SECONDS,
 ) -> ClientResult:
@@ -123,8 +124,17 @@ def fetch_secret(
             label="invalid_broker_url",
         )
 
+    if username and field_name is not None:
+        return ClientResult(
+            exit_code=EXIT_USAGE_OR_UNSAFE,
+            http_status=None,
+            request_id=None,
+            label="conflicting_selector",
+        )
     payload: dict[str, Any] = {"name": item_name}
-    if field_name is not None:
+    if username:
+        payload["selector"] = {"kind": "username"}
+    elif field_name is not None:
         payload["selector"] = {"kind": "custom", "name": field_name}
     if check:
         payload["check"] = True
@@ -288,6 +298,7 @@ def run_get_command(
     *,
     item_name: str,
     field_name: str | None = None,
+    username: bool = False,
     check: bool = False,
     timeout: float = DEFAULT_CLIENT_TIMEOUT_SECONDS,
     receipt_fd: int | None = None,
@@ -319,6 +330,7 @@ def run_get_command(
         api_key=api_key,
         item_name=item_name,
         field_name=field_name,
+        username=username,
         check=check,
         timeout=timeout,
     )

@@ -61,7 +61,7 @@ LOCK_WAIT_SECONDS = 0.01
 
 @dataclass(frozen=True)
 class FieldSelector:
-    kind: Literal["password", "custom"]
+    kind: Literal["password", "username", "custom"]
     name: str | None = None
 
 
@@ -147,6 +147,15 @@ def extract_field_from_item(
         if not isinstance(login, dict):
             raise ItemNotFoundError("field_not_found")
         value = login.get("password")
+        if not isinstance(value, str) or len(value) == 0:
+            raise ItemNotFoundError("field_not_found")
+    elif selector.kind == "username":
+        if item.get("type") != BW_ITEM_LOGIN:
+            raise ItemNotFoundError("unsupported_item_type")
+        login = item.get("login")
+        if not isinstance(login, dict):
+            raise ItemNotFoundError("field_not_found")
+        value = login.get("username")
         if not isinstance(value, str) or len(value) == 0:
             raise ItemNotFoundError("field_not_found")
     elif selector.kind == "custom":
