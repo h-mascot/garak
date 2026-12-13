@@ -25,6 +25,7 @@ from garak.errors import (
     UnsupportedValueError,
     VaultError,
     VaultLockedError,
+    VaultLowDiskError,
     VaultMalformedResponseError,
     VaultUnauthenticatedError,
     VaultUnavailableError,
@@ -884,10 +885,14 @@ class BitwardenCLIAdapter:
             self._check_status_locked(deadline)
             self._unlock_locked(deadline)
             self._unlock_recovery_count += 1
-        except VaultError:
+        except VaultError as exc:
             self._recovery_backoff_until = (
                 self._clock.monotonic() + self._config.recovery_backoff_seconds
             )
+            # Name the failure now: during the backoff health and fetches
+            # report this state, and a refusal raised before the CLI ran (the
+            # disk floor) would otherwise leave the previous state in place.
+            self._last_health_state = exc.health_state
             raise
 
     def _index_usable(self) -> bool:
@@ -1508,6 +1513,9 @@ class BitwardenCLIAdapter:
 
         Never unlocks by itself (no master use): it only syncs an already-unlocked session.
         A failed sync clears _sync_ok, so the next fetch syncs itself and fails closed.
+        A sync refused by the disk floor is the exception: nothing ran and nothing
+        failed, so the last successful sync keeps serving reads until
+        fetch_sync_max_age_seconds expires on its own.
         """
         interval = self._config.background_sync_interval_seconds
         if interval <= 0 or self._bg_thread is not None:
@@ -1515,32 +1523,48 @@ class BitwardenCLIAdapter:
 
         def loop() -> None:
             while not self._bg_stop.wait(interval):
-                if not self._op_lock.acquire(timeout=1.0):
-                    continue  # a fetch is running; it syncs if it needs to
-                try:
-                    if self._session is None:
-                        continue
-                    last = self._last_sync_completed_at
-                    if last is not None and (self._clock.monotonic() - last) < interval * 0.5:
-                        continue
-                    try:
-                        flock_fd = self._acquire_profile_flock(blocking=False)
-                    except BlockingIOError:
-                        continue
-                    try:
-                        self._sync_locked(self._clock.monotonic() + BW_SYNC_TIMEOUT)
-                        self.background_sync_count += 1
-                    except Exception:
-                        self._sync_ok = False
-                        self.background_sync_failures += 1
-                    finally:
-                        self._invalidate_health_cache()
-                        self._release_profile_flock(flock_fd)
-                finally:
-                    self._op_lock.release()
+                self._background_sync_once()
 
         self._bg_thread = threading.Thread(target=loop, name="garak-bg-sync", daemon=True)
         self._bg_thread.start()
+
+    def _background_sync_once(self) -> None:
+        """One warmer pass: sync the unlocked session when its last sync is aging.
+
+        Skipped without a word when a fetch holds the lock, no session is
+        unlocked, the last sync is still young, or another holder has the
+        profile lock.  A sync refused by the disk floor is counted as a
+        failure and named in the health state but leaves ``_sync_ok`` alone:
+        nothing ran, so the last successful sync keeps serving reads that need
+        no sync until ``fetch_sync_max_age_seconds`` expires on its own.
+        """
+        interval = self._config.background_sync_interval_seconds
+        if not self._op_lock.acquire(timeout=1.0):
+            return  # a fetch is running; it syncs if it needs to
+        try:
+            if self._session is None:
+                return
+            last = self._last_sync_completed_at
+            if last is not None and (self._clock.monotonic() - last) < interval * 0.5:
+                return
+            try:
+                flock_fd = self._acquire_profile_flock(blocking=False)
+            except BlockingIOError:
+                return
+            try:
+                self._sync_locked(self._clock.monotonic() + BW_SYNC_TIMEOUT)
+                self.background_sync_count += 1
+            except VaultLowDiskError as exc:
+                self._last_health_state = exc.health_state
+                self.background_sync_failures += 1
+            except Exception:
+                self._sync_ok = False
+                self.background_sync_failures += 1
+            finally:
+                self._invalidate_health_cache()
+                self._release_profile_flock(flock_fd)
+        finally:
+            self._op_lock.release()
 
     def lock_on_shutdown(self) -> None:
         """Orderly stop: lock the private profile and discard BW_SESSION (never logout)."""

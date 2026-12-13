@@ -203,6 +203,9 @@ def ample_free_disk(monkeypatch: pytest.MonkeyPatch):
 
     The floor guards ``bw`` commands that rewrite the Bitwarden profile; every
     adapter test runs with a nominal 1 TiB free unless a test lowers it.
+    The real probe (the walk-up to an existing directory and its fail-closed
+    cases) is exercised by the tests that restore it from
+    ``tests.test_bw_profile_guard.REAL_FREE_DISK_BYTES``.
     """
     monkeypatch.setattr(bw_profile, "free_disk_bytes", lambda path: 1 << 40)
 

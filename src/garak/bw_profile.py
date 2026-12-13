@@ -18,6 +18,15 @@ the profile lock, so no two checks or copies race each other:
 
 Nothing here logs, returns, or retains file contents beyond the moment they
 are copied; audit events carry reason codes and byte counts only.
+
+Two on-disk layouts of ``data.json`` are understood.  Every CLI with
+``stateVersion`` 60 or later (2025.12+) keeps the known accounts under
+``global_account_accounts`` and ``global_account_activeAccountId`` and the
+credentials and environment under per-account flat keys such as
+``user_<userId>_token_accessToken`` and ``user_<userId>_environment_environment``.
+Older files keep ``authenticatedAccounts`` with one record per user id and the
+environment under ``global.environment``.  A file is a valid profile when
+either layout proves a logged-in account; see :func:`validate_profile_document`.
 """
 
 from __future__ import annotations
@@ -58,6 +67,25 @@ RESTORE_SETTLE_SECONDS = 0.5
 _WALK_MAX_DEPTH = 5
 _WALK_NODE_BUDGET = 256
 _MAX_URL_CHARS = 2048
+_MAX_PARENT_WALK = 256
+
+# Flat state-provider keys of the stateVersion >= 60 layout.  The CLI builds
+# them as ``global_<state>_<key>`` and ``user_<userId>_<state>_<key>``.
+STATE_KEY_ACCOUNTS = "global_account_accounts"
+STATE_KEY_ACTIVE_ACCOUNT = "global_account_activeAccountId"
+STATE_KEY_ENVIRONMENT = "global_environment_environment"
+ACCOUNT_STATE = "account"
+TOKEN_STATE = "token"
+ENVIRONMENT_STATE = "environment"
+# A cloud region resolves to its API host whatever ``urls`` says: the CLI
+# stores ``urls: null`` (or an all-null record) for a cloud account and
+# derives every URL from the region at run time.
+CLOUD_REGION_API_URLS = {"US": "https://api.bitwarden.com", "EU": "https://api.bitwarden.eu"}
+
+
+def user_state_key(user_id: str, state: str, key: str) -> str:
+    """The CLI's per-account state-provider key, ``user_<userId>_<state>_<key>``."""
+    return f"user_{user_id}_{state}_{key}"
 
 
 # --------------------------------------------------------------------------- #
@@ -66,8 +94,27 @@ _MAX_URL_CHARS = 2048
 
 
 def free_disk_bytes(path: Path) -> int:
-    """Bytes available to the current user on the filesystem holding ``path``."""
-    return int(shutil.disk_usage(path).free)
+    """Bytes available to the current user on the filesystem holding ``path``.
+
+    ``path`` need not exist yet (a fresh install has no ``bw-profile/``): the
+    nearest existing ancestor is measured instead.  Fails closed with
+    ``OSError`` when that ancestor is not a directory or is a symlink, when it
+    cannot be inspected, or when no ancestor exists at all.
+    """
+    candidate = Path(path)
+    for _ in range(_MAX_PARENT_WALK):
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            parent = candidate.parent
+            if parent == candidate:
+                break
+            candidate = parent
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise OSError("not a directory")
+        return int(shutil.disk_usage(candidate).free)
+    raise OSError("no existing directory")
 
 
 # --------------------------------------------------------------------------- #
@@ -140,33 +187,91 @@ def _expected_origin(url: str | None) -> tuple[str, str, int] | None:
     return _url_origin(url) if url else None
 
 
-def _server_state(environment: Any, expected: tuple[str, str, int] | None) -> str | None:
-    """Compare every URL under ``global.environment`` with the configured origin.
+_CLOUD_REGION_ORIGINS = {
+    region: _url_origin(url) for region, url in CLOUD_REGION_API_URLS.items()
+}
 
-    Returns ``None`` when the environment carries no URL at all (nothing to
-    compare), otherwise ``"ok"`` or ``"wrong_server"``.  Origins are compared
-    rather than exact strings because the CLI stores several path-suffixed
-    URLs (``/api``, ``/identity``, ``/icons``) for the configured server.
-    """
+
+def _named_origins(*blocks: Any) -> set[tuple[str, str, int]]:
+    """Every http(s) origin stored under the given URL blocks (bounded walk)."""
     origins: set[tuple[str, str, int]] = set()
     budget = [_WALK_NODE_BUDGET]
-    for text in _walk_strings(environment, max_depth=_WALK_MAX_DEPTH, budget=budget):
-        origin = _url_origin(text)
-        if origin is not None:
-            origins.add(origin)
-    if not origins or expected is None:
+    for block in blocks:
+        for text in _walk_strings(block, max_depth=_WALK_MAX_DEPTH, budget=budget):
+            origin = _url_origin(text)
+            if origin is not None:
+                origins.add(origin)
+    return origins
+
+
+def _server_state(environment: Any, expected: tuple[str, str, int] | None) -> str | None:
+    """Compare the active environment's server with the configured origin.
+
+    Returns ``None`` when no server is configured (nothing to compare),
+    otherwise ``"ok"`` or ``"wrong_server"``.  The region decides first: ``US``
+    and ``EU`` resolve to their cloud API origin even when ``urls`` is empty or
+    all null, and any URLs stored beside such a region are stale leftovers
+    that are ignored.  A self-hosted (or unnamed) region must name the
+    configured origin among its own URLs.  No environment at all, or one
+    without a usable URL, is not a match: the check fails closed.  Origins are
+    compared rather than exact strings because the CLI stores several
+    path-suffixed URLs (``/api``, ``/identity``, ``/icons``) for one server.
+    """
+    if expected is None:
         return None
+    if not isinstance(environment, dict):
+        return "wrong_server"
+    region = environment.get("region")
+    if isinstance(region, str):
+        cloud = _CLOUD_REGION_ORIGINS.get(region.strip().upper())
+        if cloud is not None:
+            return "ok" if cloud == expected else "wrong_server"
+    origins = _named_origins(environment.get("urls"), environment.get("selfHosted"))
+    if not origins:
+        return "wrong_server"
     return "ok" if expected in origins else "wrong_server"
 
 
-def _is_profile_for(profile: Any, user_id: str) -> bool:
-    """Whether ``profile`` is a profile object naming this account and an email."""
+def _decides_environment(block: Any) -> bool:
+    return isinstance(block, dict) and bool(block)
+
+
+def _active_environment(document: dict[str, Any], user_id: str | None) -> Any:
+    """The environment block that governs the active account, most specific first.
+
+    A per-account block (``user_<userId>_environment_environment``) wins over
+    the global one (``global_environment_environment``), which in turn wins
+    over the legacy ``global.environment``.
+    """
+    if user_id is not None:
+        own = document.get(user_state_key(user_id, ENVIRONMENT_STATE, "environment"))
+        if _decides_environment(own):
+            return own
+    global_block = document.get(STATE_KEY_ENVIRONMENT)
+    if _decides_environment(global_block):
+        return global_block
+    global_state = document.get("global")
+    return global_state.get("environment") if isinstance(global_state, dict) else None
+
+
+def _non_empty(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_profile_for(profile: Any, user_id: str, *, require_owner: bool = False) -> bool:
+    """Whether ``profile`` is a profile object with an email and a compatible owner.
+
+    ``userId`` may be absent where the record's own key already names the
+    account; a search that falls back to a nested location must see it, and it
+    must equal ``user_id``.  A different ``userId`` is never accepted.
+    """
     if not isinstance(profile, dict):
         return False
-    email = profile.get("email")
-    if not isinstance(email, str) or not email.strip():
+    if not _non_empty(profile.get("email")):
         return False
     owner = profile.get("userId")
+    if require_owner:
+        return isinstance(owner, str) and owner == user_id
     return owner is None or (isinstance(owner, str) and owner == user_id)
 
 
@@ -192,7 +297,7 @@ def _account_profile(record: Any, user_id: str) -> dict[str, Any] | None:
         for child in value.values():
             if not isinstance(child, dict):
                 continue
-            if _is_profile_for(child, user_id):
+            if _is_profile_for(child, user_id, require_owner=True):
                 return child
             found = search(child, depth - 1)
             if found is not None:
@@ -200,6 +305,64 @@ def _account_profile(record: Any, user_id: str) -> dict[str, Any] | None:
         return None
 
     return search(record, 3)
+
+
+def _has_token(document: dict[str, Any], user_id: str) -> bool:
+    """Whether a credential is stored for ``user_id`` in the flat-key layout."""
+    for key in ("accessToken", "refreshToken"):
+        if _non_empty(document.get(user_state_key(user_id, TOKEN_STATE, key))):
+            return True
+    return False
+
+
+def _flat_key_accounts(document: dict[str, Any]) -> tuple[list[tuple[str, str]], str | None]:
+    """Accounts proven logged in by the stateVersion >= 60 flat-key layout.
+
+    Returns ``([(user_id, email), ...], None)``.  An account is named by a
+    non-empty ``global_account_activeAccountId`` or by a
+    ``global_account_accounts`` entry with a non-empty email (the CLI's
+    ``AccountService.clean()`` leaves a logged-out account in place with an
+    empty email, so an entry alone proves nothing), and is proven by a
+    non-empty access or refresh token under ``user_<userId>_token_*``.
+
+    ``([], reason)`` comes back when the layout is present but proves nothing:
+    ``account_invalid`` for a malformed record or a proven account without a
+    usable email, ``unauthenticated`` when the named accounts hold no token.
+    ``([], None)`` means the layout is absent altogether and the legacy
+    ``authenticatedAccounts`` layout decides.
+    """
+    accounts = document.get(STATE_KEY_ACCOUNTS)
+    active = document.get(STATE_KEY_ACTIVE_ACCOUNT)
+    if accounts is None and active is None:
+        return [], None
+    if accounts is not None and not isinstance(accounts, dict):
+        return [], "account_invalid"
+    if active is not None and not isinstance(active, str):
+        return [], "account_invalid"
+    records = accounts if isinstance(accounts, dict) else {}
+    named: list[str] = [active] if _non_empty(active) else []
+    for user_id, info in records.items():
+        if (
+            isinstance(user_id, str)
+            and user_id
+            and isinstance(info, dict)
+            and _non_empty(info.get("email"))
+            and user_id not in named
+        ):
+            named.append(user_id)
+    proven: list[tuple[str, str]] = []
+    for user_id in named:
+        record = records.get(user_id)
+        if isinstance(record, dict) and isinstance(record.get("email"), str) and not record["email"].strip():
+            continue  # a logged-out account: cleaned in place, its tokens are leftovers
+        if not _has_token(document, user_id):
+            continue
+        if not (isinstance(record, dict) and _non_empty(record.get("email"))):
+            return [], "account_invalid"
+        proven.append((user_id, record["email"].strip()))
+    if not proven:
+        return [], "unauthenticated"
+    return proven, None
 
 
 def validate_profile_document(
@@ -210,33 +373,44 @@ def validate_profile_document(
 ) -> str:
     """Return ``"ok"`` or a value-free reason code for one parsed ``data.json``.
 
-    An authenticated Bitwarden CLI profile registers its accounts under
-    ``authenticatedAccounts`` and stores each account's record under its own
-    user id, holding a profile with the account email.  A blank default (the
-    file the CLI writes for a new or logged-out profile, including the one it
-    reinitialises after finding corrupt JSON) has neither, so it is never
-    mistaken for a usable backup.  When a server URL or account is configured,
-    a profile pointing elsewhere is rejected as well.
+    An authenticated Bitwarden CLI profile names its logged-in accounts with
+    a stored credential.  In the stateVersion >= 60 layout that is a
+    non-empty ``global_account_activeAccountId`` (or a
+    ``global_account_accounts`` entry with a non-empty email) plus a token
+    under ``user_<userId>_token_accessToken`` or ``..._refreshToken``; in the
+    legacy layout a non-empty ``authenticatedAccounts`` list whose ids each
+    have a record holding a profile with the account email.  A blank default
+    (the file the CLI writes for a new or logged-out profile, including the
+    one it reinitialises after finding corrupt JSON) proves no account in
+    either layout, so it is never mistaken for a usable backup.  When a server
+    URL or account is configured, a profile pointing elsewhere is rejected as
+    well; the server check reads the active account's environment and fails
+    closed when it does not name the configured origin.
     """
     if not isinstance(document, dict) or not document:
         return "invalid_json"
+    flat_emails, flat_reason = _flat_key_accounts(document)
+    if flat_reason == "account_invalid":
+        return "account_invalid"
     accounts = document.get("authenticatedAccounts")
-    if (
-        not isinstance(accounts, list)
-        or not accounts
-        or not all(isinstance(account, str) and account for account in accounts)
-    ):
+    legacy_named = (
+        isinstance(accounts, list)
+        and bool(accounts)
+        and all(isinstance(account, str) and account for account in accounts)
+    )
+    if not legacy_named and not flat_emails:
         return "unauthenticated"
-    emails: list[str] = []
-    for user_id in accounts:
-        profile = _account_profile(document.get(user_id), user_id)
-        if profile is not None:
-            emails.append(str(profile["email"]))
+    emails: list[str] = [email for _user_id, email in flat_emails]
+    if legacy_named:
+        for user_id in accounts:
+            profile = _account_profile(document.get(user_id), user_id)
+            if profile is not None:
+                emails.append(str(profile["email"]))
     if not emails:
         return "account_invalid"
     if expected_server_url is not None:
-        global_state = document.get("global")
-        environment = global_state.get("environment") if isinstance(global_state, dict) else None
+        active_user_id = flat_emails[0][0] if flat_emails else None
+        environment = _active_environment(document, active_user_id)
         if _server_state(environment, _expected_origin(expected_server_url)) == "wrong_server":
             return "wrong_server"
     if expected_account is not None:
@@ -352,6 +526,18 @@ def _unlink_quietly(path: Path) -> None:
         pass
 
 
+def _close_quietly(fd: int) -> None:
+    try:
+        os.close(fd)
+    except BaseException:
+        pass
+
+
+def _writable_destination(st: os.stat_result) -> bool:
+    """Whether an existing destination may be replaced: a regular file owned by the euid."""
+    return stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+
+
 def _fsync_directory(directory: Path) -> None:
     """Make a completed rename durable; the failure is typed once the file is in place."""
     try:
@@ -378,12 +564,26 @@ def atomic_write_0600(path: Path, data: bytes, *, root: Path) -> None:
     ``fsync``), except that the destination may be a Bitwarden CLI-owned file
     whose mode is not trusted: the replacement is always a freshly created
     0600 file, which also repairs a permissive mode.  The parent directory
-    must be a private 0700 directory owned by the effective UID, and a symlink
-    at the destination is never written through.
+    must be a private 0700 directory owned by the effective UID; a symlink at
+    the destination is never written through, and an existing destination must
+    be a regular file owned by the effective UID (a missing one is fine).  Any
+    failure, before or after the rename, removes the temp file so no
+    secret-bearing ``.tmp`` file is ever left behind.
     """
     validate_private_dir(path.parent, root=root)
     if path.is_symlink():
         raise SecurityPathError("path", "symlink")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        raise SecurityPathError("path", "unavailable") from exc
+    if st is not None:
+        if not stat.S_ISREG(st.st_mode):
+            raise SecurityPathError("path", "not_regular")
+        if st.st_uid != os.geteuid():
+            raise SecurityPathError("path", "wrong_owner")
     tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
@@ -394,14 +594,25 @@ def atomic_write_0600(path: Path, data: bytes, *, root: Path) -> None:
         view = memoryview(data)
         written = 0
         while written < len(view):
-            written += os.write(fd, view[written:])
+            count = os.write(fd, view[written:])
+            if count <= 0:
+                raise OSError("short_write")
+            written += count
         os.fsync(fd)
     except BaseException:
-        os.close(fd)
+        _close_quietly(fd)
         _unlink_quietly(tmp_path)
         raise
-    os.close(fd)
-    os.replace(tmp_path, path)
+    try:
+        os.close(fd)
+    except BaseException:
+        _unlink_quietly(tmp_path)
+        raise
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        _unlink_quietly(tmp_path)
+        raise
     _fsync_directory(path.parent)
 
 
@@ -453,6 +664,10 @@ class ProfileGuard:
         # so an unchanged file is never re-read or re-parsed.
         self._cache: _CacheEntry | None = None
         self._lkg_digest: bytes | None = None
+        # The backup file we last wrote or validated, by the same signature, so
+        # an in-place rewrite (truncation, a blank default written over it) is
+        # noticed even though owner, mode, and inode are unchanged.
+        self._lkg_signature: tuple[int, int, int, int, int] | None = None
         self._lkg_known = False
         self._startup_done = False
         # Whether data.json was a valid profile when the current bw command
@@ -489,8 +704,11 @@ class ProfileGuard:
 
     def startup(self) -> None:
         """Validate the on-disk profile once and restore it from the backup if damaged."""
+        valid = self._protect("startup").valid
+        self._valid_before = valid
+        # Only a completed pass counts: a pass that raised is repeated by the
+        # first command instead of being skipped as already done.
         self._startup_done = True
-        self._valid_before = self._protect("startup").valid
 
     def before_bw(self, command: str) -> None:
         """Run before ``bw <command>`` starts; raises ``VaultLowDiskError`` below the floor.
@@ -498,7 +716,9 @@ class ProfileGuard:
         The first call in a process is the startup check (labelled as such in
         its events); later calls protect this command.  A damaged profile is
         repaired before the free-space floor is consulted, so refusing a
-        write never leaves a repair undone.
+        write never leaves a repair undone.  A file damaged moments ago may be
+        an operator's manual ``bw`` mid-write, so it is given the settle
+        window before it is treated as damaged.
         """
         if self._startup_done:
             self._valid_before = self._protect(command).valid
@@ -513,9 +733,11 @@ class ProfileGuard:
         Returns True when the command must not be trusted because bw damaged
         data.json: the file was restored from the backup, or it was valid when
         the command started and is not any more (no backup to restore from).
-        A profile that was already unusable keeps the CLI's own answer.
+        A profile that was already unusable keeps the CLI's own answer.  The
+        writer that just exited is garakd's own child, so a freshly modified
+        damaged file is repaired at once rather than after the settle window.
         """
-        outcome = self._protect(command)
+        outcome = self._protect(command, settle=False)
         return outcome.restored or (self._valid_before and not outcome.valid)
 
     # -- metrics -------------------------------------------------------------- #
@@ -612,12 +834,13 @@ class ProfileGuard:
 
     def _inspect_lkg(self) -> _Snapshot:
         """Read and validate the backup; it must be a 0600 file owned by the euid."""
+        self._lkg_signature = None
         result = _read_private_regular_file(
             self._lkg_path, limit=MAX_PROFILE_BYTES, exact_mode=0o600
         )
         if isinstance(result, str):
             return _Snapshot(ProfileVerdict(result), None, None)
-        raw, _st = result
+        raw, st = result
         reason = validate_profile_bytes(
             raw,
             expected_server_url=self._expected_server_url,
@@ -625,13 +848,14 @@ class ProfileGuard:
         )
         if reason != "ok":
             return _Snapshot(ProfileVerdict(reason, len(raw)), None, None)
+        self._lkg_signature = _signature(st)
         return _Snapshot(ProfileVerdict("ok", len(raw)), hashlib.sha256(raw).digest(), raw)
 
-    def _protect(self, command: str) -> _Outcome:
+    def _protect(self, command: str, *, settle: bool = True) -> _Outcome:
         """Keep the backup current, or restore data.json from it."""
         snapshot = self._inspect_data()
         if not snapshot.verdict.valid:
-            return self._restore(command, snapshot.verdict.reason)
+            return self._restore(command, snapshot.verdict.reason, settle=settle)
         self._keep_backup_current(command, snapshot)
         return _Outcome(valid=True, restored=False)
 
@@ -663,13 +887,25 @@ class ProfileGuard:
         return False
 
     def _lkg_present(self) -> bool:
-        """Cheap check that the backup we remember is still a 0600 regular file."""
+        """Cheap check that the backup is still the 0600 regular file we wrote or validated.
+
+        Owner, mode, and the (dev, ino, size, mtime, ctime) signature must all
+        match what was last written or inspected, so a file rewritten in place
+        (truncated, or overwritten with a blank default) is not mistaken for
+        the backup merely because its inode and mode survived.
+        """
         try:
             st = os.lstat(self._lkg_path)
         except OSError:
             self._lkg_known = False
             return False
-        if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600:
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or stat.S_IMODE(st.st_mode) != 0o600
+            or st.st_uid != os.geteuid()
+            or self._lkg_signature is None
+            or _signature(st) != self._lkg_signature
+        ):
             self._lkg_known = False
             return False
         return True
@@ -678,8 +914,10 @@ class ProfileGuard:
         assert snapshot.data is not None and snapshot.digest is not None
         try:
             atomic_write_0600(self._lkg_path, snapshot.data, root=self._root)
+            self._lkg_signature = _signature(os.lstat(self._lkg_path))
         except Exception:
             self._lkg_digest = None
+            self._lkg_signature = None
             self._lkg_known = False
             self._emit(
                 "lkg_save_failed",
@@ -698,27 +936,33 @@ class ProfileGuard:
             self._emit("lkg_saved", command=command, size_bytes=len(snapshot.data))
 
     def _freshly_modified(self) -> bool:
+        """Whether data.json was modified moments ago (and not merely stamped in the future)."""
         try:
             st = os.lstat(self._data_path)
         except OSError:
             return False
-        return (time.time() - st.st_mtime) < FRESH_MODIFICATION_SECONDS
+        age = time.time() - st.st_mtime
+        return 0 <= age < FRESH_MODIFICATION_SECONDS
 
-    def _restore(self, command: str, reason: str) -> _Outcome:
+    def _refuse_unsafe(self, command: str) -> _Outcome:
+        """Never write over a data.json that is not a regular file of ours."""
+        if not self._no_backup_reported:
+            self._no_backup_reported = True
+            self._emit(
+                "lkg_restore_failed",
+                result="error",
+                command=command,
+                profile_state="unsafe",
+                backup_state="not_consulted",
+            )
+        return _Outcome(valid=False, restored=False)
+
+    def _restore(self, command: str, reason: str, *, settle: bool) -> _Outcome:
         if reason == "unsafe":
             # Not a regular owner-owned file (symlink, device, foreign owner):
             # never write over whatever an operator put there.
-            if not self._no_backup_reported:
-                self._no_backup_reported = True
-                self._emit(
-                    "lkg_restore_failed",
-                    result="error",
-                    command=command,
-                    profile_state=reason,
-                    backup_state="not_consulted",
-                )
-            return _Outcome(valid=False, restored=False)
-        if reason != "missing" and self.settle_seconds > 0 and self._freshly_modified():
+            return self._refuse_unsafe(command)
+        if reason != "missing" and settle and self.settle_seconds > 0 and self._freshly_modified():
             # Another writer may be mid-write; give it a moment before
             # treating the file as damaged.
             time.sleep(self.settle_seconds)
@@ -727,6 +971,9 @@ class ProfileGuard:
                 self._keep_backup_current(command, snapshot)
                 return _Outcome(valid=True, restored=False)
             reason = snapshot.verdict.reason
+            if reason == "unsafe":
+                # Swapped for a symlink, device, or foreign file while we waited.
+                return self._refuse_unsafe(command)
         backup = self._inspect_lkg()
         if not backup.verdict.valid or backup.data is None or backup.digest is None:
             if reason != "missing" and not self._no_backup_reported:
@@ -753,7 +1000,7 @@ class ProfileGuard:
             return _Outcome(valid=False, restored=False)
         self._cache = None
         try:
-            st = os.stat(self._data_path)
+            st = os.lstat(self._data_path)
         except OSError:
             pass
         else:
@@ -775,14 +1022,19 @@ class ProfileGuard:
 
 
 __all__ = [
+    "CLOUD_REGION_API_URLS",
     "LKG_FILE_NAME",
     "MAX_PROFILE_BYTES",
     "PROFILE_FILE_NAME",
     "READ_ONLY_COMMANDS",
+    "STATE_KEY_ACCOUNTS",
+    "STATE_KEY_ACTIVE_ACCOUNT",
+    "STATE_KEY_ENVIRONMENT",
     "ProfileGuard",
     "ProfileVerdict",
     "atomic_write_0600",
     "free_disk_bytes",
+    "user_state_key",
     "validate_profile_bytes",
     "validate_profile_document",
     "validate_profile_file",

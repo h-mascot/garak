@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_bw_profile_guard import authenticated_profile, blank_default
+from tests.bw_state_fixtures import BW_STATE_VERSION, bw_authenticated, bw_blank_default, bw_logged_out
+from tests.test_bw_profile_guard import USER_ID, authenticated_profile, blank_default
 from tests.test_install_doctor import (
     _check_rows,
     _chmod,
@@ -137,3 +138,48 @@ def test_backup_check_is_skipped_when_the_profile_directory_is_unavailable(tmp_p
     assert rows["bw-profile_dir"]["status"] == "fail"
     assert rows["vault_profile_backup"]["status"] == "warn"
     assert "skipped because the Bitwarden profile directory is unavailable" in rows["vault_profile_backup"]["detail"]
+
+
+# --------------------------------------------------------------------------- #
+# The installed CLI's own layout (stateVersion 74, flat keys)
+# --------------------------------------------------------------------------- #
+
+
+def test_backup_in_the_installed_clis_state_version_74_layout_is_ok(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    config, home, profile, _log = _prepare_doctor_fixture(tmp_path, status="locked")
+    backup = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER)
+    assert backup["stateVersion"] == BW_STATE_VERSION and "authenticatedAccounts" not in backup
+    _write_backup(profile, backup)
+    before = _tree_snapshot(home)
+
+    rc, out, err = _invoke(["doctor", "--home", str(home), "--config", str(config), "--json"], capsys)
+
+    assert rc == 0, err
+    rows = _check_rows(_doctor_json(out))
+    assert rows["vault_profile"] == {"name": "vault_profile", "status": "ok", "detail": "Bitwarden profile is authenticated and locked"}
+    assert rows["vault_profile_backup"] == {"name": "vault_profile_backup", "status": "ok", "detail": "Bitwarden profile backup is present and authenticated"}
+    assert _tree_snapshot(home) == before  # read-only: the flat-key backup was not rewritten either
+
+
+@pytest.mark.parametrize(
+    ("payload", "detail"),
+    [
+        (bw_blank_default(), "holds an unauthenticated profile"),
+        (bw_logged_out(USER_ID, server=SERVER), "holds an unauthenticated profile"),
+        (bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=None, region="EU"), "points at the wrong server"),
+        (bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=None, region="US", cloud_urls={"base": SERVER}), "points at the wrong server"),
+        (bw_authenticated(user_id=USER_ID, email="other@example.invalid", server=SERVER), "has the wrong account"),
+    ],
+)
+def test_unusable_state_version_74_backup_warns_but_does_not_fail_doctor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], payload, detail: str
+):
+    config, home, profile, _log = _prepare_doctor_fixture(tmp_path, status="locked")
+    _write_backup(profile, payload)
+
+    rc, out, err = _invoke(["doctor", "--home", str(home), "--config", str(config), "--json"], capsys)
+
+    assert rc == 0, err
+    row = _check_rows(_doctor_json(out))["vault_profile_backup"]
+    assert row["status"] == "warn"
+    assert detail in row["detail"]

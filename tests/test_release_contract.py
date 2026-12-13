@@ -63,9 +63,23 @@ def test_release_docs_describe_v123_profile_protection() -> None:
         "`bw-profile/data.json.lkg`: write to a temp file, `fsync`, `chmod 0600`, `rename`, directory `fsync`",
         "is never written from a profile that is not valid",
         "restored atomically (same sequence, 0600)",
-        "The blank default has no accounts and is never valid",
+        "The blank default the CLI writes for a new or logged-out profile (about 8 KB of feature flags, no account)",
         "Nothing from the file is logged or audited: events carry reason codes and byte counts only",
         "Doctor never repairs anything itself",
+        # Both state-file layouts, and the CLI's own logged-out states, are told apart.
+        "Every CLI with `stateVersion` 60 or later (2025.12+, including `bw` 2026.1.0) keeps known accounts under `global_account_accounts` and `global_account_activeAccountId`",
+        "`user_<id>_token_accessToken` or `user_<id>_token_refreshToken`",
+        "(the account entry with an empty email, no access token) prove no account and are never valid",
+        # The active environment decides the server, failing closed.
+        "A cloud region decides by itself (`US` is `https://api.bitwarden.com`, `EU` is `https://api.bitwarden.eu`, whatever stale URLs are stored beside it)",
+        "a profile with no environment at all is `wrong_server`: the check fails closed",
+        # The floor, the temp-file hygiene, and the backup signature.
+        "The floor is measured on `bw-profile/` itself, or on its nearest existing ancestor when that directory does not exist yet",
+        "a background sync refused by the floor counts as a failure and reports `low_disk` but does not discard that recent sync",
+        "A failure at any step (even closing or renaming the temp file) removes the temp file, so no secret-bearing `.tmp` file is left behind",
+        "a backup truncated or overwritten in place is detected and rewritten from the next valid profile, never restored from",
+        "after garakd's own `bw` child exits the repair is immediate",
+        "`scripts/verify-bw-schema.py` runs the installed `bw` in a throwaway profile directory and checks that this validator agrees with `bw status`",
     ):
         assert phrase in docs, phrase
     assert "GARAK_MIN_FREE_DISK_BYTES" in docs

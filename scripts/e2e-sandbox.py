@@ -4,12 +4,19 @@
 Starts a throwaway ``garakd`` from this checkout on 127.0.0.1:<port> with a
 temporary private home and a fake ``bw`` executable, drives every client
 command and HTTP endpoint against it, scans every output surface for leaked
-sentinel values, stops the daemon cleanly, and prints a PASS/FAIL table.
+sentinel values (including the synthetic profile's tokens and account), stops
+the daemon cleanly, and prints a PASS/FAIL table.  The fake CLI keeps
+``bw-profile/data.json`` the way the installed ``bw`` 2026.1.0 does: a flat-key
+``stateVersion`` 74 file whose blank default is the real CLI's.
+
+The disk-hardening checks simulate a sync that runs out of space, a profile
+truncated while idle, and (with a second daemon whose floor exceeds the real
+free space) the low-disk refusal of every profile write.
 
 The script never touches ``~/.garak``, the Keychain, a real ``bw`` profile, or
 Vaultwarden.  It refuses to use the default Garak home.
 
-    python3 scripts/e2e-sandbox.py --home /tmp/garak-v1.2.3-sandbox-home --port 18119
+    python3.11 scripts/e2e-sandbox.py --home /tmp/garak-v1.2.3-sandbox-home --port 18119
 """
 
 from __future__ import annotations
@@ -27,10 +34,13 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "src"))
 
 from garak.admin_client import AdminClient  # noqa: E402
+from garak.bw_profile import validate_profile_file  # noqa: E402
 from garak.config import default_home_dir  # noqa: E402
+from tests.bw_state_fixtures import BW_BLANK_DEFAULT_JSON, BW_STATE_VERSION  # noqa: E402
 
 UUID_PREFIX = "11111111-1111-4111-8111-"
 PASSWORDS = {
@@ -41,12 +51,20 @@ PASSWORDS = {
 }
 USERNAMES = {"henry": "henryimascot@gmail.com", "n3": "henrino3@gmail.com", "amex": "amex.user@example.invalid"}
 ENV_KEY = "SANDBOX_API_KEY"
-SENTINELS = tuple(PASSWORDS.values())
+# The synthetic profile's credentials and account: never a real one, and never
+# allowed to reach an audit row, alert, log, or client output.
+PROFILE_ACCESS_TOKEN = "SANDBOX-PROFILE-ACCESS-TOKEN-9b1"
+PROFILE_REFRESH_TOKEN = "SANDBOX-PROFILE-REFRESH-TOKEN-9b2"
+PROFILE_SESSION_KEY = "SANDBOX-PROFILE-SESSION-KEY-9b3"
+PROFILE_ACCOUNT = "sandbox@example.invalid"
+SENTINELS = tuple(PASSWORDS.values()) + (PROFILE_ACCESS_TOKEN, PROFILE_REFRESH_TOKEN, PROFILE_SESSION_KEY)
+VAULT_URL = "https://127.0.0.1:8443"
 
-FAKE_BW = '''#!/usr/bin/env python3
+FAKE_BW = """#!/usr/bin/env python3
 import base64, json, os, sys
 from pathlib import Path
 state_path = {state_path!r}
+blank_path = Path({blank_path!r})
 with open(state_path, encoding="utf-8") as fh:
     state = json.load(fh)
 a = sys.argv[1:]
@@ -57,16 +75,18 @@ def save():
     with open(state_path, "w", encoding="utf-8") as fh:
         json.dump(state, fh)
 
-# The profile file is kept the way the real CLI keeps data.json: status
-# initialises an absent profile, unlock/sync/lock rewrite it in place and
-# never atomically, and a flag file makes the next sync run out of space.
+# The profile file is kept the way the installed CLI (bw 2026.1.0, stateVersion
+# 74) keeps data.json: accounts and credentials under flat keys, status
+# initialising an absent profile to the CLI's own blank default,
+# unlock/sync/lock rewriting it in place and never atomically, and a flag file
+# making the next sync run out of space.
 uid = "11111111-1111-4111-8111-000000000001"
+session_key = "user_%s_masterPassword_masterKeyEncryptedUserKey" % uid
 appdata = Path(os.environ["BITWARDENCLI_APPDATA_DIR"])
 data_path = appdata / "data.json"
 lkg_path = appdata / "data.json.lkg"
 def blank_default():
-    return {"global": {"environment": {"cloud": {"base": "https://api.bitwarden.com"}, "region": "US",
-            "flags": [False] * 400}}, "authenticatedAccounts": []}
+    return json.loads(blank_path.read_text(encoding="utf-8"))
 def classify():
     try:
         raw = data_path.read_bytes()
@@ -76,7 +96,11 @@ def classify():
         doc = json.loads(raw)
     except ValueError:
         return "invalid", None
-    if not isinstance(doc, dict) or not doc.get("authenticatedAccounts"):
+    if not isinstance(doc, dict):
+        return "invalid", None
+    active = doc.get("global_account_activeAccountId")
+    token = doc.get("user_%s_token_accessToken" % uid)
+    if not (isinstance(active, str) and active and isinstance(token, str) and token):
         return "blank", doc
     return "valid", doc
 def write_profile(doc):
@@ -93,18 +117,21 @@ kind, doc = classify()
 with open(state_path + ".profile", "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"argv": a[:2], "data": kind, "lkg": lkg_path.exists()}) + "\\n")
 if a[0] == "status":
-    if kind == "missing":
+    if kind == "missing" or kind == "invalid":
         write_profile(blank_default())
         kind = "blank"
     if kind == "blank":
-        print(json.dumps({"serverUrl": "https://api.bitwarden.com", "userEmail": None, "status": "unauthenticated"}))
+        print(json.dumps({"serverUrl": None, "userEmail": None, "status": "unauthenticated"}))
     else:
         print(json.dumps({"serverUrl": state["serverUrl"], "userEmail": state["account"], "status": "locked"}))
 elif a[0] == "unlock":
-    doc[uid]["keys"] = {"encrypted": {"masterKey_userKey_" + uid: "sandbox-session-wrapped-key"}}
+    doc[session_key] = {profile_session_key!r}
     write_profile(doc)
     print("sandbox-session")
 elif a[0] == "sync":
+    if os.environ.get("BW_SESSION") != "sandbox-session":
+        print("Vault is locked.", file=sys.stderr)
+        sys.exit(1)
     if flag("simulate-enospc"):
         raw = data_path.read_bytes()
         with open(data_path, "wb") as fh:
@@ -112,12 +139,14 @@ elif a[0] == "sync":
         os.chmod(data_path, 0o600)
         print("ENOSPC: no space left on device, write", file=sys.stderr)
         sys.exit(1)
-    doc[uid]["data"]["sync"]["count"] += 1
+    state["sync_calls"] = state.get("sync_calls", 0) + 1
+    save()
+    doc["user_%s_sync_lastSync" % uid] = "2026-12-13T08:00:%02d.000Z" % state["sync_calls"]
     write_profile(doc)
     print("Syncing complete.")
 elif a[0] == "lock":
-    if isinstance(doc, dict) and uid in doc:
-        doc[uid].pop("keys", None)
+    if kind == "valid":
+        doc.pop(session_key, None)
         write_profile(doc)
     print("Locked.")
 elif a[0] == "encode":
@@ -139,7 +168,7 @@ elif a[0] == "edit":
 else:
     print("unsupported", a, file=sys.stderr)
     sys.exit(1)
-'''
+"""
 
 
 class Checks:
@@ -201,27 +230,46 @@ def main() -> int:
         "items": items,
         "folders": [{"object": "folder", "id": "folder-personal", "name": "Personal"}],
         "collections": [{"object": "collection", "id": "coll-work", "name": "Work"}],
-        "serverUrl": "https://127.0.0.1:8443",
-        "account": "sandbox@example.invalid",
+        "serverUrl": VAULT_URL,
+        "account": PROFILE_ACCOUNT,
     }))
+    blank_default_path = vault_dir / "blank-default.json"
+    blank_default_path.write_text(BW_BLANK_DEFAULT_JSON, encoding="utf-8")
     bw = vault_dir / "bw"
-    bw.write_text(FAKE_BW.replace("{state_path!r}", repr(str(state_path))))
+    bw.write_text(
+        FAKE_BW.replace("{state_path!r}", repr(str(state_path)))
+        .replace("{blank_path!r}", repr(str(blank_default_path)))
+        .replace("{profile_session_key!r}", repr(PROFILE_SESSION_KEY))
+    )
     os.chmod(bw, 0o700)
     # An authenticated profile on disk before the daemon starts, as a logged-in
-    # installation has.  The fake CLI would initialise a blank one otherwise.
+    # installation has: the installed CLI's own stateVersion 74 layout, built
+    # from its blank default.  The fake CLI would initialise a blank one otherwise.
     profile_dir = home / "bw-profile"
     profile_dir.mkdir(mode=0o700)
     os.chmod(profile_dir, 0o700)
     data_json = profile_dir / "data.json"
     lkg_json = profile_dir / "data.json.lkg"
     sandbox_uid = "11111111-1111-4111-8111-000000000001"
-    data_json.write_text(json.dumps({
-        "global": {"environment": {"region": "Self-hosted", "selfHosted": {"base": "https://127.0.0.1:8443", "api": "https://127.0.0.1:8443/api"}}},
-        "authenticatedAccounts": [sandbox_uid],
-        sandbox_uid: {"profile": {"userId": sandbox_uid, "email": "sandbox@example.invalid"},
-                      "tokens": {"accessToken": "sandbox-access", "refreshToken": "sandbox-refresh"},
-                      "data": {"ciphers": {}, "sync": {"count": 0}}},
-    }))
+    sandbox_environment = {
+        "region": "Self-hosted",
+        "urls": {"base": VAULT_URL, "api": None, "identity": None, "webVault": None,
+                 "icons": None, "notifications": None, "events": None, "keyConnector": None},
+    }
+    initial_profile = json.loads(BW_BLANK_DEFAULT_JSON)
+    initial_profile.update({
+        "global_environment_environment": sandbox_environment,
+        f"user_{sandbox_uid}_environment_environment": dict(sandbox_environment),
+        "global_account_activeAccountId": sandbox_uid,
+        "global_account_accounts": {
+            sandbox_uid: {"email": PROFILE_ACCOUNT, "emailVerified": True, "name": None,
+                          "creationDate": "2026-12-13T08:00:00.000Z"},
+        },
+        f"user_{sandbox_uid}_token_accessToken": PROFILE_ACCESS_TOKEN,
+        f"user_{sandbox_uid}_token_refreshToken": PROFILE_REFRESH_TOKEN,
+    })
+    assert initial_profile["stateVersion"] == BW_STATE_VERSION
+    data_json.write_text(json.dumps(initial_profile))
     os.chmod(data_json, 0o600)
     profile_log = Path(str(state_path) + ".profile")
     config_path = home / "config.json"
@@ -229,8 +277,8 @@ def main() -> int:
         "home_dir": str(home),
         "listeners": [{"host": "127.0.0.1", "port": args.port}],
         "allowed_peers": ["127.0.0.1"],
-        "vault_url": "https://127.0.0.1:8443",
-        "vault_account": "sandbox@example.invalid",
+        "vault_url": VAULT_URL,
+        "vault_account": PROFILE_ACCOUNT,
         "bw_binary": str(bw),
         "master_source": "file",
         "master_file": str(master_file),
@@ -245,11 +293,25 @@ def main() -> int:
     daemon_env = dict(env, PYTHONUNBUFFERED="1")
     daemon_log = home / "daemon.log"
     log_fh = daemon_log.open("wb")
-    daemon = subprocess.Popen(
-        [sys.executable, str(REPO / "bin" / "garakd"), "--config", str(config_path)],
-        stdout=log_fh, stderr=subprocess.STDOUT, env=daemon_env, cwd=str(REPO),
-    )
     socket_path = home / "admin.sock"
+
+    def start_daemon() -> subprocess.Popen:
+        return subprocess.Popen(
+            [sys.executable, str(REPO / "bin" / "garakd"), "--config", str(config_path)],
+            stdout=log_fh, stderr=subprocess.STDOUT, env=daemon_env, cwd=str(REPO),
+        )
+
+    def stop_daemon(proc: subprocess.Popen) -> int:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        return int(proc.returncode or 0)
+
+    daemon = start_daemon()
 
     def http_post(path: str, body: dict, token: str | None) -> tuple[int, dict]:
         conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=20)
@@ -444,15 +506,23 @@ def main() -> int:
             return total
 
         def authenticated(path: Path) -> bool:
-            try:
-                doc = json.loads(path.read_bytes())
-            except (OSError, ValueError):
-                return False
-            return bool(doc.get("authenticatedAccounts")) if isinstance(doc, dict) else False
+            """The validator's own verdict: an authenticated profile for the configured server and account."""
+            return validate_profile_file(
+                path, expected_server_url=VAULT_URL, expected_account=PROFILE_ACCOUNT
+            ).valid
+
+        def bw_calls() -> int:
+            calls_path = Path(str(state_path) + ".calls")
+            if not calls_path.exists():
+                return 0
+            return len([line for line in calls_path.read_text().splitlines() if line.strip()])
 
         seen = profile_calls()
         checks.check("bw-profile/data.json.lkg exists, is 0600 and authenticated",
                      mode_0600(lkg_json) and authenticated(lkg_json) and mode_0600(data_json) and authenticated(data_json))
+        checks.check("the profile on disk is the installed CLI's stateVersion %d layout" % BW_STATE_VERSION,
+                     json.loads(data_json.read_bytes()).get("stateVersion") == BW_STATE_VERSION
+                     and "authenticatedAccounts" not in json.loads(data_json.read_bytes()))
         writes = [c for c in seen if c["argv"][0] in ("unlock", "sync", "lock")]
         checks.check("every profile write ran with the backup already in place",
                      bool(writes) and all(c["lkg"] for c in writes), f"{len(writes)} writes")
@@ -483,6 +553,54 @@ def main() -> int:
                      metrics.get("min_free_disk_bytes") == 10737418240 and metrics.get("profile_restores") == 2
                      and metrics.get("profile_backup_age_seconds") is not None, json.dumps({k: metrics.get(k) for k in ("min_free_disk_bytes", "profile_restores", "profile_backup_age_seconds")}))
 
+        # --- v1.2.3: the disk floor refuses every profile write, end to end ----------
+        # Restart with a floor above the host's real free space; the probe is the
+        # real free_disk_bytes this time, not a simulated value.
+        assert stop_daemon(daemon) == 0
+        config = json.loads(config_path.read_text())
+        config["min_free_disk_bytes"] = 1 << 62
+        config_path.write_text(json.dumps(config))
+        profile_calls_before = bw_calls()
+        daemon = start_daemon()
+        state = None
+        for _ in range(300):
+            if daemon.poll() is not None:
+                break
+            try:
+                code, body = health()
+                if code == 503 and body.get("state") == "low_disk":
+                    state = body.get("state")
+                    break
+            except OSError:
+                pass
+            time.sleep(0.1)
+        checks.check("below the floor /health is 503 low_disk", state == "low_disk", json.dumps(body))
+        st, body503 = http_post("/v1/secrets/fetch", {"name": "apple.com"}, ro_t)
+        checks.check("below the floor a fetch is 503 low_disk", st == 503 and body503.get("error") == {"code": "unavailable"}
+                     and audit_count("fetch", "low_disk") >= 1, json.dumps(body503)[:120])
+        code, out, err = cli("status", sock=True)
+        metrics = json.loads(out).get("metrics", {}) if code in (0, 1) else {}
+        checks.check("status reports the raised floor and the refusals against the real free space",
+                     metrics.get("min_free_disk_bytes") == 1 << 62 and metrics.get("low_disk_refusals", 0) >= 1
+                     and isinstance(metrics.get("disk_free_bytes"), int) and metrics["disk_free_bytes"] < (1 << 62),
+                     json.dumps({k: metrics.get(k) for k in ("min_free_disk_bytes", "low_disk_refusals", "disk_free_bytes")}))
+        refusals = []
+        for path in sorted((home / "audit").glob("audit-*.jsonl")):
+            for line in path.read_text(errors="replace").splitlines():
+                if line.strip():
+                    row = json.loads(line)
+                    if row.get("operation") == "bw_profile" and row.get("reason") == "low_disk":
+                        refusals.append(row)
+        checks.check("each refusal is audited with free_bytes below min_free_bytes",
+                     bool(refusals) and all(isinstance(r.get("free_bytes"), int) and 0 <= r["free_bytes"] < r["min_free_bytes"] == 1 << 62 for r in refusals),
+                     f"{len(refusals)} rows")
+        checks.check("below the floor bw was never started and the profile was untouched",
+                     bw_calls() == profile_calls_before and authenticated(data_json) and mode_0600(data_json)
+                     and data_json.read_bytes() == lkg_json.read_bytes())
+        assert stop_daemon(daemon) == 0
+        shutdown_refusals = audit_count("bw_profile", "low_disk")
+        checks.check("the shutdown lock was refused too and the daemon still stopped cleanly", shutdown_refusals >= len(refusals) + 1)
+
         # Leak scan over every captured surface plus durable state.
         audit_text = "\n".join(p.read_text(errors="replace") for p in sorted((home / "audit").glob("audit-*.jsonl")))
         alerts_text = "\n".join(p.read_text(errors="replace") for p in sorted((home / "alerts").glob("*.json")))
@@ -491,6 +609,10 @@ def main() -> int:
         checks.surface("daemon log", daemon_log.read_text(errors="replace"))
         leaky = checks.leaks()
         checks.check("zero secret values in any error/metadata/audit/alert/log surface", not leaky, ",".join(leaky))
+        durable = audit_text + alerts_text + checks.surfaces.get("daemon log", "")
+        profile_leaks = [name for name, value in (("profile access token", PROFILE_ACCESS_TOKEN), ("profile refresh token", PROFILE_REFRESH_TOKEN),
+                                                  ("profile session key", PROFILE_SESSION_KEY), ("profile account", PROFILE_ACCOUNT)) if value in durable]
+        checks.check("no profile token, wrapped key, or account email in audit, alerts, or the daemon log", not profile_leaks, ",".join(profile_leaks))
         usernames_in_audit = [u for u in USERNAMES.values() if u in audit_text]
         checks.check("no usernames in audit records", not usernames_in_audit, ",".join(usernames_in_audit))
         renames = [json.loads(l) for l in audit_text.splitlines() if l.strip() and json.loads(l).get("operation") == "rename"]
@@ -506,15 +628,8 @@ def main() -> int:
         calls = [json.loads(l) for l in Path(str(state_path) + ".calls").read_text().splitlines() if l.strip()]
         checks.check("bw edit was issued exactly twice and only after a sync", sum(c[:2] == ["edit", "item"] for c in calls) == 2 and not any("SANDBOX-PW" in " ".join(c) for c in calls))
     finally:
-        if daemon.poll() is None:
-            daemon.send_signal(signal.SIGTERM)
-            try:
-                daemon.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                daemon.kill()
-                daemon.wait(timeout=10)
+        exit_code = stop_daemon(daemon)
         log_fh.close()
-        exit_code = daemon.returncode
         stop_recorded = False
         for path in (home / "audit").glob("audit-*.jsonl"):
             for line in path.read_text(errors="replace").splitlines():
