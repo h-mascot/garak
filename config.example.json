@@ -22,6 +22,7 @@
   "background_sync_interval_seconds": 0.0,
   "health_slow_sync_grace_seconds": 0.0,
   "recovery_backoff_seconds": 30.0,
+  "min_free_disk_bytes": 10737418240,
   "max_queued_reads": 8,
   "rate_limit_max_requests": 60,
   "rate_limit_window_seconds": 60.0,

@@ -9,7 +9,7 @@ sentinel values, stops the daemon cleanly, and prints a PASS/FAIL table.
 The script never touches ``~/.garak``, the Keychain, a real ``bw`` profile, or
 Vaultwarden.  It refuses to use the default Garak home.
 
-    python3 scripts/e2e-sandbox.py --home /tmp/garak-v1.2.2-sandbox-home --port 18119
+    python3 scripts/e2e-sandbox.py --home /tmp/garak-v1.2.3-sandbox-home --port 18119
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -43,7 +44,8 @@ ENV_KEY = "SANDBOX_API_KEY"
 SENTINELS = tuple(PASSWORDS.values())
 
 FAKE_BW = '''#!/usr/bin/env python3
-import base64, json, sys
+import base64, json, os, sys
+from pathlib import Path
 state_path = {state_path!r}
 with open(state_path, encoding="utf-8") as fh:
     state = json.load(fh)
@@ -54,13 +56,69 @@ with open(state_path + ".calls", "a", encoding="utf-8") as fh:
 def save():
     with open(state_path, "w", encoding="utf-8") as fh:
         json.dump(state, fh)
+
+# The profile file is kept the way the real CLI keeps data.json: status
+# initialises an absent profile, unlock/sync/lock rewrite it in place and
+# never atomically, and a flag file makes the next sync run out of space.
+uid = "11111111-1111-4111-8111-000000000001"
+appdata = Path(os.environ["BITWARDENCLI_APPDATA_DIR"])
+data_path = appdata / "data.json"
+lkg_path = appdata / "data.json.lkg"
+def blank_default():
+    return {"global": {"environment": {"cloud": {"base": "https://api.bitwarden.com"}, "region": "US",
+            "flags": [False] * 400}}, "authenticatedAccounts": []}
+def classify():
+    try:
+        raw = data_path.read_bytes()
+    except OSError:
+        return "missing", None
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return "invalid", None
+    if not isinstance(doc, dict) or not doc.get("authenticatedAccounts"):
+        return "blank", doc
+    return "valid", doc
+def write_profile(doc):
+    with open(data_path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+    os.chmod(data_path, 0o600)
+def flag(name):
+    path = Path(state_path).parent / name
+    if path.exists():
+        path.unlink()
+        return True
+    return False
+kind, doc = classify()
+with open(state_path + ".profile", "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"argv": a[:2], "data": kind, "lkg": lkg_path.exists()}) + "\\n")
 if a[0] == "status":
-    print(json.dumps({"serverUrl": state["serverUrl"], "userEmail": state["account"], "status": "locked"}))
+    if kind == "missing":
+        write_profile(blank_default())
+        kind = "blank"
+    if kind == "blank":
+        print(json.dumps({"serverUrl": "https://api.bitwarden.com", "userEmail": None, "status": "unauthenticated"}))
+    else:
+        print(json.dumps({"serverUrl": state["serverUrl"], "userEmail": state["account"], "status": "locked"}))
 elif a[0] == "unlock":
+    doc[uid]["keys"] = {"encrypted": {"masterKey_userKey_" + uid: "sandbox-session-wrapped-key"}}
+    write_profile(doc)
     print("sandbox-session")
 elif a[0] == "sync":
+    if flag("simulate-enospc"):
+        raw = data_path.read_bytes()
+        with open(data_path, "wb") as fh:
+            fh.write(raw[: len(raw) // 3])
+        os.chmod(data_path, 0o600)
+        print("ENOSPC: no space left on device, write", file=sys.stderr)
+        sys.exit(1)
+    doc[uid]["data"]["sync"]["count"] += 1
+    write_profile(doc)
     print("Syncing complete.")
 elif a[0] == "lock":
+    if isinstance(doc, dict) and uid in doc:
+        doc[uid].pop("keys", None)
+        write_profile(doc)
     print("Locked.")
 elif a[0] == "encode":
     print(base64.b64encode(stdin).decode())
@@ -149,6 +207,23 @@ def main() -> int:
     bw = vault_dir / "bw"
     bw.write_text(FAKE_BW.replace("{state_path!r}", repr(str(state_path))))
     os.chmod(bw, 0o700)
+    # An authenticated profile on disk before the daemon starts, as a logged-in
+    # installation has.  The fake CLI would initialise a blank one otherwise.
+    profile_dir = home / "bw-profile"
+    profile_dir.mkdir(mode=0o700)
+    os.chmod(profile_dir, 0o700)
+    data_json = profile_dir / "data.json"
+    lkg_json = profile_dir / "data.json.lkg"
+    sandbox_uid = "11111111-1111-4111-8111-000000000001"
+    data_json.write_text(json.dumps({
+        "global": {"environment": {"region": "Self-hosted", "selfHosted": {"base": "https://127.0.0.1:8443", "api": "https://127.0.0.1:8443/api"}}},
+        "authenticatedAccounts": [sandbox_uid],
+        sandbox_uid: {"profile": {"userId": sandbox_uid, "email": "sandbox@example.invalid"},
+                      "tokens": {"accessToken": "sandbox-access", "refreshToken": "sandbox-refresh"},
+                      "data": {"ciphers": {}, "sync": {"count": 0}}},
+    }))
+    os.chmod(data_json, 0o600)
+    profile_log = Path(str(state_path) + ".profile")
     config_path = home / "config.json"
     config_path.write_text(json.dumps({
         "home_dir": str(home),
@@ -231,7 +306,7 @@ def main() -> int:
 
         admin = AdminClient(socket_path)
         status = admin.status()
-        checks.check("admin status reports version 1.2.2", status.get("version") == "1.2.2", str(status.get("version")))
+        checks.check("admin status reports version 1.2.3", status.get("version") == "1.2.3", str(status.get("version")))
         star = admin.key_create(agent_id="sandbox-star", agent_name="Sandbox Star", scopes=["*"])
         admin.role_set(agent_id="sandbox-star", role="read-write")
         narrow_ro = admin.key_create(agent_id="sandbox-narrow-ro", agent_name="Narrow RO", scopes=["apple.com", "Amex UK"])
@@ -344,6 +419,69 @@ def main() -> int:
         checks.check("garak report --inventory --json", code == 0 and parsed.get("summary", {}).get("vault_total") == 5 and parsed.get("truncated") is False)
         code, out, err = cli("report", "--inventory", "--json", "--config", str(config_path))
         checks.check("garak report --inventory --config derives the socket", code == 0 and "vault_total" in out)
+
+        # --- v1.2.3: disk backup hardening -----------------------------------------------
+        def profile_calls() -> list[dict]:
+            if not profile_log.exists():
+                return []
+            return [json.loads(line) for line in profile_log.read_text().splitlines() if line.strip()]
+
+        def mode_0600(path: Path) -> bool:
+            return path.exists() and stat.S_IMODE(os.lstat(path).st_mode) == 0o600
+
+        def audit_count(operation: str, reason: str) -> int:
+            total = 0
+            for path in sorted((home / "audit").glob("audit-*.jsonl")):
+                for line in path.read_text(errors="replace").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if row.get("operation") == operation and row.get("reason") == reason:
+                        total += 1
+            return total
+
+        def authenticated(path: Path) -> bool:
+            try:
+                doc = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                return False
+            return bool(doc.get("authenticatedAccounts")) if isinstance(doc, dict) else False
+
+        seen = profile_calls()
+        checks.check("bw-profile/data.json.lkg exists, is 0600 and authenticated",
+                     mode_0600(lkg_json) and authenticated(lkg_json) and mode_0600(data_json) and authenticated(data_json))
+        writes = [c for c in seen if c["argv"][0] in ("unlock", "sync", "lock")]
+        checks.check("every profile write ran with the backup already in place",
+                     bool(writes) and all(c["lkg"] for c in writes), f"{len(writes)} writes")
+        restores_before = audit_count("bw_profile", "lkg_restored")
+
+        (vault_dir / "simulate-enospc").write_text("1")
+        code, out, err = cli("get", "apple.com", "--match-username", USERNAMES["henry"], token=ro_t)
+        checks.check("fetch survives a sync that ran out of disk space", code == 0 and out == PASSWORDS["apple-henry"], (err.splitlines() or [""])[-1] if code else "")
+        checks.check("data.json is valid again and identical to its backup after the ENOSPC sync",
+                     authenticated(data_json) and data_json.read_bytes() == lkg_json.read_bytes())
+        tail = profile_calls()[len(seen):]
+        checks.check("the failing sync started from a valid profile and the retry ran against the repaired one",
+                     len(tail) >= 2 and tail[0]["argv"][0] == "sync" and tail[0]["data"] == "valid"
+                     and tail[1]["argv"][0] == "status" and tail[1]["data"] == "valid", json.dumps(tail[:2]))
+
+        seen = profile_calls()
+        data_json.write_bytes(data_json.read_bytes()[:20])  # truncated while the daemon was idle
+        os.chmod(data_json, 0o600)
+        code, out, err = cli("get", "apple.com", token=ro_t)
+        checks.check("a profile truncated while idle is restored on the next fetch", code == 0 and out == PASSWORDS["apple-henry"] and authenticated(data_json),
+                     (err.splitlines() or [""])[-1] if code else "")
+        checks.check("audit records one bw_profile/lkg_restored row per repair", audit_count("bw_profile", "lkg_restored") - restores_before == 2)
+
+        code, out, err = cli("status", sock=True)
+        status = json.loads(out) if code in (0, 1) else {}
+        metrics = status.get("metrics", {})
+        checks.check("status reports the disk floor, backup age, and restore count",
+                     metrics.get("min_free_disk_bytes") == 10737418240 and metrics.get("profile_restores") == 2
+                     and metrics.get("profile_backup_age_seconds") is not None, json.dumps({k: metrics.get(k) for k in ("min_free_disk_bytes", "profile_restores", "profile_backup_age_seconds")}))
 
         # Leak scan over every captured surface plus durable state.
         audit_text = "\n".join(p.read_text(errors="replace") for p in sorted((home / "audit").glob("audit-*.jsonl")))

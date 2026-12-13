@@ -58,6 +58,7 @@ STABLE_REASONS = frozenset(
         "key_revoked",
         "key_revoked_pre_release",
         "locked",
+        "low_disk",
         "malformed_credentials",
         "master_unavailable",
         "method_not_allowed",

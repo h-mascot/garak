@@ -30,6 +30,7 @@ from typing import Any
 from garak import __version__
 from garak.alert_delivery import build_notifier
 from garak.alerts import DELIVERY_STATUSES
+from garak.bw_profile import LKG_FILE_NAME, validate_profile_file
 from garak.config import CONFIG_MAX_BYTES, GarakConfig, validate_account
 from garak.errors import ConfigError, render_config_error
 from garak.vault import parse_bw_json
@@ -539,6 +540,25 @@ def _vault_profile_check(config: GarakConfig | None) -> DoctorCheck:
         _release_profile_lock(lock_fd)
 
 
+def _backup_detail(config: GarakConfig) -> str | None:
+    """Operator-facing fragment about the last-known-good copy, or None when there is none.
+
+    Read-only: doctor never restores or rewrites the profile or its backup.
+    """
+    status = _private_file_status(config.bw_appdata_dir / LKG_FILE_NAME, exact_mode=0o600)
+    if status != "ok":
+        return None
+    verdict = validate_profile_file(
+        config.bw_appdata_dir / LKG_FILE_NAME,
+        expected_server_url=config.vault_url,
+        expected_account=config.vault_account,
+        require_mode=0o600,
+    )
+    if not verdict.valid:
+        return None
+    return "a valid backup is present and garakd restores it at its next start"
+
+
 def _vault_profile_check_locked(config: GarakConfig) -> DoctorCheck:
     data_path = config.bw_appdata_dir / "data.json"
     data_status = _private_file_status(data_path, exact_mode=0o600)
@@ -559,6 +579,13 @@ def _vault_profile_check_locked(config: GarakConfig) -> DoctorCheck:
     except (OSError, UnicodeError, TypeError, ValueError, OverflowError):
         # Bitwarden's CLI initializes/migrates its profile before status and
         # may replace corrupt JSON. Refuse to invoke it for a corrupt profile.
+        backup = _backup_detail(config)
+        if backup is not None:
+            return _check(
+                "vault_profile",
+                "fail",
+                f"Bitwarden profile data is corrupt; {backup}; no status command was run",
+            )
         return _check("vault_profile", "fail", "Bitwarden profile data is corrupt; no status command was run")
     if not isinstance(profile_data, dict):
         return _check("vault_profile", "fail", "Bitwarden profile data is invalid; no status command was run")
@@ -642,6 +669,47 @@ def _vault_profile_check_locked(config: GarakConfig) -> DoctorCheck:
     if status == "unlocked":
         return _check("vault_profile", "warn", "Bitwarden profile is unlocked; lock it before unattended use")
     return _check("vault_profile", "fail", "Bitwarden profile returned an unknown status")
+
+
+def _vault_backup_check(config: GarakConfig | None) -> DoctorCheck:
+    """Report the last-known-good copy garakd keeps of data.json (read-only).
+
+    A missing, stale, or unusable copy never fails doctor by itself: garakd
+    (re)creates it from the next valid profile before the next profile write.
+    Only an unsafe file (symlink, foreign owner, permissive mode) fails.
+    """
+    name = "vault_profile_backup"
+    if config is None:
+        return _check(name, "warn", "skipped because configuration is unavailable")
+    if _private_dir_status(config.home_dir) != "ok" or _private_dir_status(config.bw_appdata_dir) != "ok":
+        return _check(name, "warn", "skipped because the Bitwarden profile directory is unavailable")
+    backup_path = config.bw_appdata_dir / LKG_FILE_NAME
+    file_status = _private_file_status(backup_path, exact_mode=0o600)
+    if file_status == "missing":
+        return _check(name, "warn", "Bitwarden profile backup is not present yet; garakd creates it before the first profile write")
+    if file_status != "ok":
+        return _check(name, "fail", "Bitwarden profile backup is unsafe")
+    verdict = validate_profile_file(
+        backup_path,
+        expected_server_url=config.vault_url,
+        expected_account=config.vault_account,
+        require_mode=0o600,
+    )
+    if verdict.reason == "ok":
+        return _check(name, "ok", "Bitwarden profile backup is present and authenticated")
+    if verdict.reason == "too_large":
+        return _check(name, "fail", "Bitwarden profile backup exceeds the read limit")
+    if verdict.reason in ("unsafe", "unreadable"):
+        return _check(name, "fail", "Bitwarden profile backup is unsafe")
+    if verdict.reason == "invalid_json":
+        return _check(name, "warn", "Bitwarden profile backup is corrupt; garakd replaces it from the next valid profile")
+    if verdict.reason == "unauthenticated":
+        return _check(name, "warn", "Bitwarden profile backup holds an unauthenticated profile; garakd replaces it from the next valid profile")
+    if verdict.reason == "wrong_server":
+        return _check(name, "warn", "Bitwarden profile backup points at the wrong server; garakd replaces it from the next valid profile")
+    if verdict.reason == "wrong_account":
+        return _check(name, "warn", "Bitwarden profile backup has the wrong account; garakd replaces it from the next valid profile")
+    return _check(name, "warn", "Bitwarden profile backup is unusable; garakd replaces it from the next valid profile")
 
 
 def _helper_check(config: GarakConfig | None) -> DoctorCheck:
@@ -1195,6 +1263,7 @@ def _run_checks(
     checks.append(_audit_writable(home))
     checks.append(_listeners_check(home, config))
     checks.append(_vault_profile_check(config))
+    checks.append(_vault_backup_check(config))
     checks.append(_helper_check(config))
     checks.append(
         _plist_check(

@@ -4,6 +4,72 @@
 Vaultwarden/Bitwarden-compatible vault through the `bw` CLI with per-agent
 scoped keys, bounded reads, a durable audit log, and local anomaly alerts.
 
+## Version 1.2.3
+
+Patch release. The Bitwarden profile is now protected against a full disk.
+On 2026-12-13 the data volume filled up during a `bw sync`. The CLI writes
+`bw-profile/data.json` by truncating and rewriting it in place, so the file
+was left truncated; the CLI then found invalid JSON on its next start,
+reinitialised the profile to an 8 KB blank default pointing at
+`api.bitwarden.com`, and Garak answered 503 `unauthenticated` (1,814 errors)
+until the profile was logged in again by hand. Three guards now prevent
+that, all applied under the existing profile lock
+(`state/bw-profile.lock`) so no two checks or copies race:
+
+- **Free-space floor.** `min_free_disk_bytes` (default 10 GiB, `10737418240`;
+  `GARAK_MIN_FREE_DISK_BYTES`; `0` disables the floor) is the minimum free
+  space on the filesystem holding `bw-profile/`. Below it garakd starts no
+  `bw` command that can rewrite the profile: `status`, `unlock`, `lock`,
+  `sync`, `create`, `edit`, and anything unknown, because `status`
+  initialises an absent profile and newer CLIs migrate profile state on
+  upgrade. Only `list`, `get`, and `encode` are treated as read-only. A
+  refused command raises `low_disk`: `/health` answers 503 `low_disk`, fetches
+  are 503 with audit reason `low_disk`, the health alert carries
+  `health_state: low_disk`, and each refusal writes a `bw_profile` audit row
+  with `free_bytes` and `min_free_bytes`. An already-unlocked session keeps
+  serving reads that need no sync (`fetch_sync_max_age_seconds`), and the
+  broker recovers by itself once space is freed. Garak fails closed when free
+  space cannot be measured at all.
+- **Last-known-good backup.** Before every profile write, when the current
+  `data.json` is an authenticated profile, garakd saves a copy as
+  `bw-profile/data.json.lkg`: write to a temp file, `fsync`, `chmod 0600`,
+  `rename`, directory `fsync`. The copy follows every sync, is not rewritten
+  while the profile is unchanged, and is never written from a profile that
+  is not valid.
+- **Automatic restore.** After every `bw` command, and once at startup before
+  the first one, `data.json` is validated. When it is missing, truncated,
+  invalid JSON, or a blank default, and a valid `data.json.lkg` exists, it is
+  restored atomically (same sequence, 0600), a `bw_profile` audit row with
+  reason `lkg_restored` records the command and a value-free `profile_state`
+  (`invalid_json`, `unauthenticated`, `missing`), and the command is failed
+  as session-invalidated so the caller's single recovery (status, unlock,
+  sync) retries against the repaired profile. A profile that was already
+  unusable before the command keeps the CLI's own answer (`unauthenticated`).
+  A damaged file whose mtime is moments old is given half a second to finish
+  being written (an operator's manual `bw`) before it is treated as damaged.
+
+Valid means: strict UTF-8 JSON, one object, at most 64 MiB, with a non-empty
+`authenticatedAccounts` list and, for at least one of those ids, an account
+record holding a profile with that account's `email` (both the current
+`<id>.data.profile` and the legacy `<id>.profile` layout). When `vault_url`
+and `vault_account` are configured, the profile's environment URLs must
+include that origin and the account email must match. The blank default has
+no accounts and is never valid, so it can never replace the backup. Nothing
+from the file is logged or audited: events carry reason codes and byte
+counts only. A backup that is not a 0600 file owned by the running user is
+not restored from, and the next valid profile replaces it.
+
+`garak status` adds `metrics.min_free_disk_bytes`,
+`metrics.profile_backup_age_seconds`, `metrics.profile_restores`, and
+`metrics.low_disk_refusals`. `garak doctor` adds the read-only
+`vault_profile_backup` check: it warns when the backup is absent (garakd
+creates it before the first profile write) or unusable (garakd replaces it
+from the next valid profile), fails only when the file is unsafe, and for a
+corrupt profile with a valid backup says that garakd restores it at its next
+start. Doctor never repairs anything itself. The sandbox script
+(`scripts/e2e-sandbox.py`) simulates a sync that runs out of space and a
+profile truncated while idle, and verifies both repairs end to end.
+
 ## Version 1.2.2
 
 Feature release. Garak can now tell duplicate items apart, rename an item,
@@ -245,7 +311,7 @@ uses the latest health observation and reports pending health before the first
 observation. Healthy responses are `ready` or, when the configured stale-sync
 grace applies, `ready_stale_sync`. Failures identify states such as `state_unavailable`,
 `audit_unavailable`, `locked`, `wrong_server`, `unauthenticated`,
-`vault_unavailable`, or `shutting_down`. The daemon records broker start/stop
+`vault_unavailable`, `low_disk`, or `shutting_down`. The daemon records broker start/stop
 events and durable health transitions. A not-ready incident ends only after health
 has been ready again for `alerts.health_not_ready_seconds` (300 seconds by
 default): a shorter return to ready keeps the same incident and its clock, so an
@@ -260,6 +326,13 @@ Either way health must stay ready for one threshold after the restart. Health
 probes use
 a 10-second budget, 5-second cache, and 60-second sync-freshness window by
 default. A failed vault recovery backs off for 30 seconds by default.
+
+The Bitwarden profile file is guarded against a full disk (1.2.3): below
+`min_free_disk_bytes` (10 GiB by default) no `bw` command that can rewrite
+`bw-profile/data.json` runs and health reports `low_disk`; a last-known-good
+copy (`data.json.lkg`) is kept before every profile write and is restored
+automatically, under the profile lock, whenever the file is found missing,
+truncated, invalid, or wiped to a blank default.
 
 `busy` means a fetch is in progress. For alerts it is a serving state: it
 counts as not-ready only after one busy spell has lasted
@@ -344,8 +417,8 @@ the helper); on Linux, use the explicit `master_source: "file"` with a private
 must be an absolute, regular non-symlink file owned by the running UID,
 owner-executable, and writable only by the owner.
 `garak doctor` is a bounded local capability check for configuration,
-private directories, listener status, the vault profile, helper/TLS state,
-alert delivery, runtime, and pending alerts. Its TLS check parses local
+private directories, listener status, the vault profile and its backup,
+helper/TLS state, alert delivery, runtime, and pending alerts. Its TLS check parses local
 certificate metadata. Doctor itself uses no network and performs no vault
 login. It stages a temporary owner-only vault profile copy. Configure only
 trusted status and helper executables. These child processes run with the
@@ -401,10 +474,11 @@ before commit produces no compensating revocation audit record.
 nonworking `.invalid` account placeholders and a loopback example origin.
 Replace those values before use. JSON configuration covers `home_dir`,
 `listeners`, `allowed_peers`, vault and master settings, queue/rate limits,
-timeouts and freshness/recovery controls, audit rotation, alert thresholds, and
+timeouts and freshness/recovery controls, the profile free-space floor
+(`min_free_disk_bytes`), audit rotation, alert thresholds, and
 `alerts` delivery. Environment defaults include `GARAK_HOME`, the
 `GARAK_BIND_PORT`/`GARAK_VAULT_*`/`GARAK_KEYCHAIN_*` overrides, `GARAK_BW_BINARY`,
-and `GARAK_CA_CERT`.
+`GARAK_CA_CERT`, and `GARAK_MIN_FREE_DISK_BYTES`.
 
 When upgrading from 1.0.0, the implicit loopback vault port moves from `18223`
 to `8443`. The formerly empty vault and Keychain account defaults now use the

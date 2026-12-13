@@ -487,6 +487,12 @@ class GarakService:
         set_registration_checker = getattr(self.alerts, "set_registration_checker", None)
         if callable(set_registration_checker):
             set_registration_checker(self.keystore.resolve_alert_identity)
+        # Profile protection (disk floor, last-known-good backup, restore) runs
+        # inside the vault adapter under its own locks; its events are audited
+        # here as value-free ``bw_profile`` rows.
+        set_audit_sink = getattr(vault, "set_audit_sink", None)
+        if callable(set_audit_sink):
+            set_audit_sink(self._audit_bw_profile)
         self.clock = clock or SystemClock()
         self.rate_limiter = rate_limiter or SlidingWindowRateLimiter(
             max_requests=config.rate_limit_max_requests,
@@ -1125,6 +1131,29 @@ class GarakService:
             return True
         except AuditUnavailableError:
             return False
+
+    def _audit_bw_profile(self, event: dict[str, Any]) -> None:
+        """Project one profile-protection event into a ``bw_profile`` audit row.
+
+        The adapter supplies ``result`` and ``reason`` plus byte counts and
+        reason codes only; nothing derived from file contents ever reaches the
+        audit log through this path.
+        """
+        extra = dict(event)
+        result = extra.pop("result", "ok")
+        reason = extra.pop("reason", "unknown")
+        if result not in ("ok", "error"):
+            result = "error"
+        self._safe_audit(
+            self._base_audit(
+                request_id=None,
+                operation="bw_profile",
+                result=result,
+                reason=reason,
+                http_status=None,
+                extra=extra,
+            )
+        )
 
     def _write_lifecycle_event(
         self,
@@ -3603,6 +3632,10 @@ class GarakService:
                 "audit_write_failures": self.audit.write_failure_count,
                 "pending_admin_events": pending_admin,
                 "disk_free_bytes": disk_free_bytes,
+                "min_free_disk_bytes": self.config.min_free_disk_bytes,
+                "profile_backup_age_seconds": vault_metrics.get("profile_backup_age_seconds"),
+                "profile_restores": vault_metrics.get("profile_restores", 0),
+                "low_disk_refusals": vault_metrics.get("low_disk_refusals", 0),
                 "alert_backlog": alert_metrics["alert_backlog"],
                 "alerts_dropped": alert_metrics["alerts_dropped"],
                 "oldest_pending_alert_utc": alert_metrics["oldest_pending_alert_utc"],

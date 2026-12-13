@@ -1,0 +1,983 @@
+"""v1.2.3 disk backup hardening: BitwardenCLIAdapter against a fake ``bw`` that owns a profile.
+
+The fake CLI keeps ``bw-profile/data.json`` the way the real one does: it
+reinitialises an absent or corrupt profile to a blank default, rewrites the
+file non-atomically on ``unlock``/``sync``/``lock``, and can be told to run
+out of space or wipe the profile on the next sync.  Every test runs on a
+throwaway home; no real ``bw``, Keychain, or vault is involved.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import time
+from collections.abc import Callable
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import garak.server as garak_server
+from garak import bw_profile
+from garak.alerts import AlertManager
+from garak.audit import AuditWriter
+from garak.bw_profile import LKG_FILE_NAME, PROFILE_FILE_NAME
+from garak.clock import FakeClock
+from garak.config import GarakConfig, ListenerAddress
+from garak.errors import VaultLockedError, VaultLowDiskError, VaultUnauthenticatedError
+from garak.keystore import KeyStore
+from garak.master import FakeMasterProvider
+from garak.report import build_report
+from garak.server import GarakDaemon
+from garak.service import GarakService
+from garak.vault import BitwardenCLIAdapter, FieldSelector
+from tests.test_bw_profile_guard import (
+    ACCOUNT,
+    GIB,
+    SERVER_URL,
+    USER_ID,
+    authenticated_profile,
+    blank_default,
+    encode,
+    write_private,
+)
+from tests.conftest import make_short_tmpdir
+from tests.test_monitoring import _SyntheticAdminSocket, _SyntheticHTTPServer
+from tests import v122_helpers as fx
+
+MASTER = "fixture-master-v123"
+SESSION_KEY = "fixture-session-wrapped-key"
+PROFILE_SENTINELS = (
+    MASTER,
+    SESSION_KEY,
+    "fixture-access-token-sentinel-7a1",
+    "fixture-refresh-token-sentinel-7a2",
+    "fixture-private-key-sentinel-7a3",
+    "fixture-user-key-sentinel-7a4",
+    fx.PW_APPLE_HENRY,
+    fx.PW_APPLE_N3,
+    fx.PW_AMEX,
+)
+
+FAKE_BW = '''#!/usr/bin/env python3
+import base64, json, os, sys
+from pathlib import Path
+
+state_path = Path("__STATE__")
+calls_path = Path("__CALLS__")
+flags_dir = Path("__FLAGS__")
+uid = "__UID__"
+server_url = "__URL__"
+account = "__ACCOUNT__"
+
+state = json.loads(state_path.read_text(encoding="utf-8"))
+appdata = os.environ["BITWARDENCLI_APPDATA_DIR"]
+data_path = Path(appdata) / "data.json"
+lkg_path = Path(appdata) / "data.json.lkg"
+a = sys.argv[1:]
+stdin = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+
+def blank_default():
+    return {"global": {"environment": {"cloud": {"base": "https://api.bitwarden.com",
+            "identity": "https://identity.bitwarden.com"}, "region": "US", "flags": [False] * 400},
+            "installedVersion": "2025.12.1"}, "authenticatedAccounts": []}
+
+def classify():
+    try:
+        raw = data_path.read_bytes()
+    except OSError:
+        return "missing", None
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return "invalid", None
+    if not isinstance(doc, dict) or not doc.get("authenticatedAccounts"):
+        return "blank", doc
+    return "valid", doc
+
+def save(doc):
+    # Like the CLI: truncate and rewrite in place, never atomically.
+    with open(data_path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+    os.chmod(data_path, 0o600)
+
+def truncate():
+    raw = data_path.read_bytes()
+    with open(data_path, "wb") as fh:
+        fh.write(raw[: max(1, len(raw) // 3)])
+    os.chmod(data_path, 0o600)
+
+def flag(name):
+    path = flags_dir / name
+    if path.exists():
+        path.unlink()
+        return True
+    return False
+
+def save_state():
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+kind, doc = classify()
+with open(calls_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"argv": a, "data": kind, "lkg": lkg_path.exists(),
+                         "session": bool(os.environ.get("BW_SESSION"))}) + "\\n")
+
+if a[0] == "status":
+    if kind == "missing":
+        save(blank_default())
+        kind = "blank"
+    elif kind == "invalid" or flag("reinit"):
+        save(blank_default())
+        kind = "blank"
+    if kind == "blank":
+        print(json.dumps({"serverUrl": "https://api.bitwarden.com", "userEmail": None, "status": "unauthenticated"}))
+    else:
+        print(json.dumps({"serverUrl": server_url, "userEmail": account, "status": "locked"}))
+elif a[0] == "unlock":
+    env_name = a[a.index("--passwordenv") + 1]
+    if os.environ.get(env_name, "") != state["expected_master"]:
+        print("Invalid master password.", file=sys.stderr)
+        sys.exit(1)
+    if flag("enospc"):
+        truncate()
+        print("ENOSPC: no space left on device, write", file=sys.stderr)
+        sys.exit(1)
+    doc[uid]["keys"]["encrypted"]["masterKey_userKey_" + uid] = "__SESSION_KEY__"
+    save(doc)
+    state["unlock_calls"] = state.get("unlock_calls", 0) + 1
+    state["active_session"] = "fixture-session-%d" % state["unlock_calls"]
+    save_state()
+    print(state["active_session"])
+elif a[0] == "sync":
+    if os.environ.get("BW_SESSION") != state.get("active_session"):
+        print("Vault is locked.", file=sys.stderr)
+        sys.exit(1)
+    if state.get("invalidate_sync_once"):
+        state["invalidate_sync_once"] = False
+        state["active_session"] = None
+        save_state()
+        print("Vault is locked.", file=sys.stderr)
+        sys.exit(1)
+    if flag("enospc"):
+        truncate()
+        print("ENOSPC: no space left on device, write", file=sys.stderr)
+        sys.exit(1)
+    if flag("blank"):
+        save(blank_default())
+        print("Syncing complete.")
+        sys.exit(0)
+    if flag("garbage"):
+        with open(data_path, "wb") as fh:
+            fh.write(b"\\x00\\x01\\x02")
+        print("Syncing complete.")
+        sys.exit(0)
+    doc[uid]["data"]["sync"]["count"] += 1
+    save(doc)
+    print("Syncing complete.")
+elif a[0] == "lock":
+    if isinstance(doc, dict) and uid in doc:
+        doc[uid]["keys"]["encrypted"].pop("masterKey_userKey_" + uid, None)
+        save(doc)
+    print("Locked.")
+elif a[0] == "encode":
+    print(base64.b64encode(stdin).decode())
+elif a[0] == "list":
+    print(json.dumps(state[a[1]]))
+elif a[0] == "get":
+    matches = [item for item in state["items"] if item["id"] == a[2]]
+    if not matches:
+        print("Not found.", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == "create":
+    obj = json.loads(base64.b64decode(stdin))
+    if a[1] == "folder":
+        print(json.dumps({"object": "folder", "id": "folder-agent-created", "name": obj["name"]}))
+    else:
+        obj["id"] = "11111111-1111-4111-8111-000000000042"
+        state["items"].append(obj)
+        save_state()
+        print(json.dumps(obj))
+elif a[0] == "edit":
+    obj = json.loads(base64.b64decode(stdin))
+    obj["id"] = a[2]
+    state["items"] = [obj if item["id"] == a[2] else item for item in state["items"]]
+    save_state()
+    print(json.dumps(obj))
+else:
+    print("unknown command", a, file=sys.stderr)
+    sys.exit(1)
+'''
+
+
+class Rig:
+    """A real BitwardenCLIAdapter on a private home whose ``bw`` owns a profile."""
+
+    def __init__(self, short_home: Path, monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> None:
+        self.root = short_home.parent
+        self.home = short_home
+        self.state_path = self.root / "vault.json"
+        self.calls_path = self.root / "calls.jsonl"
+        self.flags_dir = self.root / "flags"
+        self.flags_dir.mkdir(mode=0o700)
+        binary = self.root / "fake-bw-v123"
+        self.clock = FakeClock()
+        self.config = GarakConfig(
+            home_dir=short_home,
+            listeners=(ListenerAddress("127.0.0.1", 18110),),
+            allowed_peers=frozenset({"127.0.0.1"}),
+            bw_binary=str(binary),
+            vault_url=SERVER_URL,
+            vault_account=ACCOUNT,
+            master_source="file",
+            master_file=self.root / "master",
+            **overrides,
+        )
+        self.config.validate()
+        self.state_path.write_text(json.dumps({
+            "items": fx.standard_items(),
+            "folders": [{"object": "folder", "id": "folder-personal", "name": "Personal"}],
+            "collections": [{"object": "collection", "id": "coll-work", "name": "Work"}],
+            "expected_master": MASTER,
+        }))
+        binary.write_text(
+            FAKE_BW.replace("__STATE__", str(self.state_path))
+            .replace("__CALLS__", str(self.calls_path))
+            .replace("__FLAGS__", str(self.flags_dir))
+            .replace("__UID__", USER_ID)
+            .replace("__URL__", SERVER_URL)
+            .replace("__ACCOUNT__", ACCOUNT)
+            .replace("__SESSION_KEY__", SESSION_KEY)
+        )
+        binary.chmod(0o700)
+        self.free = 1 << 40
+        monkeypatch.setattr(bw_profile, "free_disk_bytes", lambda path: self.free)
+        self.adapter = BitwardenCLIAdapter(self.config, FakeMasterProvider(master=MASTER), clock=self.clock)
+        self.adapter._profile.settle_seconds = 0.0
+        self.profile_dir = short_home / "bw-profile"
+        self.data_path = self.profile_dir / PROFILE_FILE_NAME
+        self.lkg_path = self.profile_dir / LKG_FILE_NAME
+        self.write_profile(authenticated_profile())
+        self.service: GarakService | None = None
+        self.alerts: AlertManager | None = None
+
+    def restart(self) -> BitwardenCLIAdapter:
+        """A fresh adapter on the same profile, as after a daemon restart (in-memory state gone)."""
+        self.adapter = BitwardenCLIAdapter(self.config, FakeMasterProvider(master=MASTER), clock=self.clock)
+        self.adapter._profile.settle_seconds = 0.0
+        if self.service is not None:
+            self.service.vault = self.adapter
+            self.adapter.set_audit_sink(self.service._audit_bw_profile)
+        return self.adapter
+
+    # -- profile -------------------------------------------------------------- #
+
+    def write_profile(self, payload: bytes | dict[str, Any], *, mode: int = 0o600, age: float = 30.0) -> None:
+        write_private(self.data_path, payload, mode=mode, age=age)
+
+    def profile_doc(self) -> dict[str, Any]:
+        return json.loads(self.data_path.read_bytes())
+
+    def set_flag(self, name: str) -> None:
+        (self.flags_dir / name).write_text("1")
+
+    def set_free(self, gib: float) -> None:
+        self.free = int(gib * GIB)
+
+    # -- fake bw bookkeeping -------------------------------------------------- #
+
+    def calls(self) -> list[dict[str, Any]]:
+        if not self.calls_path.exists():
+            return []
+        return [json.loads(line) for line in self.calls_path.read_text().splitlines() if line.strip()]
+
+    def argv(self) -> list[list[str]]:
+        return [call["argv"] for call in self.calls()]
+
+    # -- requests ------------------------------------------------------------- #
+
+    def arrive(self) -> None:
+        """Let the next request arrive after the previous sync started, as real requests do."""
+        self.clock.advance(1.0)
+
+    def fetch(self, name: str = "Amex UK", **kwargs: Any) -> str:
+        self.arrive()
+        return fetch(self.adapter, name, **kwargs)
+
+    # -- service -------------------------------------------------------------- #
+
+    def attach_service(self) -> GarakService:
+        keystore = KeyStore(self.config.db_path, self.config.verifier_key_path, root=self.home)
+        audit = AuditWriter(self.config.audit_dir, self.config.state_dir, root=self.home, clock=self.clock)
+        alerts = AlertManager(self.config.alerts_dir, root=self.home, clock=self.clock)
+        self.alerts = alerts
+        self.service = GarakService(
+            self.config, vault=self.adapter, keystore=keystore, audit=audit, alerts=alerts, clock=self.clock
+        )
+        return self.service
+
+    def audit_rows(self, operation: str | None = None) -> list[dict[str, Any]]:
+        assert self.service is not None
+        rows: list[dict[str, Any]] = []
+        for segment in sorted(self.config.audit_dir.glob("audit-*.jsonl")):
+            for line in segment.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rows.append(json.loads(line))
+        return [row for row in rows if operation is None or row.get("operation") == operation]
+
+    def audit_text(self) -> str:
+        assert self.service is not None
+        return "\n".join(p.read_text(encoding="utf-8") for p in sorted(self.config.audit_dir.glob("audit-*.jsonl")))
+
+    def shutdown(self) -> None:
+        if self.service is not None:
+            self.service.shutdown()
+            self.service = None
+
+
+@pytest.fixture
+def make_rig(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Rig]:
+    rigs: list[Rig] = []
+
+    def factory(**overrides: Any) -> Rig:
+        root = make_short_tmpdir("garak-v123-")
+        created = Rig(root / ".garak", monkeypatch, **overrides)
+        rigs.append(created)
+        return created
+
+    yield factory
+    for created in rigs:
+        created.shutdown()
+        shutil.rmtree(created.root, ignore_errors=True)
+
+
+def fetch(adapter: BitwardenCLIAdapter, name: str = "Amex UK", **kwargs: Any) -> str:
+    return adapter.fetch_field(
+        name,
+        FieldSelector("password"),
+        arrival_monotonic=adapter._clock.monotonic(),
+        timeout_seconds=20.0,
+        max_value_bytes=65536,
+        **kwargs,
+    )
+
+
+def mode_of(path: Path) -> int:
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+STATUS = ["status", "--nointeraction"]
+UNLOCK = ["unlock", "--passwordenv", "GARAK_BW_MASTER", "--raw", "--nointeraction"]
+SYNC = ["sync", "--nointeraction"]
+LOCK = ["lock", "--nointeraction"]
+
+
+# --------------------------------------------------------------------------- #
+# (a) Below the floor: no profile write is attempted, the refusal is audited
+# --------------------------------------------------------------------------- #
+
+
+def test_sync_is_skipped_below_the_disk_floor_and_audited(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.set_free(5)
+    rig.attach_service()
+
+    with pytest.raises(VaultLowDiskError) as caught:
+        rig.fetch()
+
+    assert (caught.value.health_state, caught.value.reason) == ("low_disk", "low_disk")
+    assert rig.calls() == []  # bw was never started, so nothing could touch data.json
+    # The startup check protected the valid profile first; then the floor refused the write.
+    assert [row["reason"] for row in rig.audit_rows("bw_profile")] == ["lkg_saved", "low_disk"]
+    refusal = rig.audit_rows("bw_profile")[1]
+    assert refusal["result"] == "error"
+    assert refusal["command"] == "status"  # the first command a cold fetch would have run
+    assert refusal["free_bytes"] == 5 * GIB
+    assert refusal["min_free_bytes"] == 10 * GIB
+    assert rig.profile_doc() == authenticated_profile()  # untouched
+    assert rig.adapter.check_health() == (False, "low_disk")
+
+
+def test_fetch_below_the_floor_is_a_clean_503_and_health_names_the_state(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.set_free(9.99)
+    service = rig.attach_service()
+    token = service.admin_create_key(agent_id="v123-low", agent_name="Low", scopes=["*"], peer_uid=os.geteuid())["token"]
+
+    rig.arrive()
+    response = service.handle_fetch(
+        peer_ip="127.0.0.1",
+        auth_header=f"Bearer {token}",
+        content_type="application/json",
+        raw_body=json.dumps({"name": "Amex UK"}).encode(),
+    )
+    health = service.handle_health("127.0.0.1")
+
+    assert (response.status, response.body["error"]) == (503, {"code": "unavailable"})
+    assert (health.status, health.body["state"]) == (503, "low_disk")
+    fetch_rows = [row for row in rig.audit_rows("fetch")]
+    assert [(row["http_status"], row["reason"], row["result"]) for row in fetch_rows] == [(503, "low_disk", "error")]
+    assert rig.calls() == []
+
+
+def test_warm_session_serves_a_recent_sync_but_never_syncs_below_the_floor(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig(fetch_sync_max_age_seconds=60.0)
+    rig.set_free(50)
+    assert rig.fetch() == fx.PW_AMEX  # establishes the session and the backup
+    rig.set_free(1)
+    # A read may reuse the fresh sync: only read-only commands run.
+    assert rig.fetch() == fx.PW_AMEX
+    assert rig.argv()[-2:] == [["list", "items", "--nointeraction"], ["get", "item", fx.ID_AMEX, "--nointeraction"]]
+    assert SYNC not in rig.argv()[-3:]
+
+    rig.clock.advance(120.0)  # the reuse window (60 s default in this rig) has passed
+    with pytest.raises(VaultLowDiskError) as caught:
+        rig.fetch()
+    assert caught.value.health_state == "low_disk"
+    assert rig.argv()[-1] == ["get", "item", fx.ID_AMEX, "--nointeraction"]  # no sync, no status after the refusal
+
+
+def test_create_rename_and_shutdown_lock_are_refused_below_the_floor(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.set_free(50)
+    assert rig.fetch() == fx.PW_AMEX
+    rig.set_free(2)
+    rig.calls_path.unlink()
+
+    with pytest.raises(VaultLowDiskError):
+        rig.adapter.create_item({"name": "new item", "type": 1, "login": {"password": "x"}}, timeout_seconds=20.0)
+    with pytest.raises(VaultLowDiskError):
+        rig.adapter.rename_item(name="Amex UK", new_name="Amex UK Ltd", timeout_seconds=20.0)
+    rig.adapter.lock_on_shutdown()
+
+    assert rig.calls() == []  # neither mutation nor the shutdown lock reached bw
+    assert rig.adapter.metrics()["low_disk_refusals"] == 3
+
+
+# --------------------------------------------------------------------------- #
+# (b) At or above the floor: sync proceeds
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("free_gib", [10, 10.5, 500])
+def test_sync_proceeds_at_or_above_the_floor(make_rig: Callable[..., Rig], free_gib: float) -> None:
+    rig = make_rig()
+    rig.set_free(free_gib)
+    rig.attach_service()
+
+    assert rig.fetch() == fx.PW_AMEX
+
+    assert rig.argv() == [STATUS, UNLOCK, SYNC, ["list", "items", "--nointeraction"], ["get", "item", fx.ID_AMEX, "--nointeraction"]]
+    # Only the first-ever backup is marked; the floor held, so there is nothing else to report.
+    assert [(row["result"], row["reason"], row["command"]) for row in rig.audit_rows("bw_profile")] == [
+        ("ok", "lkg_saved", "startup")
+    ]
+    assert rig.adapter.check_health() == (True, "ready")
+
+
+def test_floor_comes_from_the_configuration(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig(min_free_disk_bytes=2 * GIB)
+    rig.set_free(2)
+    assert rig.fetch() == fx.PW_AMEX
+    rig.set_free(1.9)
+    rig.clock.advance(120.0)
+    with pytest.raises(VaultLowDiskError):
+        rig.fetch()
+    assert rig.argv()[-1] == ["get", "item", fx.ID_AMEX, "--nointeraction"]
+
+
+# --------------------------------------------------------------------------- #
+# (c) A valid profile is backed up atomically, 0600, before the first write
+# --------------------------------------------------------------------------- #
+
+
+def test_backup_exists_before_every_profile_write_and_is_0600(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    assert not rig.lkg_path.exists()
+
+    assert rig.fetch() == fx.PW_AMEX
+
+    calls = rig.calls()
+    assert [call["argv"] for call in calls][:3] == [STATUS, UNLOCK, SYNC]
+    # status initialises/migrates, unlock and sync rewrite: each saw the backup already in place.
+    assert all(call["lkg"] is True for call in calls), calls
+    assert mode_of(rig.lkg_path) == 0o600
+    assert mode_of(rig.data_path) == 0o600
+    # The backup follows the sync that just ran, so it holds the newest authenticated profile.
+    assert rig.lkg_path.read_bytes() == rig.data_path.read_bytes()
+    assert rig.profile_doc()[USER_ID]["data"]["sync"]["count"] == 1
+    assert rig.profile_doc()[USER_ID]["keys"]["encrypted"]["masterKey_userKey_" + USER_ID] == SESSION_KEY
+    assert sorted(p.name for p in rig.profile_dir.iterdir()) == [PROFILE_FILE_NAME, LKG_FILE_NAME]
+    assert rig.adapter.metrics()["profile_backup_saves"] == 3  # before the first command, after unlock, after sync
+    assert rig.adapter.metrics()["profile_backup_age_seconds"] is not None
+
+
+def test_backup_is_created_on_startup_before_any_bw_command(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.attach_service()
+    assert not rig.lkg_path.exists()
+
+    rig.adapter.recover_profile_on_startup()
+
+    assert rig.lkg_path.read_bytes() == rig.data_path.read_bytes()
+    assert mode_of(rig.lkg_path) == 0o600
+    assert rig.calls() == []
+    assert rig.audit_rows("bw_profile")[0]["reason"] == "lkg_saved"
+    assert rig.audit_rows("bw_profile")[0]["command"] == "startup"
+
+
+def test_backup_is_never_left_half_written(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.attach_service()
+    for _ in range(2):
+        assert rig.fetch() == fx.PW_AMEX
+    assert rig.fetch("apple.com", match_username=fx.USERNAME_HENRY) == fx.PW_APPLE_HENRY
+    rig.adapter.rename_item(name="apple.com", new_name="apple.com (n3)", match_username=fx.USERNAME_N3, timeout_seconds=20.0)
+    rig.adapter.lock_on_shutdown()
+
+    assert sorted(p.name for p in rig.profile_dir.iterdir()) == [PROFILE_FILE_NAME, LKG_FILE_NAME]
+    assert mode_of(rig.lkg_path) == 0o600
+    assert rig.lkg_path.read_bytes() == rig.data_path.read_bytes()  # current after the final lock
+
+
+# --------------------------------------------------------------------------- #
+# (d) An invalid or blank profile never replaces the backup
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("payload", ["blank", "truncated", "garbage", "wrong_server"])
+def test_invalid_profile_never_overwrites_the_backup(make_rig: Callable[..., Rig], payload: str) -> None:
+    rig = make_rig()
+    assert rig.fetch() == fx.PW_AMEX
+    backup = rig.lkg_path.read_bytes()
+    assert json.loads(backup)[USER_ID]["data"]["sync"]["count"] == 1
+    if payload == "blank":
+        rig.write_profile(blank_default())
+    elif payload == "truncated":
+        rig.write_profile(backup[: len(backup) // 3])
+    elif payload == "garbage":
+        rig.write_profile(b"\x00\x01\x02")
+    else:
+        rig.write_profile(authenticated_profile(server="https://127.0.0.1:9999"))
+
+    rig.adapter._profile.before_bw("sync")
+
+    assert rig.lkg_path.read_bytes() == backup  # the last known good survived
+    assert rig.data_path.read_bytes() == backup  # and is back in place
+
+
+def test_blank_default_on_disk_self_heals_on_the_next_fetch(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.attach_service()
+    assert rig.fetch() == fx.PW_AMEX
+    rig.write_profile(blank_default())  # what the CLI leaves after reinitialising a corrupt profile
+    rig.calls_path.unlink()
+
+    assert rig.fetch() == fx.PW_AMEX  # not a 503 unauthenticated
+
+    # The session is warm, so the next command is the sync; it ran against the repaired profile.
+    assert rig.argv() == [SYNC, ["list", "items", "--nointeraction"], ["get", "item", fx.ID_AMEX, "--nointeraction"]]
+    assert rig.calls()[0]["data"] == "valid"
+    assert rig.profile_doc()[USER_ID]["data"]["sync"]["count"] == 2
+    rows = [row for row in rig.audit_rows("bw_profile") if row["reason"] == "lkg_restored"]
+    assert [(row["reason"], row["command"], row.get("profile_state")) for row in rows] == [
+        ("lkg_restored", "sync", "unauthenticated")
+    ]
+
+
+def test_blank_profile_without_a_backup_is_reported_once_and_not_backed_up(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.write_profile(blank_default())
+    rig.attach_service()
+    with pytest.raises(VaultUnauthenticatedError):
+        rig.fetch()
+    assert not rig.lkg_path.exists()
+    rows = rig.audit_rows("bw_profile")
+    assert [(row["result"], row["reason"], row.get("profile_state"), row.get("backup_state")) for row in rows] == [
+        ("error", "lkg_restore_failed", "unauthenticated", "missing")
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# (e) bw truncates / wipes data.json: automatic atomic restore, audited
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("flag", "profile_state"),
+    [("enospc", "invalid_json"), ("blank", "unauthenticated"), ("garbage", "invalid_json")],
+)
+def test_damaged_sync_is_restored_from_the_backup_and_the_fetch_recovers(
+    make_rig: Callable[..., Rig], flag: str, profile_state: str
+) -> None:
+    rig = make_rig()
+    service = rig.attach_service()
+    token = service.admin_create_key(agent_id="v123-damage", agent_name="Damage", scopes=["*"], peer_uid=os.geteuid())["token"]
+    assert rig.fetch() == fx.PW_AMEX
+    backup = rig.lkg_path.read_bytes()
+    rig.calls_path.unlink()
+    rig.set_flag(flag)
+
+    rig.arrive()
+    response = service.handle_fetch(
+        peer_ip="127.0.0.1",
+        auth_header=f"Bearer {token}",
+        content_type="application/json",
+        raw_body=json.dumps({"name": "Amex UK"}).encode(),
+    )
+
+    assert (response.status, response.body["value"]) == (200, fx.PW_AMEX)
+    argv = rig.argv()
+    calls = rig.calls()
+    # The failed sync, then one recovery against the repaired profile, then the retry.
+    assert argv[0] == SYNC and calls[0]["data"] == "valid"  # the backup was current when the write began
+    assert argv[1] == STATUS and calls[1]["data"] == "valid"  # restored before bw ran again
+    assert argv[2:5] == [UNLOCK, SYNC, ["list", "items", "--nointeraction"]]
+    assert argv[5:] == [["get", "item", fx.ID_AMEX, "--nointeraction"]]
+    assert rig.data_path.read_bytes() != backup  # the retried sync advanced the profile ...
+    assert rig.lkg_path.read_bytes() == rig.data_path.read_bytes()  # ... and the backup followed
+    assert rig.profile_doc()[USER_ID]["data"]["sync"]["count"] == 2
+    assert mode_of(rig.data_path) == 0o600
+    rows = rig.audit_rows("bw_profile")
+    restored = [row for row in rows if row["reason"] == "lkg_restored"]
+    assert len(restored) == 1
+    assert restored[0]["result"] == "ok"
+    assert restored[0]["command"] == "sync"
+    assert restored[0]["profile_state"] == profile_state
+    assert restored[0]["size_bytes"] == len(backup)
+    assert [row["http_status"] for row in rig.audit_rows("fetch")] == [200]
+    assert rig.adapter.metrics()["profile_restores"] == 1
+
+
+def test_status_reinitialising_the_profile_is_undone_before_it_can_strand_the_daemon(make_rig: Callable[..., Rig]) -> None:
+    """The 2026-12-13 sequence: a sync loses the session, the CLI finds a corrupt profile on
+    its next start and rewrites it to a blank default, and the broker stays unauthenticated."""
+    rig = make_rig()
+    rig.attach_service()
+    assert rig.fetch() == fx.PW_AMEX
+    backup = rig.lkg_path.read_bytes()
+    state = json.loads(rig.state_path.read_text())
+    state["invalidate_sync_once"] = True
+    rig.state_path.write_text(json.dumps(state))
+    rig.set_flag("reinit")
+    rig.calls_path.unlink()
+
+    with pytest.raises(VaultLockedError):  # the single recovery is spent on the repair
+        rig.fetch()
+
+    argv = rig.argv()
+    calls = rig.calls()
+    assert [call["argv"] for call in calls] == [SYNC, STATUS]
+    assert calls[0]["data"] == "valid"  # the backup was current when the failing sync began
+    assert calls[1]["data"] == "valid"  # the repair came before the CLI looked again
+    assert rig.profile_doc()[USER_ID]["data"]["sync"]["count"] == 1  # the backup, not the blank default
+    assert rig.data_path.read_bytes() == backup
+    rows = [row for row in rig.audit_rows("bw_profile") if row["reason"] == "lkg_restored"]
+    assert [(row["reason"], row["command"], row.get("profile_state")) for row in rows] == [("lkg_restored", "status", "unauthenticated")]
+
+    rig.calls_path.unlink()
+    rig.clock.advance(60.0)  # past the recovery backoff
+    assert rig.fetch() == fx.PW_AMEX
+    assert rig.argv()[:3] == [STATUS, UNLOCK, SYNC]
+    assert rig.adapter.check_health() == (True, "ready")
+
+
+def test_unlock_that_runs_out_of_space_is_restored_and_reported(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.attach_service()
+    rig.set_flag("enospc")
+
+    with pytest.raises(VaultLockedError):
+        rig.fetch()
+
+    assert rig.argv()[0] == STATUS
+    assert rig.profile_doc() == authenticated_profile()  # the truncated unlock write was undone
+    rows = rig.audit_rows("bw_profile")
+    assert ("lkg_restored", "unlock", "invalid_json") in [
+        (row["reason"], row["command"], row.get("profile_state")) for row in rows
+    ]
+    rig.set_free(50)
+    assert rig.fetch() == fx.PW_AMEX
+
+
+def test_deleting_the_backup_while_the_profile_is_valid_is_repaired_before_the_next_write(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.attach_service()
+    assert rig.fetch() == fx.PW_AMEX
+    rig.lkg_path.unlink()
+    rig.set_flag("blank")  # the next sync wipes the profile
+    rig.calls_path.unlink()
+
+    assert rig.fetch() == fx.PW_AMEX  # the backup had been re-created first, so the wipe was undone
+
+    assert rig.calls()[0]["lkg"] is True  # re-created before the sync ran
+    assert rig.adapter.metrics()["profile_restores"] == 1
+    # Startup save, the undo, then the first save of the stretch that follows a restore.
+    assert [row["reason"] for row in rig.audit_rows("bw_profile")] == ["lkg_saved", "lkg_restored", "lkg_saved"]
+
+
+def test_wipe_with_an_unusable_backup_fails_closed_and_says_so(make_rig: Callable[..., Rig]) -> None:
+    """Without a usable backup a wipe cannot be undone; the broker must not trust the
+    session bw reported, and the operator must see why in the audit log."""
+    rig = make_rig()
+    rig.attach_service()
+    assert rig.fetch() == fx.PW_AMEX
+    rig.lkg_path.unlink()
+    os.symlink(rig.root / "elsewhere", rig.lkg_path)  # a symlink is never written through or restored from
+    rig.set_flag("blank")
+    rig.calls_path.unlink()
+
+    with pytest.raises(VaultUnauthenticatedError):
+        rig.fetch()
+
+    assert [call["argv"] for call in rig.calls()] == [SYNC, STATUS]
+    assert rig.calls()[1]["data"] == "blank"
+    failures = [
+        (row["reason"], row["command"], row.get("backup_state"))
+        for row in rig.audit_rows("bw_profile")
+        if row["result"] == "error"
+    ]
+    assert failures == [
+        ("lkg_save_failed", "sync", None),
+        ("lkg_restore_failed", "sync", "unsafe"),
+    ]
+    assert json.loads(rig.data_path.read_bytes())["authenticatedAccounts"] == []
+
+
+# --------------------------------------------------------------------------- #
+# (f) Startup: a profile damaged while the daemon was down is restored
+# --------------------------------------------------------------------------- #
+
+
+def _damage_while_down(rig: Rig) -> bytes:
+    assert rig.fetch() == fx.PW_AMEX
+    backup = rig.lkg_path.read_bytes()
+    rig.write_profile(backup[: len(backup) // 2], age=600.0)
+    return backup
+
+
+def test_startup_recovery_restores_a_profile_damaged_while_down(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    backup = _damage_while_down(rig)
+    rig.attach_service()
+    rig.restart()
+    rig.calls_path.unlink()
+
+    rig.adapter.recover_profile_on_startup()
+
+    assert rig.data_path.read_bytes() == backup
+    assert mode_of(rig.data_path) == 0o600
+    assert rig.calls() == []
+    rows = rig.audit_rows("bw_profile")
+    assert [(row["result"], row["reason"], row["command"], row.get("profile_state")) for row in rows] == [
+        ("ok", "lkg_restored", "startup", "invalid_json")
+    ]
+    assert rig.fetch() == fx.PW_AMEX
+    assert rig.calls()[0]["data"] == "valid"
+
+
+def test_first_bw_command_performs_the_startup_repair_lazily(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    backup = _damage_while_down(rig)
+    rig.attach_service()
+    rig.restart()
+    rig.calls_path.unlink()
+
+    assert rig.fetch() == fx.PW_AMEX
+
+    assert rig.calls()[0]["argv"] == STATUS and rig.calls()[0]["data"] == "valid"
+    assert rig.data_path.read_bytes() != backup  # the fetch's own sync advanced the repaired profile
+    rows = rig.audit_rows("bw_profile")
+    assert [(row["reason"], row["command"]) for row in rows] == [("lkg_restored", "startup"), ("lkg_saved", "sync")]
+
+
+def test_daemon_start_repairs_the_profile_before_the_listeners_go_live(make_rig: Callable[..., Rig], monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = make_rig()
+    backup = _damage_while_down(rig)
+    order: list[str] = []
+    monkeypatch.setattr(garak_server, "MultiListenerHTTPServer", _SyntheticHTTPServer)
+    monkeypatch.setattr(garak_server, "AdminSocketServer", _SyntheticAdminSocket)
+    monkeypatch.setattr(rig.adapter, "recover_profile_on_startup", lambda: (order.append("recover"), None)[1])
+    daemon = GarakDaemon(rig.config, vault=rig.adapter, clock=rig.clock)
+    service = daemon.service
+    monkeypatch.setattr(service, "start_health_monitor", lambda: order.append("monitor"))
+    monkeypatch.setattr(service, "record_broker_start", lambda: (order.append("record"), True)[1])
+
+    daemon.start()
+    try:
+        assert order == ["recover", "record", "monitor"]
+    finally:
+        daemon.stop()
+
+
+def test_daemon_startup_without_a_backup_still_starts_fail_closed(make_rig: Callable[..., Rig], monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = make_rig()
+    rig.write_profile(blank_default())  # damaged before the daemon ever ran: no backup exists
+    assert not rig.lkg_path.exists()
+    monkeypatch.setattr(garak_server, "MultiListenerHTTPServer", _SyntheticHTTPServer)
+    monkeypatch.setattr(garak_server, "AdminSocketServer", _SyntheticAdminSocket)
+
+    daemon = GarakDaemon(rig.config, vault=rig.adapter, clock=rig.clock)
+    daemon.start()
+    try:
+        status_code, state = daemon.service.poll_health_once()
+        assert (status_code, state) == (503, "unauthenticated")
+    finally:
+        daemon.stop()
+
+
+def test_daemon_startup_survives_a_guard_fault(make_rig: Callable[..., Rig], monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = make_rig()
+    monkeypatch.setattr(garak_server, "MultiListenerHTTPServer", _SyntheticHTTPServer)
+    monkeypatch.setattr(garak_server, "AdminSocketServer", _SyntheticAdminSocket)
+
+    def boom() -> None:
+        raise RuntimeError("fixture guard fault")
+
+    monkeypatch.setattr(rig.adapter, "recover_profile_on_startup", boom)
+    daemon = GarakDaemon(rig.config, vault=rig.adapter, clock=rig.clock)
+    daemon.start()
+    try:
+        assert daemon.service.poll_health_once() == (200, "ready")
+    finally:
+        daemon.stop()
+
+
+# --------------------------------------------------------------------------- #
+# Alerts, reports, status, and leak hygiene
+# --------------------------------------------------------------------------- #
+
+
+def test_low_disk_is_a_health_state_that_alerts_and_reports_by_name(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    service = rig.attach_service()
+    rig.set_free(1)
+
+    assert service.poll_health_once() == (503, "low_disk")
+    rig.clock.advance(300.0)
+    assert service.poll_health_once() == (503, "low_disk")
+
+    alerts = rig.alerts.list_alerts()
+    not_ready = [event for event in alerts if event["rule"] == "health_not_ready"]
+    assert len(not_ready) == 1
+    assert not_ready[0]["health_state"] == "low_disk"
+    assert not_ready[0]["severity"] == "critical"
+    transitions = [row for row in rig.audit_rows("health") if row.get("kind") == "health_transition"]
+    assert [(row["result"], row["reason"], row["state"]) for row in transitions] == [("error", "low_disk", "low_disk")]
+
+    rig.set_free(50)
+    rig.clock.advance(10.0)  # past the health result cache
+    assert service.poll_health_once() == (200, "ready")  # recovery starts; the incident stays open
+    assert [event for event in rig.alerts.list_alerts() if event["rule"] == "health_recovered"] == []
+    rig.clock.advance(300.0)
+    assert service.poll_health_once() == (200, "ready")  # ready held for a full threshold
+    recovered = [event for event in rig.alerts.list_alerts() if event["rule"] == "health_recovered"]
+    assert len(recovered) == 1 and recovered[0]["health_state"] == "ready"
+
+    report = build_report(
+        rig.config.audit_dir,
+        alerts_dir=rig.config.alerts_dir,
+        root=rig.home,
+        from_utc=rig.clock.utc_now() - timedelta(hours=1),
+        to_utc=rig.clock.utc_now() + timedelta(seconds=1),
+    )
+    assert report["lifecycle"]["by_kind"]["health_transition"] == 2
+    lifecycle = [event for event in report["lifecycle"]["events"] if event["kind"] == "health_transition"]
+    assert [(event.get("previous_state"), event.get("state")) for event in lifecycle] == [  # newest first
+        ("low_disk", "ready"),
+        (None, "low_disk"),
+    ]
+
+
+def test_admin_status_reports_the_floor_backup_and_counters(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    service = rig.attach_service()
+    assert rig.fetch() == fx.PW_AMEX
+    rig.write_profile(blank_default())
+    assert rig.fetch() == fx.PW_AMEX  # one restore
+    rig.set_free(0)
+    rig.clock.advance(120.0)
+    with pytest.raises(VaultLowDiskError):
+        rig.fetch()
+
+    metrics = service.admin_status(peer_uid=os.geteuid())["metrics"]
+
+    assert metrics["min_free_disk_bytes"] == 10 * GIB
+    assert metrics["disk_free_bytes"] is not None  # real host value, unrelated to the floor probe
+    assert metrics["profile_restores"] == 1
+    assert metrics["low_disk_refusals"] == 1
+    assert metrics["profile_backup_age_seconds"] is not None
+
+
+def test_profile_events_and_audit_never_carry_profile_or_vault_contents(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    service = rig.attach_service()
+    token = service.admin_create_key(agent_id="v123-leak", agent_name="Leak", scopes=["*"], peer_uid=os.geteuid())["token"]
+    assert rig.fetch() == fx.PW_AMEX
+    rig.set_flag("blank")
+    assert rig.fetch() == fx.PW_AMEX
+    rig.write_profile(blank_default())
+    assert rig.fetch("apple.com", match_username=fx.USERNAME_HENRY) == fx.PW_APPLE_HENRY
+    rig.set_free(0)
+    rig.clock.advance(120.0)
+    service.handle_fetch(
+        peer_ip="127.0.0.1",
+        auth_header=f"Bearer {token}",
+        content_type="application/json",
+        raw_body=json.dumps({"name": "Amex UK"}).encode(),
+    )
+
+    text = rig.audit_text()
+    assert [row["reason"] for row in rig.audit_rows("bw_profile") if row["reason"] == "lkg_restored"] == ["lkg_restored", "lkg_restored"]
+    for sentinel in PROFILE_SENTINELS:
+        assert sentinel not in text, sentinel[:24]
+    assert ACCOUNT not in text
+    assert "fixture-session-2" not in text
+    events_text = json.dumps(rig.adapter._profile.metrics())
+    assert all(sentinel not in events_text for sentinel in PROFILE_SENTINELS)
+
+
+def test_first_run_without_a_profile_initialises_blank_and_backs_nothing_up(make_rig: Callable[..., Rig]) -> None:
+    """Before the operator logs in there is nothing to protect: no backup is made from a blank
+    profile, and the broker reports unauthenticated exactly as before."""
+    rig = make_rig()
+    rig.data_path.unlink()
+    rig.attach_service()
+
+    with pytest.raises(VaultUnauthenticatedError):
+        rig.fetch()
+
+    assert rig.argv() == [STATUS]
+    assert json.loads(rig.data_path.read_bytes())["authenticatedAccounts"] == []  # `bw status` created it
+    assert not rig.lkg_path.exists()
+    rows = rig.audit_rows("bw_profile")
+    assert [(row["result"], row["reason"], row.get("profile_state"), row.get("backup_state")) for row in rows] == [
+        ("error", "lkg_restore_failed", "unauthenticated", "missing")
+    ]
+
+
+def test_startup_recovery_never_waits_for_a_busy_profile_lock(make_rig: Callable[..., Rig]) -> None:
+    """Doctor or an operator's bw may hold the profile lock when garakd starts."""
+    import fcntl
+
+    rig = make_rig()
+    backup = _damage_while_down(rig)
+    rig.attach_service()
+    holder = os.open(rig.config.bw_lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        started = time.monotonic()
+        rig.restart().recover_profile_on_startup()
+        assert time.monotonic() - started < 2.0
+        assert rig.data_path.read_bytes() != backup  # left to the first bw call
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+
+    rig.restart().recover_profile_on_startup()
+    assert rig.data_path.read_bytes() == backup
+    assert rig.audit_rows("bw_profile")[-1]["reason"] == "lkg_restored"

@@ -53,6 +53,25 @@ def test_release_docs_describe_v100_implicit_port_and_account_migration():
     ) in docs
 
 
+def test_release_docs_describe_v123_profile_protection() -> None:
+    docs = _readme_compact()
+
+    assert "## Version 1.2.3" in docs
+    for phrase in (
+        "`min_free_disk_bytes` (default 10 GiB, `10737418240`; `GARAK_MIN_FREE_DISK_BYTES`; `0` disables the floor)",
+        "Below it garakd starts no `bw` command that can rewrite the profile",
+        "`bw-profile/data.json.lkg`: write to a temp file, `fsync`, `chmod 0600`, `rename`, directory `fsync`",
+        "is never written from a profile that is not valid",
+        "restored atomically (same sequence, 0600)",
+        "The blank default has no accounts and is never valid",
+        "Nothing from the file is logged or audited: events carry reason codes and byte counts only",
+        "Doctor never repairs anything itself",
+    ):
+        assert phrase in docs, phrase
+    assert "GARAK_MIN_FREE_DISK_BYTES" in docs
+    assert "`vault_unavailable`, `low_disk`, or `shutting_down`" in docs
+
+
 def test_fixture_sample_credential_fetches_through_harness(
     harness: TestHarness,
 ):

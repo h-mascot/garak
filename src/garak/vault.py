@@ -11,9 +11,10 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
 
 from garak import DEFAULT_VAULT_ACCOUNT, DEFAULT_VAULT_URL
+from garak.bw_profile import ProfileGuard
 from garak.clock import Clock, SystemClock
 from garak.config import GarakConfig
 from garak.errors import (
@@ -514,6 +515,10 @@ class BitwardenCLIAdapter:
     - Serializes all CLI operations under an in-process lock and cross-process flock.
     - Passes master only via short-lived child env (`--passwordenv`), never in argv.
     - Never calls `bw logout`; calls `bw lock` on orderly shutdown.
+    - Guards the profile file: below the configured free-space floor no `bw`
+      command that can rewrite bw-profile/data.json runs, a last-known-good
+      copy (data.json.lkg) is kept current before every such command, and a
+      damaged data.json is restored from it before the next command.
     - The read path never mutates the vault.  Create and rename are explicit,
       role-gated operations whose encoded payload travels over stdin, never argv.
     - Never includes stdout/stderr payloads in exceptions or logs.
@@ -538,6 +543,9 @@ class BitwardenCLIAdapter:
         self._recovery_backoff_until: float = 0.0
         self._unlock_count: int = 0
         self._unlock_recovery_count: int = 0
+        # Disk floor, profile validation, and last-known-good backup.  Every
+        # _run_bw call is bracketed by it under the locks held by the caller.
+        self._profile = ProfileGuard(config)
         # Name -> UUID index (metadata only, never values). See item_index_ttl_seconds.
         self._index: dict[str, list[str]] | None = None
         self._index_built_at: float | None = None
@@ -579,6 +587,35 @@ class BitwardenCLIAdapter:
             env[BW_MASTER_ENV_VAR] = master
         return env
 
+    def set_audit_sink(self, sink: Callable[[dict[str, Any]], None] | None) -> None:
+        """Receive profile-protection events (disk floor, backup, restore).
+
+        Each event is a value-free dict with ``result`` and ``reason`` keys plus
+        byte counts; the service projects it into a ``bw_profile`` audit row.
+        """
+        self._profile.set_event_sink(sink)
+
+    def recover_profile_on_startup(self) -> None:
+        """Validate the on-disk profile once and restore it from the backup if damaged.
+
+        Runs under the same in-process lock and profile flock as every `bw`
+        call.  The first `bw` call would do the same check lazily; the daemon
+        calls this before its listeners go live so a damaged profile is
+        repaired before anything observes the broker.  The flock is only
+        tried without waiting: when another holder (doctor, an operator's
+        ``bw``) has it, startup does not block and the first ``bw`` call
+        performs the check instead.
+        """
+        with self._op_lock:
+            try:
+                flock_fd = self._acquire_profile_flock(blocking=False)
+            except BlockingIOError:
+                return
+            try:
+                self._profile.startup()
+            finally:
+                self._release_profile_flock(flock_fd)
+
     def _run_bw(
         self,
         args: list[str],
@@ -587,6 +624,46 @@ class BitwardenCLIAdapter:
         session: str | None = None,
         master: str | None = None,
         input_bytes: bytes | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        command = args[0] if args else ""
+        # Before a profile write: refuse below the free-space floor and make
+        # sure the last-known-good copy holds the current authenticated
+        # profile.  After any command: restore it when bw damaged data.json.
+        try:
+            self._profile.before_bw(command)
+        except VaultError:
+            raise
+        except Exception as exc:
+            raise VaultUnavailableError("profile_guard_failed") from exc
+        try:
+            rc, stdout, stderr = self._spawn_bw(
+                args, timeout=timeout, session=session, master=master, input_bytes=input_bytes
+            )
+        except VaultError:
+            self._profile_after_bw(command)
+            raise
+        if self._profile_after_bw(command):
+            # bw damaged data.json (and the backup restored it, when one was
+            # usable): whatever session or state this call produced is gone,
+            # and the caller's single recovery (status, unlock, sync) retries
+            # against the repaired profile or reports the CLI's own answer.
+            raise VaultLockedError("session_invalidated")
+        return int(rc), stdout, stderr
+
+    def _profile_after_bw(self, command: str) -> bool:
+        try:
+            return self._profile.after_bw(command)
+        except Exception as exc:
+            raise VaultUnavailableError("profile_guard_failed") from exc
+
+    def _spawn_bw(
+        self,
+        args: list[str],
+        *,
+        timeout: float,
+        session: str | None,
+        master: str | None,
+        input_bytes: bytes | None,
     ) -> tuple[int, bytes, bytes]:
         cmd = [self._config.bw_binary, *args]
         env = self._base_env(session=session, master=master)
@@ -1072,6 +1149,7 @@ class BitwardenCLIAdapter:
                     "unauthenticated",
                     "wrong_server",
                     "master_unavailable",
+                    "low_disk",
                 ):
                     result = (False, self._last_health_state)
                 else:
@@ -1496,6 +1574,7 @@ class BitwardenCLIAdapter:
             "unlock_count": self._unlock_count,
             "unlock_recovery_count": self._unlock_recovery_count,
             "sync_ok": self._sync_ok,
+            **self._profile.metrics(),
         }
 
 

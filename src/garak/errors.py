@@ -95,6 +95,18 @@ class VaultUnavailableError(VaultError):
         super().__init__("vault_unavailable", reason)
 
 
+class VaultLowDiskError(VaultError):
+    """Free space on the profile filesystem is below ``min_free_disk_bytes``.
+
+    Raised before a ``bw`` command that can rewrite ``bw-profile/data.json`` is
+    started, so a full disk can never truncate the authenticated profile.
+    Read-only ``bw`` commands and an already-unlocked session are unaffected.
+    """
+
+    def __init__(self, reason: str = "low_disk") -> None:
+        super().__init__("low_disk", reason)
+
+
 class VaultMalformedResponseError(VaultUnavailableError):
     """The vault CLI returned malformed or wrongly typed output."""
 

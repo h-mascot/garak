@@ -38,6 +38,7 @@ os.environ.update(
 
 from garak.alerts import AlertManager
 from garak.audit import AuditWriter
+from garak import bw_profile
 from garak.http_server import _POST_ROUTES
 from garak.clock import FakeClock
 from garak.config import GarakConfig, ListenerAddress
@@ -194,6 +195,16 @@ def deny_inet_sockets(monkeypatch: pytest.MonkeyPatch):
         raise AssertionError("public tests must not resolve network endpoints")
 
     monkeypatch.setattr(socket, "getaddrinfo", deny_getaddrinfo)
+
+
+@pytest.fixture(autouse=True)
+def ample_free_disk(monkeypatch: pytest.MonkeyPatch):
+    """Keep the profile-write disk floor independent of the host's real free space.
+
+    The floor guards ``bw`` commands that rewrite the Bitwarden profile; every
+    adapter test runs with a nominal 1 TiB free unless a test lowers it.
+    """
+    monkeypatch.setattr(bw_profile, "free_disk_bytes", lambda path: 1 << 40)
 
 
 @pytest.fixture

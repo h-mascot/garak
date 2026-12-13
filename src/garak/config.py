@@ -22,6 +22,7 @@ from garak import (
     DEFAULT_KEYCHAIN_HELPER,
     DEFAULT_KEYCHAIN_SERVICE,
     DEFAULT_LISTENERS,
+    DEFAULT_MIN_FREE_DISK_BYTES,
     DEFAULT_SERVER_READ_TIMEOUT_SECONDS,
     DEFAULT_VAULT_ACCOUNT,
     DEFAULT_VAULT_URL,
@@ -379,6 +380,10 @@ class GarakConfig:
     # of 503. Fetches are unaffected: they still sync with the full budget once the sync is stale.
     health_slow_sync_grace_seconds: float = 0.0
     recovery_backoff_seconds: float = 30.0
+    # Free-space floor (bytes) on the filesystem holding bw-profile/data.json.
+    # Below it garakd runs no `bw` command that can rewrite the profile, so a
+    # full disk cannot truncate the authenticated profile. 0 disables the floor.
+    min_free_disk_bytes: int = DEFAULT_MIN_FREE_DISK_BYTES
     rate_limit_max_requests: int = 60
     rate_limit_window_seconds: float = 60.0
     audit_max_bytes: int = 10 * 1024 * 1024
@@ -527,6 +532,7 @@ class GarakConfig:
             (self.audit_max_bytes, "audit_max_bytes", 256),
             (self.rapid_reads_threshold, "rapid_reads_threshold", 1),
             (self.repeated_denials_threshold, "repeated_denials_threshold", 1),
+            (self.min_free_disk_bytes, "min_free_disk_bytes", 0),
         )
         for value, label, minimum in int_values:
             number = _require_int(value, label=label)
@@ -578,6 +584,8 @@ class GarakConfig:
             raise ConfigError("alert_coalesce_seconds", "out_of_range")
         if not isinstance(self.allow_ephemeral_ports, bool):
             raise ConfigError("allow_ephemeral_ports", "invalid_boolean")
+        if self.min_free_disk_bytes > 1 << 62:
+            raise ConfigError("min_free_disk_bytes", "out_of_range")
         _validate_alerts_shape(self.alerts)
         if strict:
             _validate_alerts_strict(self.alerts)
@@ -676,6 +684,7 @@ class GarakConfig:
             "background_sync_interval_seconds",
             "health_slow_sync_grace_seconds",
             "recovery_backoff_seconds",
+            "min_free_disk_bytes",
             "rate_limit_max_requests",
             "rate_limit_window_seconds",
             "audit_max_bytes",
@@ -749,10 +758,15 @@ class GarakConfig:
             "audit_max_bytes",
             "rapid_reads_threshold",
             "repeated_denials_threshold",
+            "min_free_disk_bytes",
         )
         for key in integer_keys:
             if key in data:
                 _require_int(data[key], label=key)
+        if "min_free_disk_bytes" in data and (
+            data["min_free_disk_bytes"] < 0 or data["min_free_disk_bytes"] > 1 << 62
+        ):
+            raise ConfigError("min_free_disk_bytes", "out_of_range")
         number_keys = (
             "read_timeout_seconds",
             "health_check_timeout_seconds",
@@ -831,6 +845,7 @@ class GarakConfig:
             "background_sync_interval_seconds",
             "health_slow_sync_grace_seconds",
             "recovery_backoff_seconds",
+            "min_free_disk_bytes",
             "rate_limit_max_requests",
             "rate_limit_window_seconds",
             "audit_max_bytes",
