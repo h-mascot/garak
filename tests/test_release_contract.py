@@ -72,13 +72,19 @@ def test_release_docs_describe_v123_profile_protection() -> None:
         "`user_<id>_token_accessToken` is non-empty (a lingering `user_<id>_token_refreshToken` alone proves nothing, exactly as in `bw status`)",
         "no other account's record, token, or email is ever consulted",
         "(no active id, the account entry with an empty email, no access token) prove no account and are never valid",
-        # The active environment decides the server, failing closed.
+        # The active environment decides the server, failing closed, and the layout alone says where it is read.
+        "The layout alone decides where that environment is read, as it decides the account",
+        "`user_<id>_environment_environment` alone (when that key is missing or empty the CLI consults nothing else and reports a null `serverUrl`, so the profile is `wrong_server`",
         "A cloud region decides by itself (`US` is `bitwarden.com`, `vault.bitwarden.com`, or `api.bitwarden.com`; `EU` is their `.eu` counterparts; whatever stale URLs are stored beside it)",
         "a self-hosted region is decided by its `base` URL",
+        "nor for a `base` that is not a usable URL at all (`wrong_server` outright)",
         "A profile with no environment at all is `wrong_server`, and so is a configured `vault_url` that is not a usable origin: the check fails closed",
-        # The directory and the probe.
+        # The directory, the file, and the probe.
         "`bw-profile/` itself is validated before every profile read and write",
-        "a `data.json` that cannot be inspected (`EACCES`, `ENOTDIR`, `ELOOP`) is `unsafe`, never mistaken for a missing one",
+        "fails the command as `profile_guard_failed` (`/health` answers `vault_unavailable` at once, whatever a recent sync says) instead of letting `bw` read through it",
+        "only a `bw-profile/` that does not exist yet passes, never a home that is itself a symlink",
+        "A `data.json` that is not a regular file owned by the running user (a symlink, FIFO or device, a directory, a foreign-owned file) or that cannot be inspected (`EACCES`, `ENOTDIR`, `ELOOP`) is `unsafe`, never mistaken for a missing one",
+        "it is never written over, the refusal is audited once as `lkg_restore_failed` (`profile_state` `unsafe`), and no `bw` command is started against it either",
         "the measurement is taken through a descriptor of the very directory that was inspected",
         "`/health` names `low_disk` at once",
         "reports `metrics.disk_free_bytes` on `bw-profile/`'s own filesystem",

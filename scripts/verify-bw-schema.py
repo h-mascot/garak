@@ -16,6 +16,11 @@ own profile, never ``~/.garak``, no server and no credential) and checks that
   id pointing at an account that holds no token: the CLI's own
   ``AuthService`` reports ``unauthenticated`` for each, and so must the
   validator;
+* the same profile with its ``user_<id>_environment_environment`` missing or
+  empty while ``global_environment_environment`` still names the configured
+  server: the CLI consults no other record and reports a null ``serverUrl``
+  (which the broker and doctor refuse), so the validator must call it
+  ``wrong_server`` rather than accept the global record's server;
 * ``bw config server https://bitwarden.com``, which the CLI records as the
   ``US`` cloud region (``{"region": "US", "urls": null}``), and the
   validator's reading of both cloud regions for the hosts the CLI uses for
@@ -220,6 +225,34 @@ def main() -> int:
         write_profile(data_path, configured)
         rc, answer, stderr = run_bw(args.bw, appdata, "status")
         checks.check("real bw status: the restored authenticated profile is locked again", rc == 0 and answer is not None and answer.get("status") == "locked", json.dumps(answer) if answer else "")
+
+        # 3d. The environment is read from the active account's own key alone.  ``status`` is a
+        # local-only command: the synthetic tokens are never sent anywhere, whatever server the
+        # CLI would resolve.
+        for name, own in (("missing", None), ("empty", {})):
+            state = json.loads(json.dumps(configured))
+            if own is None:
+                del state[f"user_{uid}_environment_environment"]
+            else:
+                state[f"user_{uid}_environment_environment"] = own
+            assert state["global_environment_environment"]["urls"]["base"] == SERVER
+            write_profile(data_path, state)
+            verdict = validate_profile_file(data_path, expected_server_url=SERVER, expected_account=EMAIL)
+            checks.check(f"validator: per-account environment {name} beside a global one naming the server is wrong_server", verdict.reason == "wrong_server", verdict.reason)
+            rc, answer, stderr = run_bw(args.bw, appdata, "status")
+            checks.check(
+                f"real bw status with the per-account environment {name}: serverUrl is null, not the global record's server",
+                rc == 0 and answer is not None and answer.get("serverUrl") is None
+                and answer.get("status") == "locked" and answer.get("userId") == uid and answer.get("userEmail") == EMAIL,
+                json.dumps(answer) if answer else (stderr.splitlines() or [""])[-1][:120],
+            )
+        write_profile(data_path, configured)
+        rc, answer, stderr = run_bw(args.bw, appdata, "status")
+        checks.check(
+            "real bw status: the restored authenticated profile is on the configured server again",
+            rc == 0 and answer is not None and answer.get("status") == "locked" and answer.get("serverUrl") == SERVER,
+            json.dumps(answer) if answer else (stderr.splitlines() or [""])[-1][:120],
+        )
 
         # 4. `bw logout`: the account entry survives with an empty email; the refresh token lingers.
         rc, _answer, stderr = run_bw(args.bw, appdata, "logout")

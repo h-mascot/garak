@@ -748,8 +748,8 @@ def test_read_only_commands_never_read_through_a_profile_directory_swapped_for_a
     assert (response.status, response.body["error"]) == (503, {"code": "unavailable"})
     assert rig.calls() == []  # bw never started, so nothing was read through the symlink
     assert [(row["http_status"], row["reason"]) for row in rig.audit_rows("fetch")] == [(503, "vault_unavailable")]
-    rig.clock.advance(61.0)  # past sync_health_max_age_seconds: the probe must run bw, and cannot
-    assert rig.adapter.check_health() == (False, "vault_unavailable")
+    assert service.handle_health("127.0.0.1").status == 503  # no 60 s window of 200 ready
+    assert rig.adapter.check_health() == (False, "vault_unavailable")  # at once, while the last sync is still young
     assert rig.calls() == []
 
 
@@ -773,6 +773,218 @@ def test_a_profile_directory_that_cannot_be_inspected_fails_closed_before_bw_run
     assert caught.value.reason == "profile_guard_failed"
     assert rig.calls() == []
     assert rig.adapter.check_health() == (False, "vault_unavailable")
+
+
+def test_a_home_swapped_for_a_symlink_is_refused_even_where_no_profile_directory_exists_behind_it(make_rig: Callable[..., Rig]) -> None:
+    """The swallow of the third review: ``validate_private_dir`` refused the symlinked home, but the
+    missing ``bw-profile/`` behind it passed for a fresh install, and with the floor disabled and a
+    warm session the read-only commands ran bw through the symlink."""
+    rig = make_rig(fetch_sync_max_age_seconds=60.0, min_free_disk_bytes=0)
+    assert rig.fetch() == fx.PW_AMEX
+    rig.calls_path.unlink()
+    moved = rig.root / "moved-home"
+    rig.home.rename(moved)
+    elsewhere = rig.root / "elsewhere"
+    (elsewhere / "state").mkdir(mode=0o700, parents=True)  # a home the lock file can live in, without a profile
+    rig.home.symlink_to(elsewhere, target_is_directory=True)
+    assert not (rig.home / "bw-profile").exists()
+
+    with pytest.raises(VaultUnavailableError) as caught:
+        rig.fetch()  # the recent sync is reused: list and get are all it would run
+
+    assert caught.value.reason == "profile_guard_failed"
+    assert rig.calls() == []  # bw never started through the symlinked home
+    assert not (rig.home / "bw-profile").exists()  # and nothing was created behind it
+    assert sorted(p.name for p in (moved / "bw-profile").iterdir()) == [PROFILE_FILE_NAME, LKG_FILE_NAME]
+    assert rig.adapter.check_health() == (False, "vault_unavailable")
+    assert rig.calls() == []
+
+
+# --------------------------------------------------------------------------- #
+# (a4) An unsafe data.json is refused before bw runs, as the directory is;
+#      a profile-guard refusal is named by /health at once
+# --------------------------------------------------------------------------- #
+
+
+def plant_unsafe_data(rig: Rig, obstacle: str) -> None:
+    """What an operator or an attacker may leave in place of data.json."""
+    rig.data_path.unlink()
+    if obstacle == "symlink":
+        os.symlink(rig.root / "elsewhere.json", rig.data_path)
+    elif obstacle == "fifo":
+        os.mkfifo(rig.data_path, 0o600)
+    else:
+        rig.data_path.mkdir(mode=0o700)
+
+
+def remove_unsafe_data(rig: Rig, obstacle: str) -> None:
+    if obstacle == "directory":
+        os.rmdir(rig.data_path)
+    else:
+        os.unlink(rig.data_path)
+
+
+@pytest.mark.parametrize("obstacle", ["symlink", "fifo", "directory"])
+def test_bw_never_runs_against_an_unsafe_data_json_and_the_next_fetch_recovers_once_it_is_put_right(
+    make_rig: Callable[..., Rig], obstacle: str
+) -> None:
+    """The blocker of the third review: the guard never wrote over such a file, but bw was still
+    started against it, and Node would have followed the symlink or blocked on the FIFO."""
+    rig = make_rig()
+    rig.attach_service()
+    assert rig.fetch() == fx.PW_AMEX
+    backup = rig.lkg_path.read_bytes()
+    rig.calls_path.unlink()
+    plant_unsafe_data(rig, obstacle)
+
+    with pytest.raises(VaultUnavailableError) as caught:
+        rig.fetch()  # a warm session: the sync is the first command this fetch would run
+
+    assert caught.value.reason == "profile_guard_failed"
+    assert rig.calls() == []  # the CLI never saw the path
+    assert rig.lkg_path.read_bytes() == backup  # never restored over whatever sits there
+    st = os.lstat(rig.data_path)
+    kind = {"symlink": stat.S_ISLNK, "fifo": stat.S_ISFIFO, "directory": stat.S_ISDIR}[obstacle]
+    assert kind(st.st_mode)
+    assert not (rig.root / "elsewhere.json").exists()  # nothing was created through the symlink
+    assert rig.adapter.check_health() == (False, "vault_unavailable")
+    assert rig.calls() == []  # the probe's own sync was refused before bw could start
+    assert rig.adapter._sync_ok is False
+    assert [
+        (row["command"], row.get("profile_state"), row.get("backup_state"))
+        for row in rig.audit_rows("bw_profile")
+        if row["reason"] == "lkg_restore_failed"
+    ] == [("sync", "unsafe", "not_consulted")]
+
+    # An operator puts the file back: the next fetch runs against it, and health recovers.
+    remove_unsafe_data(rig, obstacle)
+    rig.write_profile(rig.initial_profile)
+    assert rig.fetch() == fx.PW_AMEX
+    assert rig.argv()[0] == SYNC
+    assert rig.adapter.check_health() == (True, "ready")
+
+
+@pytest.mark.parametrize("damage", ["symlinked_directory", "permissive_directory", "symlinked_data_json", "fifo_data_json"])
+def test_health_names_vault_unavailable_at_once_after_a_profile_guard_refusal(make_rig: Callable[..., Rig], damage: str) -> None:
+    """The warm adapter of the third review: a sync younger than ``sync_health_max_age_seconds`` kept
+    answering ``ready`` for up to 60 s while every fetch failed ``profile_guard_failed``."""
+    rig = make_rig(fetch_sync_max_age_seconds=60.0)
+    assert rig.fetch() == fx.PW_AMEX
+    assert rig.adapter.check_health() == (True, "ready")
+    rig.calls_path.unlink()
+    if damage == "symlinked_directory":
+        swap_profile_dir_for_symlink(rig)
+    elif damage == "permissive_directory":
+        os.chmod(rig.profile_dir, 0o755)
+    else:
+        plant_unsafe_data(rig, damage.removesuffix("_data_json"))
+
+    with pytest.raises(VaultUnavailableError) as caught:
+        rig.fetch()  # the recent sync is reused: only list and get would run, and neither does
+
+    assert caught.value.reason == "profile_guard_failed"
+    assert rig.calls() == []  # bw never started
+    assert rig.adapter._sync_ok is False
+    assert rig.adapter._last_health_state == "vault_unavailable"
+    assert rig.clock.monotonic() - rig.adapter._last_sync_completed_at < 60.0  # inside the health max age
+    assert rig.adapter.check_health() == (False, "vault_unavailable")  # at once, not on the strength of that sync
+    assert rig.calls() == []  # and the probe's own sync was refused before bw could start
+    # The same answer while a fetch holds the lock (the contention fast-path).
+    assert rig.adapter._op_lock.acquire(blocking=False)
+    try:
+        assert rig.adapter.check_health() == (False, "vault_unavailable")
+    finally:
+        rig.adapter._op_lock.release()
+
+
+def test_daemon_start_with_an_unsafe_data_json_starts_fail_closed_and_names_it(make_rig: Callable[..., Rig], monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = make_rig()
+    plant_unsafe_data(rig, "symlink")
+    monkeypatch.setattr(garak_server, "MultiListenerHTTPServer", _SyntheticHTTPServer)
+    monkeypatch.setattr(garak_server, "AdminSocketServer", _SyntheticAdminSocket)
+    daemon = GarakDaemon(rig.config, vault=rig.adapter, clock=rig.clock)
+    daemon.start()
+    try:
+        assert daemon.service.poll_health_once() == (503, "vault_unavailable")
+        assert rig.calls() == []  # bw was never started against it, at startup or since
+        assert os.readlink(rig.data_path) == str(rig.root / "elsewhere.json")  # left exactly as found
+        assert not (rig.root / "elsewhere.json").exists()
+    finally:
+        daemon.stop()
+    refusals = []
+    for segment in sorted(rig.config.audit_dir.glob("audit-*.jsonl")):  # the daemon's own audit writer
+        for line in segment.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                if row.get("operation") == "bw_profile" and row.get("reason") == "lkg_restore_failed":
+                    refusals.append((row["command"], row.get("profile_state")))
+    assert refusals == [("startup", "unsafe")]  # the lazy startup check, reported once
+
+
+# --------------------------------------------------------------------------- #
+# (a5) /health never serves a cached ready answer across a low_disk flip
+# --------------------------------------------------------------------------- #
+
+
+def test_health_never_serves_a_cached_ready_answer_across_a_low_disk_refusal(make_rig: Callable[..., Rig]) -> None:
+    """The end state of the race: a contended check stored ``(True, "ready")`` just after a fetch on
+    the lock was refused by the floor and dropped the cache."""
+    rig = make_rig()
+    assert rig.fetch() == fx.PW_AMEX
+    assert rig.adapter.check_health() == (True, "ready")
+    rig.calls_path.unlink()
+    rig.set_free(1)
+    with pytest.raises(VaultLowDiskError):
+        rig.fetch()
+    assert rig.adapter._last_health_state == "low_disk"
+    rig.adapter._health_cached_result = (True, "ready")  # the racer's answer, within the result cache's TTL
+    rig.adapter._health_cached_at = rig.clock.monotonic()
+
+    assert rig.adapter.check_health() == (False, "low_disk")  # not the stale cached ready
+    assert rig.adapter._health_cached_result == (False, "low_disk")
+    assert rig.calls() == []
+
+
+def test_a_ready_answer_a_contended_check_computed_before_a_low_disk_refusal_is_not_served_again(
+    make_rig: Callable[..., Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The race itself: ``check_health()`` cannot get ``_op_lock`` because a fetch holds it, reads a
+    fresh sync, and the fetch is refused by the floor before the check stores its ready answer."""
+    rig = make_rig()
+    assert rig.fetch() == fx.PW_AMEX
+    rig.clock.advance(10.0)  # past the result cache: the next check computes its own answer
+    rig.calls_path.unlink()
+    rig.set_free(1)
+    real_lock = rig.adapter._op_lock
+
+    class LockHeldByTheFetch:
+        """``_op_lock`` as the contended check finds it: never acquired."""
+
+        def acquire(self, *_args: Any, **_kwargs: Any) -> bool:
+            return False
+
+    real_fresh = rig.adapter._sync_fresh_for_health
+
+    def fresh_then_refused(now: float) -> bool:
+        fresh = real_fresh(now)  # the contended check's answer, from the recent sync ...
+        monkeypatch.setattr(rig.adapter, "_op_lock", real_lock)  # ... then the fetch holding the lock runs into the floor
+        try:
+            with pytest.raises(VaultLowDiskError):
+                rig.fetch()
+        finally:
+            monkeypatch.setattr(rig.adapter, "_op_lock", LockHeldByTheFetch())
+        return fresh
+
+    monkeypatch.setattr(rig.adapter, "_op_lock", LockHeldByTheFetch())
+    monkeypatch.setattr(rig.adapter, "_sync_fresh_for_health", fresh_then_refused)
+    assert rig.adapter.check_health() == (True, "ready")  # the racer's own answer
+    monkeypatch.setattr(rig.adapter, "_op_lock", real_lock)
+    monkeypatch.setattr(rig.adapter, "_sync_fresh_for_health", real_fresh)
+    assert rig.adapter._last_health_state == "low_disk"
+    assert rig.adapter._health_cached_result == (True, "ready")  # stored after the refusal had dropped the cache
+
+    assert rig.adapter.check_health() == (False, "low_disk")  # and never served from the cache
+    assert rig.calls() == []
 
 
 # --------------------------------------------------------------------------- #

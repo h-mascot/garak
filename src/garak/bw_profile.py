@@ -306,11 +306,20 @@ def _named_origins(*blocks: Any) -> set[tuple[str, str, int]]:
     return origins
 
 
-def _base_origin(block: Any) -> tuple[str, str, int] | None:
-    """The origin of the ``base`` URL stored on ``block``, when it is a usable URL."""
-    if isinstance(block, dict) and isinstance(block.get("base"), str):
-        return _url_origin(block["base"])
-    return None
+def _base_origin(block: Any) -> tuple[bool, tuple[str, str, int] | None]:
+    """``(stored, origin)`` for the ``base`` URL on ``block``.
+
+    ``stored`` is True once a non-blank ``base`` string is stored: the CLI
+    derives every other URL from it, so it is the server whether or not it
+    parses, and one that does not (``origin`` None) is a server that cannot
+    be the configured one.  Absent, null, or blank stores no base URL
+    (``stored`` False).
+    """
+    if not isinstance(block, dict) or not isinstance(block.get("base"), str):
+        return False, None
+    if not block["base"].strip():
+        return False, None
+    return True, _url_origin(block["base"])
 
 
 def _server_state(
@@ -325,17 +334,19 @@ def _server_state(
     even when ``urls`` is empty or all null, and any URLs stored beside such a
     region are stale leftovers that are ignored.  A self-hosted (or unnamed)
     region names its server by the ``base`` URL: whichever of ``urls.base``,
-    the legacy ``global.environmentUrls`` record, or ``base`` directly on the
-    block (as older CLIs stored it) holds one decides alone, since the CLI
+    the legacy ``selfHosted`` record, the legacy ``global.environmentUrls``
+    record, or ``base`` directly on the block (as older CLIs stored it)
+    holds one decides alone, since the CLI
     derives every other URL from it, so an auxiliary URL (``icons``,
     ``notifications``) can never vouch for a server the base URL points away
-    from.  Only when no record holds a base URL do the remaining stored URLs
-    count, taken from ``urls``, ``selfHosted``, URLs placed directly on the
-    block, and the legacy ``global.environmentUrls`` record.  With no
-    environment record at all, or none holding a usable URL, there is no
-    match.  Origins are compared rather than exact strings because the CLI
-    stores several path-suffixed URLs (``/api``, ``/identity``, ``/icons``)
-    for one server.
+    from, nor excuse a ``base`` that is not a usable URL at all: that is
+    ``wrong_server`` outright.  Only when no record stores a base URL (absent,
+    null, or blank) do the remaining stored URLs count, taken from ``urls``,
+    ``selfHosted``, URLs placed directly on the block, and the legacy
+    ``global.environmentUrls`` record.  With no environment record at all, or
+    none holding a usable URL, there is no match.  Origins are compared
+    rather than exact strings because the CLI stores several path-suffixed
+    URLs (``/api``, ``/identity``, ``/icons``) for one server.
     """
     block = environment if isinstance(environment, dict) else {}
     region = block.get("region")
@@ -345,9 +356,9 @@ def _server_state(
             return "ok" if expected in cloud else "wrong_server"
     urls = block.get("urls")
     # Every record that may hold the server's own URLs, most specific first.
-    for record in (urls, legacy_urls, block):
-        base = _base_origin(record)
-        if base is not None:
+    for record in (urls, block.get("selfHosted"), legacy_urls, block):
+        stored, base = _base_origin(record)
+        if stored:
             return "ok" if base == expected else "wrong_server"
     origins = _named_origins(
         urls,
@@ -360,26 +371,26 @@ def _server_state(
     return "ok" if expected in origins else "wrong_server"
 
 
-def _decides_environment(block: Any) -> bool:
-    return isinstance(block, dict) and bool(block)
-
-
 def _active_environment(document: dict[str, Any], user_id: str | None) -> tuple[Any, Any]:
-    """The environment block that governs the active account, most specific first.
+    """The environment block that governs the active account, and the legacy URL record.
 
-    A per-account block (``user_<userId>_environment_environment``) wins over
-    the global one (``global_environment_environment``), which in turn wins
-    over the legacy ``global.environment``.  The second item is the legacy
-    ``global.environmentUrls`` record, which only accompanies the legacy
-    global block (older CLIs kept the server's URLs there instead).
+    The state version decides the layout and the layout alone decides where
+    the environment is read, exactly as it does for the account.  A
+    stateVersion >= 60 document keeps it under
+    ``user_<userId>_environment_environment`` and nowhere else: the CLI of
+    that version consults no other record, so a
+    ``global_environment_environment`` left beside a missing or empty
+    per-account key never stands in for it (``bw status`` reports a null
+    ``serverUrl`` for such a profile, which the broker and doctor both
+    refuse).  A legacy document keeps it under ``global.environment``, with
+    the server's URLs possibly in the sibling ``global.environmentUrls``.
+    Nothing crosses over between the two.  The second item is that legacy
+    record; it accompanies the legacy block only.
     """
-    if user_id is not None:
-        own = document.get(user_state_key(user_id, ENVIRONMENT_STATE, "environment"))
-        if _decides_environment(own):
-            return own, None
-    global_block = document.get(STATE_KEY_ENVIRONMENT)
-    if _decides_environment(global_block):
-        return global_block, None
+    if _flat_layout_governs(document):
+        if user_id is None:
+            return None, None
+        return document.get(user_state_key(user_id, ENVIRONMENT_STATE, "environment")), None
     global_state = document.get("global")
     if not isinstance(global_state, dict):
         return None, None
@@ -623,20 +634,28 @@ def validate_profile_file(
 # File access
 # --------------------------------------------------------------------------- #
 
+# Identity of a file for the guard's caches: device, inode, mode, owner, size,
+# and both timestamps.
+_Signature = tuple[int, ...]
 
-def _signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
 
+def _signature(st: os.stat_result) -> _Signature:
+    """What a cached verdict or backup is keyed by.
 
-def _absent(path: Path) -> bool:
-    """Whether ``path`` does not exist at all (as opposed to being unusable)."""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    return False
+    Mode and owner are carried explicitly, not left to ``st_ctime_ns`` to
+    reveal: a ``chmod`` or ``chown`` is then noticed even on a filesystem
+    whose timestamp granularity would hide it in the same tick as the read
+    that cached the verdict, at no extra syscall.
+    """
+    return (
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_mode),
+        int(st.st_uid),
+        int(st.st_size),
+        int(st.st_mtime_ns),
+        int(st.st_ctime_ns),
+    )
 
 
 def _read_private_regular_file(
@@ -796,7 +815,7 @@ def atomic_write_0600(path: Path, data: bytes, *, root: Path) -> None:
 
 @dataclass(frozen=True)
 class _CacheEntry:
-    signature: tuple[int, int, int, int, int]
+    signature: _Signature
     verdict: ProfileVerdict
     digest: bytes | None
 
@@ -814,6 +833,11 @@ class _Outcome:
 
     valid: bool
     restored: bool
+    #: data.json is not a regular file of ours (a symlink, a FIFO or device, a
+    #: directory, a foreign-owned file) or cannot be inspected at all.  The
+    #: backup was not written over it, and no ``bw`` command may be started
+    #: against it: the CLI would read or rewrite whatever the path leads to.
+    unsafe: bool = False
 
 
 class ProfileGuard:
@@ -833,14 +857,15 @@ class ProfileGuard:
         self._expected_account: str | None = config.vault_account
         self._min_free_bytes = int(config.min_free_disk_bytes)
         self._sink: Callable[[dict[str, Any]], None] | None = None
-        # Last validated data.json, keyed by its (dev, ino, size, mtime, ctime)
-        # so an unchanged file is never re-read or re-parsed.
+        # Last validated data.json, keyed by its (dev, ino, mode, uid, size,
+        # mtime, ctime) signature so an unchanged file is never re-read or
+        # re-parsed.
         self._cache: _CacheEntry | None = None
         self._lkg_digest: bytes | None = None
         # The backup file we last wrote or validated, by the same signature, so
         # an in-place rewrite (truncation, a blank default written over it) is
         # noticed even though owner, mode, and inode are unchanged.
-        self._lkg_signature: tuple[int, int, int, int, int] | None = None
+        self._lkg_signature: _Signature | None = None
         self._lkg_known = False
         self._startup_done = False
         # Whether data.json was a valid profile when the current bw command
@@ -876,15 +901,29 @@ class ProfileGuard:
     # -- entry points --------------------------------------------------------- #
 
     def startup(self) -> None:
-        """Validate the on-disk profile once and restore it from the backup if damaged."""
-        valid = self._protect("startup").valid
-        self._valid_before = valid
-        # Only a completed pass counts: a pass that raised is repeated by the
-        # first command instead of being skipped as already done.
+        """Validate the on-disk profile once and restore it from the backup if damaged.
+
+        Raises ``SecurityPathError`` for an unsafe profile directory or
+        data.json (see :meth:`before_bw`).  Only a completed pass counts as
+        done: one that raised is repeated by the first ``bw`` command instead
+        of being skipped as already done.
+        """
+        self._protect_pass("startup")
         self._startup_done = True
 
     def before_bw(self, command: str) -> None:
-        """Run before ``bw <command>`` starts; raises ``VaultLowDiskError`` below the floor.
+        """Run before ``bw <command>`` starts.
+
+        Raises ``VaultLowDiskError`` below the floor, and
+        ``SecurityPathError("path", "unsafe")`` when data.json is unsafe:
+        not a regular file owned by the effective UID (a symlink, a FIFO or
+        device, a directory, a foreign-owned file) or not inspectable at all.
+        Such a file is never written over (the backup is not consulted) and
+        the refusal is audited once as ``lkg_restore_failed``; nor is ``bw``
+        started against it, since the CLI would read or rewrite whatever the
+        path leads to (it follows symlinks and blocks on a FIFO), where
+        doctor and this guard both refuse to.  Read-only commands and a
+        disabled floor included.
 
         The first call in a process is the startup check (labelled as such in
         its events); later calls protect this command.  A damaged profile is
@@ -894,7 +933,7 @@ class ProfileGuard:
         window before it is treated as damaged.
         """
         if self._startup_done:
-            self._valid_before = self._protect(command).valid
+            self._protect_pass(command)
         else:
             self.startup()
         if command not in READ_ONLY_COMMANDS:
@@ -907,8 +946,12 @@ class ProfileGuard:
         data.json: the file was restored from the backup, or it was valid when
         the command started and is not any more (no backup to restore from).
         A profile that was already unusable keeps the CLI's own answer.  The
-        writer that just exited is garakd's own child, so a freshly modified
-        damaged file is repaired at once rather than after the settle window.
+        file's state never raises here: an unsafe data.json is left exactly
+        as bw or an operator left it, reported True when the profile was
+        valid before the command, and the next ``before_bw`` refuses to run
+        bw against it.  The writer that just exited is garakd's own child, so
+        a freshly modified damaged file is repaired at once rather than after
+        the settle window.
         """
         outcome = self._protect(command, settle=False)
         return outcome.restored or (self._valid_before and not outcome.valid)
@@ -995,9 +1038,10 @@ class ProfileGuard:
         such as ``EACCES``, ``ENOTDIR``, ``ELOOP``, or ``EIO`` is ``unsafe``
         like any other file that must not be written over.  Content is
         returned only when the file was read in this call.  The cache is keyed
-        by (dev, ino, size, mtime, ctime) so a file that did not change is
-        neither re-read nor re-parsed, and it is dropped whenever the file
-        is not usable so no earlier verdict outlives the state it described.
+        by the (dev, ino, mode, uid, size, mtime, ctime) signature so a file
+        that did not change is neither re-read nor re-parsed, and it is
+        dropped whenever the file is not usable so no earlier verdict
+        outlives the state it described.
         """
         self._validate_profile_dir()
         path = self._data_path
@@ -1033,14 +1077,21 @@ class ProfileGuard:
         """Refuse a profile directory that is not the private directory of ours.
 
         Raises ``SecurityPathError`` for a ``bw-profile/`` that is a symlink, a
-        non-directory, permissive, or foreign-owned, on every path.  A directory
-        that does not exist yet is not refused: that is a missing profile, which
-        the floor's walk-up and the restore handle like a missing file.
+        non-directory, permissive, or foreign-owned, on every path.  Only a
+        directory that does not exist yet is let through: that is a missing
+        profile, which the floor's walk-up and the restore handle like a
+        missing file.  ``validate_private_dir`` inspects every component from
+        the home down for symlinks before it stats the directory, so its
+        ``unavailable`` raised from ``FileNotFoundError`` means the home and
+        every existing component are real directories and only ``bw-profile/``
+        itself is missing.  Nothing else passes for absent: a home swapped for
+        a symlink (even one leading somewhere without a ``bw-profile/``) is
+        ``symlink`` and is refused like any other unsafe directory.
         """
         try:
             validate_private_dir(self._profile_dir, root=self._root)
-        except SecurityPathError:
-            if _absent(self._profile_dir):
+        except SecurityPathError as exc:
+            if exc.reason_code == "unavailable" and isinstance(exc.__cause__, FileNotFoundError):
                 return
             raise
 
@@ -1081,6 +1132,13 @@ class ProfileGuard:
         self._keep_backup_current(command, snapshot)
         return _Outcome(valid=True, restored=False)
 
+    def _protect_pass(self, command: str) -> None:
+        """One protection pass before a command runs, ending in a refusal when data.json is unsafe."""
+        outcome = self._protect(command)
+        self._valid_before = outcome.valid
+        if outcome.unsafe:
+            raise SecurityPathError("path", "unsafe")
+
     def _keep_backup_current(self, command: str, snapshot: _Snapshot) -> None:
         """Write the backup when it does not already hold this valid content."""
         if snapshot.digest is None or self._lkg_is_current(snapshot.digest):
@@ -1111,10 +1169,12 @@ class ProfileGuard:
     def _lkg_present(self) -> bool:
         """Cheap check that the backup is still the 0600 regular file we wrote or validated.
 
-        Owner, mode, and the (dev, ino, size, mtime, ctime) signature must all
-        match what was last written or inspected, so a file rewritten in place
-        (truncated, or overwritten with a blank default) is not mistaken for
-        the backup merely because its inode and mode survived.
+        Owner, mode, and the (dev, ino, mode, uid, size, mtime, ctime)
+        signature must all match what was last written or inspected, so a
+        file rewritten in place (truncated, or overwritten with a blank
+        default) is not mistaken for the backup merely because its inode and
+        mode survived, nor one whose mode or owner changed within the same
+        timestamp tick as the last look.
         """
         try:
             st = os.lstat(self._lkg_path)
@@ -1167,7 +1227,7 @@ class ProfileGuard:
         return 0 <= age < FRESH_MODIFICATION_SECONDS
 
     def _refuse_unsafe(self, command: str) -> _Outcome:
-        """Never write over a data.json that is not a regular file of ours."""
+        """Never write over a data.json that is not a regular file of ours; report it once."""
         if not self._no_backup_reported:
             self._no_backup_reported = True
             self._emit(
@@ -1177,7 +1237,7 @@ class ProfileGuard:
                 profile_state="unsafe",
                 backup_state="not_consulted",
             )
-        return _Outcome(valid=False, restored=False)
+        return _Outcome(valid=False, restored=False, unsafe=True)
 
     def _restore(self, command: str, reason: str, *, settle: bool) -> _Outcome:
         if reason == "unsafe":

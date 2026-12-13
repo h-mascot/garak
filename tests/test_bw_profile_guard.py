@@ -561,6 +561,39 @@ def test_the_base_url_decides_the_server_before_any_auxiliary_url(environment: d
 
 
 @pytest.mark.parametrize(
+    "malformed",
+    ["not-a-url", "127.0.0.1:8443", "ftp://127.0.0.1", "https://", "https://127.0.0.1:9999/a b", "https://127.0.0.1:99999999"],
+)
+def test_a_stored_base_url_that_is_not_a_usable_url_is_wrong_server_outright(malformed: str) -> None:
+    """A base URL that is stored but does not parse is a server that cannot be the configured one:
+    an auxiliary URL naming the configured server must not vouch for it, in any record."""
+    # urls.base beside auxiliary URLs of the configured server (the flat-key layout).
+    flat = bw_authenticated(
+        user_id=USER_ID, email=ACCOUNT, server=None, region="Self-hosted",
+        cloud_urls={"base": malformed, "api": SERVER_URL + "/api", "identity": SERVER_URL + "/identity", "icons": SERVER_URL + "/icons"},
+    )
+    assert validate_profile_bytes(encode(flat), expected_server_url=SERVER_URL) == "wrong_server"
+
+    # base directly on the legacy global.environment block.
+    legacy_direct = authenticated_profile()
+    del legacy_direct["global"]["environment"]
+    legacy_direct["global"]["environment"] = {"base": malformed, "api": SERVER_URL + "/api", "identity": SERVER_URL + "/identity"}
+    assert validate_profile_bytes(encode(legacy_direct), expected_server_url=SERVER_URL) == "wrong_server"
+
+    # The legacy selfHosted record under global.environment, its other URLs naming the configured server.
+    legacy_self_hosted = authenticated_profile()
+    legacy_self_hosted["global"]["environment"]["selfHosted"]["base"] = malformed
+    assert validate_profile_bytes(encode(legacy_self_hosted), expected_server_url=SERVER_URL) == "wrong_server"
+
+    # The legacy sibling global.environmentUrls record.
+    legacy_sibling = authenticated_profile()
+    del legacy_sibling["global"]["environment"]
+    legacy_sibling["global"]["environment"] = {"region": "Self-hosted"}
+    legacy_sibling["global"]["environmentUrls"] = {"base": malformed, "webVault": SERVER_URL, "api": SERVER_URL + "/api"}
+    assert validate_profile_bytes(encode(legacy_sibling), expected_server_url=SERVER_URL) == "wrong_server"
+
+
+@pytest.mark.parametrize(
     ("where", "urls", "reason"),
     [
         # Older CLIs kept the URLs directly on global.environment ...
@@ -657,24 +690,46 @@ def test_self_hosted_region_must_name_the_configured_origin(region: str | None, 
     assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL) == reason
 
 
-def test_per_account_environment_takes_precedence_over_the_global_one() -> None:
-    # The global block still names the configured server, but the account logged into the EU cloud.
+def test_the_state_version_alone_decides_where_the_environment_is_read() -> None:
+    """``bw`` 2026.1.0 reads the active account's ``user_<id>_environment_environment`` and nothing else;
+    an older CLI reads ``global.environment`` and nothing else.  Neither ever falls back across."""
+    # Flat layout: the account's own block decides and the global one is never consulted ...
     document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
     document[f"user_{USER_ID}_environment_environment"] = {"region": "EU", "urls": None}
     assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL) == "wrong_server"
     assert validate_profile_bytes(encode(document), expected_server_url="https://api.bitwarden.eu") == "ok"
-
-    # The global block says cloud, the account's own block names the configured server.
     document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
     document["global_environment_environment"] = {"region": "US", "urls": None}
     assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL) == "ok"
     assert validate_profile_bytes(encode(document), expected_server_url="https://api.bitwarden.com") == "wrong_server"
+    del document["global_environment_environment"]
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL) == "ok"
 
-    # An empty per-account block defers to the global one.
-    document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
-    document[f"user_{USER_ID}_environment_environment"] = {}
-    document["global_environment_environment"] = {"region": "US", "urls": None}
-    assert validate_profile_bytes(encode(document), expected_server_url="https://api.bitwarden.com") == "ok"
+    # ... not even when it is missing or empty while a global block beside it still names the
+    # configured server (probed against the real CLI in scripts/verify-bw-schema.py): the CLI of
+    # that version consults no other record, reports a null serverUrl, and the broker and doctor
+    # refuse the profile.  So it is wrong_server, never allowed to replace the backup.
+    for own in (None, {}, {"region": None, "urls": None}):
+        document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
+        if own is None:
+            del document[f"user_{USER_ID}_environment_environment"]
+        else:
+            document[f"user_{USER_ID}_environment_environment"] = own
+        assert document["global_environment_environment"]["urls"]["base"] == SERVER_URL  # the leftover the CLI ignores
+        assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL) == "wrong_server"
+        assert validate_profile_bytes(encode(document), expected_server_url="https://api.bitwarden.com") == "wrong_server"
+
+    # Legacy layout: global.environment decides (with its sibling environmentUrls); stray flat keys
+    # are ignored, as a CLI of that version ignores them.
+    document = authenticated_profile()
+    document["stateVersion"] = 59
+    document["user_" + USER_ID + "_environment_environment"] = {"region": "EU", "urls": None}
+    document["global_environment_environment"] = {"region": "EU", "urls": None}
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL) == "ok"
+    assert validate_profile_bytes(encode(document), expected_server_url="https://api.bitwarden.eu") == "wrong_server"
+    del document["global"]["environment"]
+    document["global"]["environmentUrls"] = {"base": SERVER_URL}
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL) == "ok"
 
 
 def test_legacy_global_environment_is_read_when_no_flat_key_block_exists() -> None:
@@ -1001,6 +1056,48 @@ def test_guard_validates_an_unchanged_file_only_once(rig: Rig, monkeypatch: pyte
     rig.guard.after_bw("sync")
     assert len(calls) == 1
     assert rig.guard.lkg_save_count == 1
+
+
+def test_signature_carries_mode_and_owner() -> None:
+    """A chmod or chown is then noticed even within the same timestamp tick, at no extra syscall."""
+    tick = {"st_atime_ns": 1_700_000_000_000_000_000, "st_mtime_ns": 1_700_000_000_000_000_000, "st_ctime_ns": 1_700_000_000_000_000_000}
+    base = (0o100600, 7, 3, 1, 501, 20, 1234, 1_700_000_000, 1_700_000_000, 1_700_000_000)
+    plain = os.stat_result(base, tick)
+    assert bw_profile._signature(plain) == (3, 7, 0o100600, 501, 1234, 1_700_000_000_000_000_000, 1_700_000_000_000_000_000)
+
+    chmodded = os.stat_result((0o100644, *base[1:]), tick)
+    chowned = os.stat_result((*base[:4], 502, *base[5:]), tick)
+    assert bw_profile._signature(chmodded) != bw_profile._signature(plain)
+    assert bw_profile._signature(chowned) != bw_profile._signature(plain)
+
+
+def test_a_same_tick_chmod_of_data_json_is_noticed_by_the_cache(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    rig.write_data(encode(authenticated_profile()))
+    rig.guard.before_bw("sync")
+    cached = rig.guard._cache
+    assert cached is not None
+    os.chmod(rig.data_path, 0o644)
+    st = os.lstat(rig.data_path)
+    # What a coarser-grained filesystem would show of that chmod: the new timestamps, the old mode.
+    rig.guard._cache = bw_profile._CacheEntry(
+        (st.st_dev, st.st_ino, 0o100600, st.st_uid, st.st_size, st.st_mtime_ns, st.st_ctime_ns),
+        cached.verdict,
+        cached.digest,
+    )
+    reads: list[str] = []
+    real_read = bw_profile._read_private_regular_file
+
+    def counting(path: Path, **kwargs: Any) -> Any:
+        reads.append(os.fspath(path))
+        return real_read(path, **kwargs)
+
+    monkeypatch.setattr(bw_profile, "_read_private_regular_file", counting)
+
+    snapshot = rig.guard._inspect_data()
+
+    assert reads == [str(rig.data_path)]  # re-read: the mode changed though no timestamp shows it
+    assert snapshot.verdict.valid
+    assert rig.guard._cache.signature == bw_profile._signature(st)
 
 
 def test_guard_does_not_rewrite_an_already_current_backup_after_restart(rig: Rig) -> None:
@@ -1417,8 +1514,10 @@ def test_guard_never_replaces_a_file_swapped_for_a_symlink_during_the_settle_win
 
     threading.Thread(target=swap).start()
 
-    rig.guard.before_bw("sync")
+    with pytest.raises(SecurityPathError) as caught:
+        rig.guard.before_bw("sync")
 
+    assert caught.value.reason_code == "unsafe"  # and bw is not started against it
     assert os.readlink(rig.data_path) == target  # whatever an operator put there stays
     assert rig.reasons() == ["lkg_restore_failed"]
     assert rig.events[0] == {
@@ -1428,6 +1527,135 @@ def test_guard_never_replaces_a_file_swapped_for_a_symlink_during_the_settle_win
         "profile_state": "unsafe",
         "backup_state": "not_consulted",
     }
+
+
+# --------------------------------------------------------------------------- #
+# Guard: an unsafe data.json is refused before bw, not merely left alone
+# --------------------------------------------------------------------------- #
+
+
+def plant_unsafe_data(rig: Rig, obstacle: str) -> Path | None:
+    """Replace data.json with something bw must never be started against; a symlink's target is returned."""
+    rig.data_path.unlink()
+    if obstacle == "symlink":
+        target = tmp_target(rig)
+        os.symlink(target, rig.data_path)
+        return target
+    if obstacle == "fifo":
+        os.mkfifo(rig.data_path, 0o600)
+    else:
+        rig.data_path.mkdir(mode=0o700)
+    return None
+
+
+def remove_unsafe_data(rig: Rig, obstacle: str) -> None:
+    if obstacle == "directory":
+        os.rmdir(rig.data_path)
+    else:
+        os.unlink(rig.data_path)
+
+
+def assert_obstacle_untouched(rig: Rig, obstacle: str, target: str | None) -> None:
+    """Whatever an operator put in place of data.json is still exactly that: never written through."""
+    st = os.lstat(rig.data_path)
+    if obstacle == "symlink":
+        assert stat.S_ISLNK(st.st_mode) and os.readlink(rig.data_path) == target
+        assert Path(target).read_bytes() == encode(authenticated_profile())
+    elif obstacle == "fifo":
+        assert stat.S_ISFIFO(st.st_mode)
+    else:
+        assert stat.S_ISDIR(st.st_mode) and os.listdir(rig.data_path) == []
+
+
+@pytest.mark.parametrize("obstacle", ["symlink", "fifo", "directory"])
+@pytest.mark.parametrize("command", ["status", "sync", "list", "get"])
+def test_before_bw_refuses_to_start_bw_against_an_unsafe_data_json(rig: Rig, obstacle: str, command: str) -> None:
+    """The blocker of the third review: the backup was never written over such a file, but bw was
+    still started against it, and Node would have followed the symlink or blocked on the FIFO."""
+    good = encode(authenticated_profile())
+    rig.write_data(good)
+    rig.guard.before_bw("sync")  # the backup and the cache are in place
+    rig.events.clear()
+    rig.set_free(1)  # below the floor: for a write too, the file itself must be the refusal
+    target = plant_unsafe_data(rig, obstacle)
+
+    with pytest.raises(SecurityPathError) as caught:
+        rig.guard.before_bw(command)
+
+    assert (caught.value.field, caught.value.reason_code) == ("path", "unsafe")
+    assert rig.reasons() == ["lkg_restore_failed"]  # audited, neither filed as "missing" nor restored over
+    assert rig.events[0] == {
+        "result": "error",
+        "reason": "lkg_restore_failed",
+        "command": command,
+        "profile_state": "unsafe",
+        "backup_state": "not_consulted",
+    }
+    assert rig.lkg_path.read_bytes() == good  # the backup was neither consulted nor touched
+    assert_obstacle_untouched(rig, obstacle, target)
+    assert rig.guard.low_disk_refusals == 0  # the floor was never reached: the file is the refusal
+    # after_bw still never writes over it, and never raises for the file's state.
+    assert rig.guard.after_bw(command) is False
+    assert_obstacle_untouched(rig, obstacle, target)
+    assert rig.reasons() == ["lkg_restore_failed"]  # reported once
+
+    # Put right by an operator: the next command runs, against the file they put back.
+    remove_unsafe_data(rig, obstacle)
+    rig.set_free(1 << 40)
+    rig.write_data(good)
+
+    rig.guard.before_bw(command)
+
+    assert rig.reasons() == ["lkg_restore_failed"]
+
+
+@pytest.mark.parametrize("obstacle", ["symlink", "fifo", "directory"])
+def test_startup_refuses_an_unsafe_data_json_and_the_first_command_repeats_the_check(rig: Rig, obstacle: str) -> None:
+    good = encode(authenticated_profile())
+    rig.write_data(good)
+    write_private(rig.lkg_path, good)
+    target = plant_unsafe_data(rig, obstacle)
+
+    with pytest.raises(SecurityPathError) as caught:
+        rig.guard.startup()
+
+    assert caught.value.reason_code == "unsafe"
+    assert rig.guard._startup_done is False  # a pass that raised is repeated by the first command
+    assert rig.events[0]["command"] == "startup"
+    with pytest.raises(SecurityPathError):
+        rig.guard.before_bw("list")  # lazily: still the startup check, still refused
+    assert rig.reasons() == ["lkg_restore_failed"]  # once
+    assert rig.events[0]["command"] == "startup"
+    assert_obstacle_untouched(rig, obstacle, target)
+    assert rig.lkg_path.read_bytes() == good
+
+
+@pytest.mark.parametrize(
+    "error",
+    [PermissionError(errno.EACCES, "permission denied"), OSError(errno.ELOOP, "too many levels of symbolic links")],
+    ids=["EACCES", "ELOOP"],
+)
+def test_before_bw_refuses_a_data_json_that_cannot_be_inspected(rig: Rig, monkeypatch: pytest.MonkeyPatch, error: OSError) -> None:
+    good = encode(authenticated_profile())
+    rig.write_data(good)
+    rig.guard.before_bw("sync")
+    rig.events.clear()
+    real_lstat = os.lstat
+
+    def failing(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fspath(path) == str(rig.data_path):
+            raise error
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", failing)
+
+    with pytest.raises(SecurityPathError) as caught:
+        rig.guard.before_bw("list")
+
+    assert caught.value.reason_code == "unsafe"
+    assert rig.reasons() == ["lkg_restore_failed"]
+    assert rig.events[0]["profile_state"] == "unsafe"
+    assert rig.data_path.read_bytes() == good
 
 
 def test_startup_pass_that_raises_is_repeated_by_the_first_command(rig: Rig) -> None:
@@ -1655,14 +1883,14 @@ def test_real_free_disk_bytes_with_root_refuses_a_component_swapped_in_below_the
     (home / "bw-profile").mkdir(parents=True)
     target = home / "bw-profile" / "data.json"  # the path the floor measures
     healthy = REAL_FREE_DISK_BYTES(target, root=home)
-    assert healthy == REAL_FREE_DISK_BYTES(home)
+    assert abs(healthy - REAL_FREE_DISK_BYTES(home)) <= 1 << 20  # the same filesystem, moments apart
 
     moved = tmp_path / "moved"
     home.rename(moved)
     if obstacle == "symlink":
         home.symlink_to(moved, target_is_directory=True)
         # Without ``root`` the probe follows the symlinked home unknowingly ...
-        assert REAL_FREE_DISK_BYTES(target) == REAL_FREE_DISK_BYTES(moved)
+        assert abs(REAL_FREE_DISK_BYTES(target) - REAL_FREE_DISK_BYTES(moved)) <= 1 << 20
     else:
         home.write_text("not a directory")
         with pytest.raises(OSError):
@@ -1787,6 +2015,47 @@ def test_guard_refuses_a_profile_directory_that_is_not_a_directory(rig: Rig) -> 
         rig.guard.before_bw("list")
 
     assert caught.value.reason_code == "not_directory"
+
+
+def swap_home_for_symlink(rig: Rig, *, leading_to: str) -> Path:
+    """Move the Garak home aside and leave a symlink where the guard expects the directory."""
+    moved = rig.home.parent / "moved-home"
+    rig.home.rename(moved)
+    if leading_to == "empty_directory":
+        elsewhere = rig.home.parent / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        rig.home.symlink_to(elsewhere, target_is_directory=True)
+    else:
+        rig.home.symlink_to(rig.home.parent / "nowhere", target_is_directory=True)  # dangling
+    return moved
+
+
+@pytest.mark.parametrize("leading_to", ["empty_directory", "nowhere"])
+def test_a_home_swapped_for_a_symlink_is_refused_even_where_no_profile_directory_exists_behind_it(
+    rig: Rig, leading_to: str
+) -> None:
+    """The swallow of the third review: ``validate_private_dir`` refused the symlinked home, but the
+    guard took the missing ``bw-profile/`` behind it for a fresh install and let bw run through it."""
+    swap_home_for_symlink(rig, leading_to=leading_to)
+    assert not (rig.home / "bw-profile").exists()
+
+    with pytest.raises(SecurityPathError) as caught:
+        rig.guard.before_bw("list")  # read-only: the floor, which checks the home itself, never runs
+    assert caught.value.reason_code == "symlink"
+
+    with pytest.raises(SecurityPathError):
+        rig.guard.startup()
+    assert rig.reasons() == []  # nothing was read, restored, or reported through the symlink
+    assert not (rig.home / "bw-profile").exists()  # and nothing was created behind it either
+
+    # The same home as a real directory without a profile is a fresh install, not a refusal.
+    os.unlink(rig.home)
+    rig.home.mkdir(mode=0o700)
+    os.chmod(rig.home, 0o700)
+
+    rig.guard.before_bw("list")
+
+    assert rig.reasons() == []
 
 
 @pytest.mark.parametrize(

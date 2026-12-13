@@ -63,14 +63,22 @@ that, all applied under the existing profile lock
   old is given half a second to finish being written (an operator's manual
   `bw`) before it is treated as damaged; after garakd's own `bw` child exits
   the repair is immediate.
-- **Profile directory.** `bw-profile/` itself is validated before every
-  profile read and write (a real directory owned by the running user, mode
+- **Profile directory and file.** `bw-profile/` itself is validated before
+  every profile read and write (a real directory owned by the running user, mode
   0700, no symlink from the Garak home down), read-only commands and a
   disabled floor included: a directory swapped for a symlink or opened up
   after startup fails the command as `profile_guard_failed` (`/health`
-  answers `vault_unavailable`) instead of letting `bw` read through it, and
-  a `data.json` that cannot be inspected (`EACCES`, `ENOTDIR`, `ELOOP`) is
-  `unsafe`, never mistaken for a missing one.
+  answers `vault_unavailable` at once, whatever a recent sync says) instead of
+  letting `bw` read through it; only a `bw-profile/` that does not exist yet
+  passes, never a home that is itself a symlink. A `data.json` that is not a
+  regular file owned by the running user (a symlink, FIFO or device, a
+  directory, a foreign-owned file) or that cannot be inspected (`EACCES`,
+  `ENOTDIR`, `ELOOP`) is `unsafe`, never mistaken for a missing one: it is
+  never written over, the refusal is audited once as `lkg_restore_failed`
+  (`profile_state` `unsafe`), and no `bw` command is started against it
+  either — the command fails as `profile_guard_failed` before the CLI can
+  follow the symlink or block on the FIFO, exactly as `garak doctor` already
+  refused to.
 
 Valid means: strict UTF-8 JSON, one object, at most 64 MiB, that proves a
 logged-in account in the layout its `stateVersion` uses, judged the way the
@@ -91,14 +99,20 @@ leaves behind (no active id, the account entry with an empty email, no access
 token) prove no account and are never valid, so they can never replace the
 backup. When `vault_url` and `vault_account` are configured, the active
 account's email must match and the active environment must name the
-configured origin: the account's own `user_<id>_environment_environment`,
-else `global_environment_environment`, else the legacy `global.environment`
-(with its sibling `global.environmentUrls`). A cloud region decides by itself
+configured origin. The layout alone decides where that environment is read,
+as it decides the account: a `stateVersion` 60+ file is judged by its
+`user_<id>_environment_environment` alone (when that key is missing or empty
+the CLI consults nothing else and reports a null `serverUrl`, so the profile is
+`wrong_server`, never `ok` on the strength of a `global_environment_environment`
+left beside it), and an older file by its legacy `global.environment` alone
+(with its sibling `global.environmentUrls`); stray keys of the other layout are
+ignored. A cloud region decides by itself
 (`US` is `bitwarden.com`, `vault.bitwarden.com`, or `api.bitwarden.com`; `EU`
 is their `.eu` counterparts; whatever stale URLs are stored beside it), and a
 self-hosted region is decided by its `base` URL, so an auxiliary URL
 (`icons`, `notifications`) can never vouch for a server the base URL points
-away from; only when no base URL is stored do the remaining URLs count. A
+away from, nor for a `base` that is not a usable URL at all (`wrong_server`
+outright); only when no base URL is stored do the remaining URLs count. A
 profile with no environment at all is `wrong_server`, and so is a configured
 `vault_url` that is not a usable origin: the check fails closed. Nothing from
 the file is logged or audited: events carry reason codes and byte counts

@@ -644,6 +644,7 @@ class BitwardenCLIAdapter:
         except VaultError:
             raise
         except Exception as exc:
+            self._profile_refused()
             raise VaultUnavailableError("profile_guard_failed") from exc
         try:
             rc, stdout, stderr = self._spawn_bw(
@@ -664,7 +665,22 @@ class BitwardenCLIAdapter:
         try:
             return self._profile.after_bw(command)
         except Exception as exc:
+            self._profile_refused()
             raise VaultUnavailableError("profile_guard_failed") from exc
+
+    def _profile_refused(self) -> None:
+        """The guard refused the profile itself: a swapped directory, an unsafe data.json.
+
+        Nothing can run against it until an operator puts it right, so a sync
+        that succeeded before the swap says nothing about the broker.  Name
+        that now and drop the cached health answer, instead of a warm adapter
+        answering ``ready`` for ``sync_health_max_age_seconds`` while every
+        fetch fails ``profile_guard_failed``; the next probe runs into the
+        refusal itself and keeps reporting it.
+        """
+        self._sync_ok = False
+        self._last_health_state = "vault_unavailable"
+        self._invalidate_health_cache()
 
     def _spawn_bw(
         self,
@@ -1069,10 +1085,12 @@ class BitwardenCLIAdapter:
     def _sync_fresh_for_health(self, now: float) -> bool:
         """Whether the last successful sync is young enough to answer /health from without probing.
 
-        Never while the disk floor is refusing profile writes: a recent sync
+        Never while the disk floor is refusing profile writes or after the
+        guard refused the profile itself (both clear the sync): a recent sync
         says nothing about whether the broker can still operate, so in that
-        state the floor is probed again (which is also how the state recovers
-        by itself once space is freed).
+        state the floor or the guard is probed again, which is also how the
+        state recovers by itself once space is freed or the profile is put
+        right.
         """
         return (
             self._last_health_state != "low_disk"
@@ -1135,11 +1153,12 @@ class BitwardenCLIAdapter:
                 cached_ok, cached_state = self._health_cached_result
                 if not cached_ok:
                     return cached_ok, cached_state
-                if (
-                    self._last_sync_completed_at is not None
-                    and (now - self._last_sync_completed_at)
-                    < self._config.sync_health_max_age_seconds
-                ):
+                # The same test the probe's fast path makes: a ready answer is
+                # worth serving only while the sync it was computed from is
+                # still fresh and nothing has flipped since.  A refusal drops
+                # the cache, but a check that computed its answer just before
+                # the flip may have stored it just after.
+                if self._sync_fresh_for_health(now):
                     return cached_ok, cached_state
 
             if self._health_in_flight is not None:

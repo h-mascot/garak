@@ -10,8 +10,9 @@ the daemon cleanly, and prints a PASS/FAIL table.  The fake CLI keeps
 ``stateVersion`` 74 file whose blank default is the real CLI's.
 
 The disk-hardening checks simulate a sync that runs out of space, a profile
-truncated while idle, and (with a second daemon whose floor exceeds the real
-free space) the low-disk refusal of every profile write.
+truncated while idle, a ``data.json`` swapped for a symlink, and (with a
+second daemon whose floor exceeds the real free space) the low-disk refusal
+of every profile write.
 
 The script never touches ``~/.garak``, the Keychain, a real ``bw`` profile, or
 Vaultwarden.  It refuses to use the default Garak home.
@@ -557,6 +558,41 @@ def main() -> int:
         checks.check("status reports the disk floor, backup age, and restore count",
                      metrics.get("min_free_disk_bytes") == 10737418240 and metrics.get("profile_restores") == 2
                      and metrics.get("profile_backup_age_seconds") is not None, json.dumps({k: metrics.get(k) for k in ("min_free_disk_bytes", "profile_restores", "profile_backup_age_seconds")}))
+
+        # --- v1.2.3 (Round 3): an unsafe data.json is refused before bw runs ----------
+        # The blocker of the third review: the guard never wrote over such a file, but bw was
+        # still started against it, and the CLI's `status` would have created the symlink's target.
+        seen = profile_calls()
+        good_profile = data_json.read_bytes()
+        data_json.unlink()
+        os.symlink(home / "elsewhere.json", data_json)  # dangling
+        code, out, err = cli("get", "apple.com", token=ro_t)
+        checks.check("a data.json swapped for a symlink: the fetch is refused (exit 6, 503) with no value",
+                     code == 6 and out == "", (err.splitlines() or [""])[-1] if code else "")
+        code, body = health()
+        checks.check("with data.json unsafe /health is 503 vault_unavailable at once", code == 503 and body.get("state") == "vault_unavailable", json.dumps(body))
+        checks.check("the symlink was never written through, its target never created, and the backup is untouched",
+                     data_json.is_symlink() and os.readlink(data_json) == str(home / "elsewhere.json")
+                     and not (home / "elsewhere.json").exists() and mode_0600(lkg_json) and lkg_json.read_bytes() == good_profile)
+        checks.check("bw was never started against the unsafe data.json", profile_calls()[len(seen):] == [], json.dumps(profile_calls()[len(seen):][:2]))
+        refusals = []
+        for path in sorted((home / "audit").glob("audit-*.jsonl")):
+            for line in path.read_text(errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if row.get("operation") == "bw_profile" and row.get("reason") == "lkg_restore_failed":
+                    refusals.append(row)
+        checks.check("the refusal is audited as bw_profile/lkg_restore_failed (profile_state unsafe, backup not consulted) and nothing was restored over it",
+                     bool(refusals) and all(r.get("profile_state") == "unsafe" and r.get("backup_state") == "not_consulted" for r in refusals)
+                     and audit_count("bw_profile", "lkg_restored") == restores_before + 2, f"{len(refusals)} rows")
+        data_json.unlink()
+        data_json.write_bytes(good_profile)
+        os.chmod(data_json, 0o600)
+        code, out, err = cli("get", "apple.com", token=ro_t)
+        checks.check("once the file is put back the next fetch succeeds", code == 0 and out == PASSWORDS["apple-henry"], (err.splitlines() or [""])[-1] if code else "")
+        code, body = health()
+        checks.check("and /health is 200 ready again", code == 200 and body.get("state") == "ready", json.dumps(body))
 
         # --- v1.2.3: the disk floor refuses every profile write, end to end ----------
         # Restart with a floor above the host's real free space; the probe is the
