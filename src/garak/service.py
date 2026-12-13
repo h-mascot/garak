@@ -7,7 +7,6 @@ import hashlib
 import os
 import re
 import secrets
-import shutil
 import threading
 import time
 from contextlib import contextmanager
@@ -19,6 +18,7 @@ from typing import Any, Callable
 from garak import __version__
 from garak.alerts import AlertManager
 from garak.audit import AuditWriter
+from garak.bw_profile import free_disk_bytes
 from garak.clock import Clock, SystemClock
 from garak.config import GarakConfig
 from garak.errors import (
@@ -3577,9 +3577,10 @@ class GarakService:
         with self._queue_cond:
             queue_depth = self._queued_reads + (1 if self._worker_busy else 0)
 
+        # Free space where the profile lives, the same filesystem the disk floor
+        # measures; the Garak home may sit on another mount.
         try:
-            disk = shutil.disk_usage(self.config.home_dir)
-            disk_free_bytes = disk.free
+            disk_free_bytes = free_disk_bytes(self.config.bw_appdata_dir, root=self.config.home_dir)
         except OSError:
             disk_free_bytes = None
 

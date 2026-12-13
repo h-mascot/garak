@@ -9,6 +9,7 @@ throwaway home; no real ``bw``, Keychain, or vault is involved.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -28,7 +29,7 @@ from garak.audit import AuditWriter
 from garak.bw_profile import LKG_FILE_NAME, PROFILE_FILE_NAME, validate_profile_bytes
 from garak.clock import FakeClock
 from garak.config import GarakConfig, ListenerAddress
-from garak.errors import VaultLockedError, VaultLowDiskError, VaultUnauthenticatedError
+from garak.errors import VaultLockedError, VaultLowDiskError, VaultUnauthenticatedError, VaultUnavailableError
 from garak.keystore import KeyStore
 from garak.master import FakeMasterProvider
 from garak.report import build_report
@@ -319,7 +320,7 @@ class Rig:
         )
         binary.chmod(0o700)
         self.free = 1 << 40
-        monkeypatch.setattr(bw_profile, "free_disk_bytes", lambda path: self.free)
+        monkeypatch.setattr(bw_profile, "free_disk_bytes", lambda path, **_kwargs: self.free)
         self.adapter = BitwardenCLIAdapter(self.config, FakeMasterProvider(master=MASTER), clock=self.clock)
         self.adapter._profile.settle_seconds = 0.0
         self.profile_dir = short_home / "bw-profile"
@@ -616,6 +617,162 @@ def test_recovery_refused_by_the_floor_names_low_disk_during_the_backoff(make_ri
     assert rig.adapter.check_health() == (False, "low_disk")
     rig.clock.advance(60.0)  # past the backoff the state is probed again, still refused
     assert rig.adapter.check_health() == (False, "low_disk")
+
+
+# --------------------------------------------------------------------------- #
+# (a2) /health names low_disk at once; a recent sync never masks it
+# --------------------------------------------------------------------------- #
+
+
+def test_health_names_low_disk_at_once_after_a_refused_foreground_fetch(make_rig: Callable[..., Rig]) -> None:
+    """The warm adapter of the review: the last sync is younger than ``sync_health_max_age_seconds``."""
+    rig = make_rig()  # fetch_sync_max_age_seconds = 0: every fetch syncs, so every fetch is refused
+    assert rig.fetch() == fx.PW_AMEX
+    assert rig.adapter.check_health() == (True, "ready")
+    assert rig.adapter._last_sync_completed_at is not None
+    rig.calls_path.unlink()
+    rig.set_free(1)
+
+    with pytest.raises(VaultLowDiskError) as caught:
+        rig.fetch()
+
+    assert (caught.value.health_state, caught.value.reason) == ("low_disk", "low_disk")
+    assert rig.calls() == []  # the sync was refused before bw could start
+    assert rig.adapter._sync_ok is True  # nothing ran and nothing failed
+    assert rig.clock.monotonic() - rig.adapter._last_sync_completed_at < 60.0  # inside the health max age
+    assert rig.adapter.check_health() == (False, "low_disk")  # not (True, "ready") on the strength of that sync
+    assert rig.calls() == []  # and the probe's own sync was refused too
+    assert rig.adapter.metrics()["low_disk_refusals"] == 2
+
+    # The same answer while a fetch holds the lock (the contention fast-path).
+    assert rig.adapter._op_lock.acquire(blocking=False)
+    try:
+        assert rig.adapter.check_health() == (False, "low_disk")
+    finally:
+        rig.adapter._op_lock.release()
+
+    # Recovery is automatic once space is freed: the probe syncs again and reports ready.
+    rig.set_free(50)
+    rig.clock.advance(10.0)  # past the health result cache
+    assert rig.adapter.check_health() == (True, "ready")
+    assert rig.argv() == [SYNC]
+    assert rig.fetch() == fx.PW_AMEX
+
+
+def test_health_names_low_disk_at_once_after_a_refused_background_sync(make_rig: Callable[..., Rig]) -> None:
+    """The sequence of the review: the warmer's refusal kept ``_sync_ok`` and a ready fast-path answered /health."""
+    rig = make_rig(fetch_sync_max_age_seconds=60.0, background_sync_interval_seconds=45.0)
+    assert rig.fetch() == fx.PW_AMEX
+    assert rig.adapter.check_health() == (True, "ready")  # a cached ready answer, too
+    rig.calls_path.unlink()
+    rig.set_free(1)
+    rig.clock.advance(30.0)  # the last sync is aging past interval / 2 but well inside the reuse window
+
+    rig.adapter._background_sync_once()
+
+    assert rig.calls() == []  # bw was never started
+    assert rig.adapter.background_sync_failures == 1
+    assert rig.adapter._sync_ok is True  # nothing ran and nothing failed: the last sync stands
+    assert rig.adapter._last_health_state == "low_disk"
+    assert rig.clock.monotonic() - rig.adapter._last_sync_completed_at < 60.0  # inside sync_health_max_age_seconds
+    assert rig.adapter.check_health() == (False, "low_disk")  # not (True, "ready") on the strength of that sync
+    assert rig.calls() == []  # and the probe's own sync was refused before bw could start
+    rig.clock.advance(10.0)  # past the health result cache: still refused, still named
+    assert rig.adapter.check_health() == (False, "low_disk")
+
+    # Recovery is automatic once space is freed: the probe syncs again and reports ready.
+    rig.set_free(50)
+    rig.clock.advance(10.0)
+    assert rig.adapter.check_health() == (True, "ready")
+    assert rig.argv() == [SYNC]
+
+
+def test_health_names_low_disk_on_a_cold_adapter_refused_before_any_command(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    rig.set_free(1)
+
+    with pytest.raises(VaultLowDiskError):
+        rig.fetch()
+
+    assert rig.argv() == []
+    assert rig.adapter._last_health_state == "low_disk"  # not the initial "locked"
+    assert rig.adapter.check_health() == (False, "low_disk")
+    assert rig.argv() == []
+
+
+def test_service_health_and_alerts_name_low_disk_at_once_after_a_refused_fetch(make_rig: Callable[..., Rig]) -> None:
+    rig = make_rig()
+    service = rig.attach_service()
+    assert rig.fetch() == fx.PW_AMEX
+    assert service.poll_health_once() == (200, "ready")
+    rig.set_free(1)
+
+    with pytest.raises(VaultLowDiskError):
+        rig.fetch()
+    assert service.handle_health("127.0.0.1").status == 503  # no 60 s window of 200 ready
+    assert service.poll_health_once() == (503, "low_disk")
+    rig.clock.advance(300.0)  # past the alert grace window
+    assert service.poll_health_once() == (503, "low_disk")
+    assert [event["health_state"] for event in rig.alerts.list_alerts() if event["rule"] == "health_not_ready"] == ["low_disk"]
+
+
+# --------------------------------------------------------------------------- #
+# (a3) The profile directory is validated on every path, read-only ones included
+# --------------------------------------------------------------------------- #
+
+
+def swap_profile_dir_for_symlink(rig: Rig) -> Path:
+    moved = rig.root / "moved-profile"
+    rig.profile_dir.rename(moved)
+    rig.profile_dir.symlink_to(moved, target_is_directory=True)
+    return moved
+
+
+def test_read_only_commands_never_read_through_a_profile_directory_swapped_for_a_symlink(make_rig: Callable[..., Rig]) -> None:
+    """A warm session with the floor disabled: only read-only commands would run, and none does."""
+    rig = make_rig(fetch_sync_max_age_seconds=60.0, min_free_disk_bytes=0)
+    service = rig.attach_service()
+    token = service.admin_create_key(agent_id="v123-symlink", agent_name="Symlink", scopes=["*"], peer_uid=os.geteuid())["token"]
+    assert rig.fetch() == fx.PW_AMEX
+    rig.calls_path.unlink()
+    swap_profile_dir_for_symlink(rig)
+    rig.arrive()
+
+    response = service.handle_fetch(
+        peer_ip="127.0.0.1",
+        auth_header=f"Bearer {token}",
+        content_type="application/json",
+        raw_body=json.dumps({"name": "Amex UK"}).encode(),
+    )  # the recent sync is reused: list and get are all it would run
+
+    assert (response.status, response.body["error"]) == (503, {"code": "unavailable"})
+    assert rig.calls() == []  # bw never started, so nothing was read through the symlink
+    assert [(row["http_status"], row["reason"]) for row in rig.audit_rows("fetch")] == [(503, "vault_unavailable")]
+    rig.clock.advance(61.0)  # past sync_health_max_age_seconds: the probe must run bw, and cannot
+    assert rig.adapter.check_health() == (False, "vault_unavailable")
+    assert rig.calls() == []
+
+
+@pytest.mark.parametrize("error", [PermissionError(errno.EACCES, "permission denied"), NotADirectoryError(errno.ENOTDIR, "not a directory")], ids=["EACCES", "ENOTDIR"])
+def test_a_profile_directory_that_cannot_be_inspected_fails_closed_before_bw_runs(
+    make_rig: Callable[..., Rig], monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    rig = make_rig()
+    real_lstat = os.lstat
+
+    def failing(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fspath(path) == str(rig.profile_dir):
+            raise error
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", failing)
+
+    with pytest.raises(VaultUnavailableError) as caught:
+        rig.fetch()
+
+    assert caught.value.reason == "profile_guard_failed"
+    assert rig.calls() == []
+    assert rig.adapter.check_health() == (False, "vault_unavailable")
 
 
 # --------------------------------------------------------------------------- #

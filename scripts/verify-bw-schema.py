@@ -11,6 +11,15 @@ own profile, never ``~/.garak``, no server and no credential) and checks that
 * a synthetic authenticated profile in the CLI's current (``stateVersion`` 74,
   flat-key) layout, built from that blank default with the keys migrations 12,
   38, 45, and 60 define;
+* that profile with ``global_account_activeAccountId`` nulled, with its
+  access token nulled beside a lingering refresh token, and with the active
+  id pointing at an account that holds no token: the CLI's own
+  ``AuthService`` reports ``unauthenticated`` for each, and so must the
+  validator;
+* ``bw config server https://bitwarden.com``, which the CLI records as the
+  ``US`` cloud region (``{"region": "US", "urls": null}``), and the
+  validator's reading of both cloud regions for the hosts the CLI uses for
+  them;
 * the same profile after ``bw logout``, which leaves the account entry behind
   with an empty email and a lingering refresh token.
 
@@ -41,9 +50,20 @@ from garak.bw_profile import validate_profile_file  # noqa: E402
 from tests.bw_state_fixtures import BW_STATE_VERSION  # noqa: E402
 
 USER_ID = "11111111-1111-4111-8111-000000000074"
+OTHER_ID = "22222222-2222-4222-8222-000000000074"
 EMAIL = "schema-probe@example.invalid"
 SERVER = "https://127.0.0.1:18443"  # nothing listens: the CLI's config fetch is refused, status still answers
+CLOUD_HOSTS = {
+    "US": ("https://bitwarden.com", "https://vault.bitwarden.com", "https://api.bitwarden.com"),
+    "EU": ("https://bitwarden.eu", "https://vault.bitwarden.eu", "https://api.bitwarden.eu"),
+}
 STATUS_TIMEOUT = 120
+
+
+def write_profile(data_path: Path, document: dict) -> None:
+    """Put a profile document in place the way the validator expects to find it."""
+    data_path.write_text(json.dumps(document), encoding="utf-8")
+    os.chmod(data_path, 0o600)
 
 
 class Checks:
@@ -119,6 +139,22 @@ def main() -> int:
         verdict = validate_profile_file(data_path, expected_server_url=SERVER, expected_account=EMAIL)
         checks.check("validator: configured-but-logged-out profile is unauthenticated", verdict.reason == "unauthenticated", verdict.reason)
 
+        # 2b. A cloud region: `bw config server https://bitwarden.com` records the US region and no URLs.
+        run_bw(args.bw, appdata, "config", "server", CLOUD_HOSTS["US"][0])
+        cloud = json.loads(data_path.read_text(encoding="utf-8"))
+        checks.check(
+            "bw config server https://bitwarden.com records the US cloud region with null urls",
+            cloud.get("global_environment_environment") == {"region": "US", "urls": None},
+            json.dumps(cloud.get("global_environment_environment")),
+        )
+        rc, answer, stderr = run_bw(args.bw, appdata, "status")
+        checks.check("bw status on the cloud region: still unauthenticated, no serverUrl", rc == 0 and answer is not None and answer.get("status") == "unauthenticated" and answer.get("serverUrl") is None, json.dumps(answer) if answer else (stderr.splitlines() or [""])[-1][:120])
+        verdict = validate_profile_file(data_path, expected_server_url=CLOUD_HOSTS["US"][0], expected_account=EMAIL)
+        checks.check("validator: the cloud-region profile is unauthenticated too", verdict.reason == "unauthenticated", verdict.reason)
+        rc, _answer, stderr = run_bw(args.bw, appdata, "config", "server", SERVER)
+        checks.check("bw config server <self-hosted> restores the self-hosted environment", rc == 0 and json.loads(data_path.read_text(encoding="utf-8"))["global_environment_environment"]["urls"]["base"] == SERVER, (stderr.splitlines() or [""])[-1][:120])
+        configured = json.loads(data_path.read_text(encoding="utf-8"))
+
         # 3. A synthetic authenticated profile in the CLI's own layout.
         uid = USER_ID
         configured["global_account_activeAccountId"] = uid
@@ -128,10 +164,24 @@ def main() -> int:
         configured[f"user_{uid}_token_accessToken"] = "synthetic-schema-probe-access-token|0|synthetic"
         configured[f"user_{uid}_token_refreshToken"] = "synthetic-schema-probe-refresh-token"
         configured[f"user_{uid}_environment_environment"] = configured["global_environment_environment"]
-        data_path.write_text(json.dumps(configured), encoding="utf-8")
-        os.chmod(data_path, 0o600)
+        write_profile(data_path, configured)
         verdict = validate_profile_file(data_path, expected_server_url=SERVER, expected_account=EMAIL)
         checks.check("validator: synthetic stateVersion 74 profile is authenticated for the configured server", verdict.reason == "ok", verdict.reason)
+
+        # 3b. Cloud regions (validator only: the synthetic tokens must never be sent to a real cloud).
+        for region in ("US", "EU"):
+            cloud_profile = json.loads(json.dumps(configured))
+            cloud_profile["global_environment_environment"] = {"region": region, "urls": None}
+            cloud_profile[f"user_{uid}_environment_environment"] = {"region": region, "urls": None}
+            write_profile(data_path, cloud_profile)
+            for host_region, hosts in CLOUD_HOSTS.items():
+                for host in hosts:
+                    verdict = validate_profile_file(data_path, expected_server_url=host, expected_account=EMAIL)
+                    wanted = "ok" if host_region == region else "wrong_server"
+                    checks.check(f"validator: {region} cloud profile vs {host} is {wanted}", verdict.reason == wanted, verdict.reason)
+        write_profile(data_path, configured)
+        verdict = validate_profile_file(data_path, expected_server_url=SERVER, expected_account=EMAIL)
+        checks.check("validator: the self-hosted profile is back and authenticated", verdict.reason == "ok", verdict.reason)
         rc, answer, stderr = run_bw(args.bw, appdata, "status")
         checks.check(
             "real bw status agrees: locked, on the configured server, as the configured account",
@@ -147,6 +197,29 @@ def main() -> int:
         checks.check("validator: the same profile is wrong_server for another configured server", verdict.reason == "wrong_server", verdict.reason)
         verdict = validate_profile_file(data_path, expected_server_url=SERVER, expected_account="other@example.invalid")
         checks.check("validator: the same profile is wrong_account for another configured account", verdict.reason == "wrong_account", verdict.reason)
+
+        # 3c. The CLI's own AuthService rules, each probed with the real CLI and the validator.
+        logged_out_states = {
+            "no active account id": lambda d: d.__setitem__("global_account_activeAccountId", None),
+            "no access token beside a lingering refresh token": lambda d: d.__setitem__(f"user_{uid}_token_accessToken", None),
+            "active id on an account without a token": lambda d: d.__setitem__("global_account_activeAccountId", OTHER_ID),
+        }
+        for name, mutate in logged_out_states.items():
+            state = json.loads(json.dumps(configured))
+            state["global_account_accounts"][OTHER_ID] = {"email": EMAIL, "emailVerified": True}
+            mutate(state)
+            write_profile(data_path, state)
+            verdict = validate_profile_file(data_path, expected_server_url=SERVER, expected_account=EMAIL)
+            checks.check(f"validator: {name} is unauthenticated", verdict.reason == "unauthenticated", verdict.reason)
+            rc, answer, stderr = run_bw(args.bw, appdata, "status")
+            checks.check(
+                f"real bw status with {name}: unauthenticated",
+                rc == 0 and answer is not None and answer.get("status") == "unauthenticated",
+                json.dumps(answer) if answer else (stderr.splitlines() or [""])[-1][:120],
+            )
+        write_profile(data_path, configured)
+        rc, answer, stderr = run_bw(args.bw, appdata, "status")
+        checks.check("real bw status: the restored authenticated profile is locked again", rc == 0 and answer is not None and answer.get("status") == "locked", json.dumps(answer) if answer else "")
 
         # 4. `bw logout`: the account entry survives with an empty email; the refresh token lingers.
         rc, _answer, stderr = run_bw(args.bw, appdata, "logout")

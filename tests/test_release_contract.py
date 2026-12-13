@@ -66,13 +66,23 @@ def test_release_docs_describe_v123_profile_protection() -> None:
         "The blank default the CLI writes for a new or logged-out profile (about 8 KB of feature flags, no account)",
         "Nothing from the file is logged or audited: events carry reason codes and byte counts only",
         "Doctor never repairs anything itself",
-        # Both state-file layouts, and the CLI's own logged-out states, are told apart.
+        # Both state-file layouts, judged the way the CLI's own AuthService judges them.
         "Every CLI with `stateVersion` 60 or later (2025.12+, including `bw` 2026.1.0) keeps known accounts under `global_account_accounts` and `global_account_activeAccountId`",
-        "`user_<id>_token_accessToken` or `user_<id>_token_refreshToken`",
-        "(the account entry with an empty email, no access token) prove no account and are never valid",
+        "and acts on the account named by `global_account_activeAccountId` alone",
+        "`user_<id>_token_accessToken` is non-empty (a lingering `user_<id>_token_refreshToken` alone proves nothing, exactly as in `bw status`)",
+        "no other account's record, token, or email is ever consulted",
+        "(no active id, the account entry with an empty email, no access token) prove no account and are never valid",
         # The active environment decides the server, failing closed.
-        "A cloud region decides by itself (`US` is `https://api.bitwarden.com`, `EU` is `https://api.bitwarden.eu`, whatever stale URLs are stored beside it)",
-        "a profile with no environment at all is `wrong_server`: the check fails closed",
+        "A cloud region decides by itself (`US` is `bitwarden.com`, `vault.bitwarden.com`, or `api.bitwarden.com`; `EU` is their `.eu` counterparts; whatever stale URLs are stored beside it)",
+        "a self-hosted region is decided by its `base` URL",
+        "A profile with no environment at all is `wrong_server`, and so is a configured `vault_url` that is not a usable origin: the check fails closed",
+        # The directory and the probe.
+        "`bw-profile/` itself is validated before every profile read and write",
+        "a `data.json` that cannot be inspected (`EACCES`, `ENOTDIR`, `ELOOP`) is `unsafe`, never mistaken for a missing one",
+        "the measurement is taken through a descriptor of the very directory that was inspected",
+        "`/health` names `low_disk` at once",
+        "reports `metrics.disk_free_bytes` on `bw-profile/`'s own filesystem",
+        "for an uninitialized, invalid, or logged-out profile with a valid backup says that garakd restores it at its next start",
         # The floor, the temp-file hygiene, and the backup signature.
         "The floor is measured on `bw-profile/` itself, or on its nearest existing ancestor when that directory does not exist yet",
         "a background sync refused by the floor counts as a failure and reports `low_disk` but does not discard that recent sync",

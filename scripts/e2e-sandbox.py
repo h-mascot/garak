@@ -352,18 +352,23 @@ def main() -> int:
             checks.surface(f"cli {' '.join(argv)}", proc.stdout + proc.stderr)
         return proc.returncode, proc.stdout, proc.stderr
 
-    try:
-        ready = False
-        for _ in range(300):
+    def wait_for_health(predicate, attempts: int = 300) -> tuple[bool, dict]:
+        """Poll /health until ``predicate(status, body)`` holds; the body reported is always this daemon's own."""
+        last_body: dict = {}
+        for _ in range(attempts):
             if daemon.poll() is not None:
                 break
             try:
-                status, body = health()
-                if status == 200:
-                    ready = True
-                    break
+                code, last_body = health()
+                if predicate(code, last_body):
+                    return True, last_body
             except OSError:
-                time.sleep(0.1)
+                pass
+            time.sleep(0.1)
+        return False, last_body
+
+    try:
+        ready, body = wait_for_health(lambda code, _body: code == 200)
         checks.check("daemon ready on 127.0.0.1:%d" % args.port, ready, json.dumps(body) if ready else "not ready")
 
         admin = AdminClient(socket_path)
@@ -523,8 +528,8 @@ def main() -> int:
         checks.check("the profile on disk is the installed CLI's stateVersion %d layout" % BW_STATE_VERSION,
                      json.loads(data_json.read_bytes()).get("stateVersion") == BW_STATE_VERSION
                      and "authenticatedAccounts" not in json.loads(data_json.read_bytes()))
-        writes = [c for c in seen if c["argv"][0] in ("unlock", "sync", "lock")]
-        checks.check("every profile write ran with the backup already in place",
+        writes = [c for c in seen if c["argv"][0] in ("status", "unlock", "sync", "lock", "edit")]
+        checks.check("every profile write (status, unlock, sync, lock, edit) ran with the backup already in place",
                      bool(writes) and all(c["lkg"] for c in writes), f"{len(writes)} writes")
         restores_before = audit_count("bw_profile", "lkg_restored")
 
@@ -556,25 +561,16 @@ def main() -> int:
         # --- v1.2.3: the disk floor refuses every profile write, end to end ----------
         # Restart with a floor above the host's real free space; the probe is the
         # real free_disk_bytes this time, not a simulated value.
-        assert stop_daemon(daemon) == 0
+        checks.check("the first daemon stopped cleanly before the low-disk restart", stop_daemon(daemon) == 0, f"exit={daemon.returncode}")
         config = json.loads(config_path.read_text())
         config["min_free_disk_bytes"] = 1 << 62
         config_path.write_text(json.dumps(config))
         profile_calls_before = bw_calls()
         daemon = start_daemon()
-        state = None
-        for _ in range(300):
-            if daemon.poll() is not None:
-                break
-            try:
-                code, body = health()
-                if code == 503 and body.get("state") == "low_disk":
-                    state = body.get("state")
-                    break
-            except OSError:
-                pass
-            time.sleep(0.1)
-        checks.check("below the floor /health is 503 low_disk", state == "low_disk", json.dumps(body))
+        # A fresh body for this daemon: if it never answers, the stale one from
+        # the first daemon must not be printed as its answer.
+        low_disk_seen, low_disk_body = wait_for_health(lambda code, body: code == 503 and body.get("state") == "low_disk")
+        checks.check("below the floor /health is 503 low_disk", low_disk_seen, json.dumps(low_disk_body))
         st, body503 = http_post("/v1/secrets/fetch", {"name": "apple.com"}, ro_t)
         checks.check("below the floor a fetch is 503 low_disk", st == 503 and body503.get("error") == {"code": "unavailable"}
                      and audit_count("fetch", "low_disk") >= 1, json.dumps(body503)[:120])
@@ -597,7 +593,7 @@ def main() -> int:
         checks.check("below the floor bw was never started and the profile was untouched",
                      bw_calls() == profile_calls_before and authenticated(data_json) and mode_0600(data_json)
                      and data_json.read_bytes() == lkg_json.read_bytes())
-        assert stop_daemon(daemon) == 0
+        checks.check("the low-disk daemon stopped cleanly", stop_daemon(daemon) == 0, f"exit={daemon.returncode}")
         shutdown_refusals = audit_count("bw_profile", "low_disk")
         checks.check("the shutdown lock was refused too and the daemon still stopped cleanly", shutdown_refusals >= len(refusals) + 1)
 

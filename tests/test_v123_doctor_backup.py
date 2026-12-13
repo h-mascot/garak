@@ -183,3 +183,66 @@ def test_unusable_state_version_74_backup_warns_but_does_not_fail_doctor(
     row = _check_rows(_doctor_json(out))["vault_profile_backup"]
     assert row["status"] == "warn"
     assert detail in row["detail"]
+
+
+# --------------------------------------------------------------------------- #
+# Every unusable data.json names the backup that repairs it
+# --------------------------------------------------------------------------- #
+
+BACKUP_HINT = "a valid backup is present and garakd restores it at its next start"
+
+
+def test_missing_profile_with_a_backup_names_it_and_runs_no_status(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    config, home, profile, _log = _prepare_doctor_fixture(tmp_path, status="locked")
+    (profile / "data.json").unlink()
+    rc, out, err = _invoke(["doctor", "--home", str(home), "--config", str(config), "--json"], capsys)
+    assert rc == 1
+    assert _check_rows(_doctor_json(out))["vault_profile"]["detail"] == "Bitwarden profile is uninitialized; no status command was run"
+
+    _write_backup(profile, authenticated_profile(server=SERVER, email=ACCOUNT))
+    rc, out, err = _invoke(["doctor", "--home", str(home), "--config", str(config), "--json"], capsys)
+    assert rc == 1
+    assert _check_rows(_doctor_json(out))["vault_profile"]["detail"] == f"Bitwarden profile is uninitialized; {BACKUP_HINT}; no status command was run"
+    assert not (profile / "data.json").exists()  # read-only: doctor restored nothing
+
+
+def test_non_object_profile_with_a_backup_names_it_and_runs_no_status(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    config, home, profile, _log = _prepare_doctor_fixture(tmp_path, status="locked")
+    payload = b'[{"status": "locked"}]\n'
+    (profile / "data.json").write_bytes(payload)
+    _chmod(profile / "data.json", 0o600)
+    rc, out, err = _invoke(["doctor", "--home", str(home), "--config", str(config), "--json"], capsys)
+    assert rc == 1
+    assert _check_rows(_doctor_json(out))["vault_profile"]["detail"] == "Bitwarden profile data is invalid; no status command was run"
+
+    _write_backup(profile, bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER))
+    rc, out, err = _invoke(["doctor", "--home", str(home), "--config", str(config), "--json"], capsys)
+    assert rc == 1
+    assert _check_rows(_doctor_json(out))["vault_profile"]["detail"] == f"Bitwarden profile data is invalid; {BACKUP_HINT}; no status command was run"
+    assert (profile / "data.json").read_bytes() == payload
+
+
+def test_unauthenticated_profile_with_a_backup_names_it(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    config, home, profile, _log = _prepare_doctor_fixture(tmp_path, status="unauthenticated")
+    rc, out, err = _invoke(["doctor", "--home", str(home), "--config", str(config), "--json"], capsys)
+    assert rc == 1
+    assert _check_rows(_doctor_json(out))["vault_profile"]["detail"] == "Bitwarden profile is unauthenticated"
+
+    _write_backup(profile, authenticated_profile(server=SERVER, email=ACCOUNT))
+    before = _tree_snapshot(home)
+    rc, out, err = _invoke(["doctor", "--home", str(home), "--config", str(config), "--json"], capsys)
+    assert rc == 1
+    assert _check_rows(_doctor_json(out))["vault_profile"]["detail"] == f"Bitwarden profile is unauthenticated; {BACKUP_HINT}"
+    assert _tree_snapshot(home) == before  # the hint is advisory: doctor itself restores nothing
+
+
+def test_oversized_profile_with_a_backup_names_it(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    config, home, profile, _log = _prepare_doctor_fixture(tmp_path, status="locked")
+    (profile / "data.json").write_bytes(b" " * (64 * 1024 * 1024 + 1))
+    _chmod(profile / "data.json", 0o600)
+    _write_backup(profile, authenticated_profile(server=SERVER, email=ACCOUNT))
+
+    rc, out, err = _invoke(["doctor", "--home", str(home), "--config", str(config), "--json"], capsys)
+
+    assert rc == 1
+    assert _check_rows(_doctor_json(out))["vault_profile"]["detail"] == f"Bitwarden profile data exceeds the read limit; {BACKUP_HINT}; no status command was run"

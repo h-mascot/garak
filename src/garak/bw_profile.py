@@ -25,8 +25,9 @@ Two on-disk layouts of ``data.json`` are understood.  Every CLI with
 credentials and environment under per-account flat keys such as
 ``user_<userId>_token_accessToken`` and ``user_<userId>_environment_environment``.
 Older files keep ``authenticatedAccounts`` with one record per user id and the
-environment under ``global.environment``.  A file is a valid profile when
-either layout proves a logged-in account; see :func:`validate_profile_document`.
+environment under ``global.environment``.  A file is a valid profile when its
+layout proves a logged-in account the way the CLI's own ``AuthService`` does
+(see :func:`validate_profile_document`).
 """
 
 from __future__ import annotations
@@ -35,7 +36,6 @@ import hashlib
 import json
 import os
 import secrets
-import shutil
 import stat
 import time
 from collections.abc import Iterator
@@ -77,10 +77,21 @@ STATE_KEY_ENVIRONMENT = "global_environment_environment"
 ACCOUNT_STATE = "account"
 TOKEN_STATE = "token"
 ENVIRONMENT_STATE = "environment"
-# A cloud region resolves to its API host whatever ``urls`` says: the CLI
-# stores ``urls: null`` (or an all-null record) for a cloud account and
-# derives every URL from the region at run time.
-CLOUD_REGION_API_URLS = {"US": "https://api.bitwarden.com", "EU": "https://api.bitwarden.eu"}
+# The earliest state version that keeps accounts and credentials under the
+# flat keys (migration 60); every layout decision for such a file is made by
+# the flat keys alone.
+FLAT_KEY_LAYOUT_STATE_VERSION = 60
+# A cloud region resolves to its own hosts whatever ``urls`` says: the CLI
+# stores ``urls: null`` (or an all-null record) for a cloud account and derives
+# every URL from the region at run time.  The region accepts the hosts the CLI
+# itself uses for it: the bare domain (what ``bw config server
+# https://bitwarden.com`` records as the region), the web vault, and the API.
+CLOUD_REGION_URLS = {
+    "US": ("https://bitwarden.com", "https://vault.bitwarden.com", "https://api.bitwarden.com"),
+    "EU": ("https://bitwarden.eu", "https://vault.bitwarden.eu", "https://api.bitwarden.eu"),
+}
+# Keys of an environment block that are not the server's own URLs.
+_ENVIRONMENT_NON_URL_KEYS = frozenset({"region", "urls", "selfHosted", "cloud"})
 
 
 def user_state_key(user_id: str, state: str, key: str) -> str:
@@ -93,13 +104,12 @@ def user_state_key(user_id: str, state: str, key: str) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def free_disk_bytes(path: Path) -> int:
-    """Bytes available to the current user on the filesystem holding ``path``.
+def _nearest_existing_directory(path: Path) -> tuple[Path, os.stat_result]:
+    """The nearest existing ancestor of ``path`` with its ``lstat`` result.
 
-    ``path`` need not exist yet (a fresh install has no ``bw-profile/``): the
-    nearest existing ancestor is measured instead.  Fails closed with
-    ``OSError`` when that ancestor is not a directory or is a symlink, when it
-    cannot be inspected, or when no ancestor exists at all.
+    A symlink or a non-directory at that ancestor is refused rather than
+    followed; a walk longer than ``_MAX_PARENT_WALK`` or no existing ancestor
+    at all fails the same way.
     """
     candidate = Path(path)
     for _ in range(_MAX_PARENT_WALK):
@@ -113,8 +123,88 @@ def free_disk_bytes(path: Path) -> int:
             continue
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise OSError("not a directory")
-        return int(shutil.disk_usage(candidate).free)
+        return candidate, st
     raise OSError("no existing directory")
+
+
+def _reject_symlink_components(path: Path, *, root: Path | None) -> None:
+    """Raise ``OSError`` when a component of ``path`` from ``root`` down is a symlink.
+
+    ``lstat`` and ``O_NOFOLLOW`` inspect only the last component of a path, so
+    a directory swapped in above the one being measured would otherwise be
+    followed unnoticed.  With ``root`` every existing component from ``root``
+    (inclusive) down to ``path`` must be a real directory, the same stretch
+    :func:`garak.security.validate_private_dir` inspects; without it only
+    ``path`` itself is checked.  Components that do not exist are skipped, as
+    ``path`` may reach below its nearest existing ancestor.
+    """
+    components = [path]
+    if root is not None:
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            relative = None
+        if relative is not None:
+            parts = relative.parts
+            components = [root, *(root / Path(*parts[:index]) for index in range(1, len(parts) + 1))]
+    for component in components:
+        try:
+            st = os.lstat(component)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError("symlink in path")
+
+
+def _open_directory_nofollow(directory: Path, st: os.stat_result) -> int:
+    """Open ``directory`` without following a symlink, proving it is the directory ``st`` describes.
+
+    Returns the descriptor, which refers to the very directory that was
+    inspected: a path swapped for a symlink is refused by ``O_NOFOLLOW`` and
+    one swapped for another directory by the identity check.  ``O_DIRECTORY``
+    makes a non-directory fail the open itself.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(os.fspath(directory), flags)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != (
+            st.st_dev,
+            st.st_ino,
+        ):
+            raise OSError("directory changed while it was opened")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return fd
+
+
+def free_disk_bytes(path: Path, *, root: Path | None = None) -> int:
+    """Bytes available to the current user on the filesystem holding ``path``.
+
+    ``path`` need not exist yet (a fresh install has no ``bw-profile/``): the
+    nearest existing ancestor is measured instead.  That ancestor is opened
+    without following a symlink and measured through the descriptor
+    (``fstatvfs``), so the figure describes the very directory that was
+    inspected and a swap between the inspection and the measurement cannot
+    redirect it; with ``root``, every component from ``root`` down must be a
+    real directory as well.  Fails closed with ``OSError`` when the ancestor
+    is not a directory or is a symlink, when it cannot be inspected, or when
+    no ancestor exists at all.
+    """
+    directory, st = _nearest_existing_directory(path)
+    _reject_symlink_components(path, root=root)
+    fd = _open_directory_nofollow(directory, st)
+    try:
+        usage = os.fstatvfs(fd)
+    finally:
+        os.close(fd)
+    return int(usage.f_bavail) * int(usage.f_frsize)
 
 
 # --------------------------------------------------------------------------- #
@@ -184,11 +274,23 @@ def _url_origin(text: str) -> tuple[str, str, int] | None:
 
 
 def _expected_origin(url: str | None) -> tuple[str, str, int] | None:
-    return _url_origin(url) if url else None
+    """The origin a configured server URL names, or None when none is configured.
+
+    Raises ``ValueError`` for a configured URL that is not a usable http(s)
+    origin: a server that cannot be named cannot be matched either, so the
+    caller fails closed instead of skipping the comparison.
+    """
+    if url is None or not url.strip():
+        return None
+    origin = _url_origin(url)
+    if origin is None:
+        raise ValueError("malformed_server_url")
+    return origin
 
 
 _CLOUD_REGION_ORIGINS = {
-    region: _url_origin(url) for region, url in CLOUD_REGION_API_URLS.items()
+    region: frozenset(_url_origin(url) for url in urls)
+    for region, urls in CLOUD_REGION_URLS.items()
 }
 
 
@@ -204,29 +306,55 @@ def _named_origins(*blocks: Any) -> set[tuple[str, str, int]]:
     return origins
 
 
-def _server_state(environment: Any, expected: tuple[str, str, int] | None) -> str | None:
+def _base_origin(block: Any) -> tuple[str, str, int] | None:
+    """The origin of the ``base`` URL stored on ``block``, when it is a usable URL."""
+    if isinstance(block, dict) and isinstance(block.get("base"), str):
+        return _url_origin(block["base"])
+    return None
+
+
+def _server_state(
+    environment: Any,
+    expected: tuple[str, str, int],
+    legacy_urls: Any = None,
+) -> str:
     """Compare the active environment's server with the configured origin.
 
-    Returns ``None`` when no server is configured (nothing to compare),
-    otherwise ``"ok"`` or ``"wrong_server"``.  The region decides first: ``US``
-    and ``EU`` resolve to their cloud API origin even when ``urls`` is empty or
-    all null, and any URLs stored beside such a region are stale leftovers
-    that are ignored.  A self-hosted (or unnamed) region must name the
-    configured origin among its own URLs.  No environment at all, or one
-    without a usable URL, is not a match: the check fails closed.  Origins are
-    compared rather than exact strings because the CLI stores several
-    path-suffixed URLs (``/api``, ``/identity``, ``/icons``) for one server.
+    Returns ``"ok"`` or ``"wrong_server"``; the check fails closed.  The
+    region decides first: ``US`` and ``EU`` resolve to their own cloud hosts
+    even when ``urls`` is empty or all null, and any URLs stored beside such a
+    region are stale leftovers that are ignored.  A self-hosted (or unnamed)
+    region names its server by the ``base`` URL: whichever of ``urls.base``,
+    the legacy ``global.environmentUrls`` record, or ``base`` directly on the
+    block (as older CLIs stored it) holds one decides alone, since the CLI
+    derives every other URL from it, so an auxiliary URL (``icons``,
+    ``notifications``) can never vouch for a server the base URL points away
+    from.  Only when no record holds a base URL do the remaining stored URLs
+    count, taken from ``urls``, ``selfHosted``, URLs placed directly on the
+    block, and the legacy ``global.environmentUrls`` record.  With no
+    environment record at all, or none holding a usable URL, there is no
+    match.  Origins are compared rather than exact strings because the CLI
+    stores several path-suffixed URLs (``/api``, ``/identity``, ``/icons``)
+    for one server.
     """
-    if expected is None:
-        return None
-    if not isinstance(environment, dict):
-        return "wrong_server"
-    region = environment.get("region")
+    block = environment if isinstance(environment, dict) else {}
+    region = block.get("region")
     if isinstance(region, str):
         cloud = _CLOUD_REGION_ORIGINS.get(region.strip().upper())
         if cloud is not None:
-            return "ok" if cloud == expected else "wrong_server"
-    origins = _named_origins(environment.get("urls"), environment.get("selfHosted"))
+            return "ok" if expected in cloud else "wrong_server"
+    urls = block.get("urls")
+    # Every record that may hold the server's own URLs, most specific first.
+    for record in (urls, legacy_urls, block):
+        base = _base_origin(record)
+        if base is not None:
+            return "ok" if base == expected else "wrong_server"
+    origins = _named_origins(
+        urls,
+        block.get("selfHosted"),
+        legacy_urls,
+        *(value for key, value in block.items() if key not in _ENVIRONMENT_NON_URL_KEYS),
+    )
     if not origins:
         return "wrong_server"
     return "ok" if expected in origins else "wrong_server"
@@ -236,22 +364,26 @@ def _decides_environment(block: Any) -> bool:
     return isinstance(block, dict) and bool(block)
 
 
-def _active_environment(document: dict[str, Any], user_id: str | None) -> Any:
+def _active_environment(document: dict[str, Any], user_id: str | None) -> tuple[Any, Any]:
     """The environment block that governs the active account, most specific first.
 
     A per-account block (``user_<userId>_environment_environment``) wins over
     the global one (``global_environment_environment``), which in turn wins
-    over the legacy ``global.environment``.
+    over the legacy ``global.environment``.  The second item is the legacy
+    ``global.environmentUrls`` record, which only accompanies the legacy
+    global block (older CLIs kept the server's URLs there instead).
     """
     if user_id is not None:
         own = document.get(user_state_key(user_id, ENVIRONMENT_STATE, "environment"))
         if _decides_environment(own):
-            return own
+            return own, None
     global_block = document.get(STATE_KEY_ENVIRONMENT)
     if _decides_environment(global_block):
-        return global_block
+        return global_block, None
     global_state = document.get("global")
-    return global_state.get("environment") if isinstance(global_state, dict) else None
+    if not isinstance(global_state, dict):
+        return None, None
+    return global_state.get("environment"), global_state.get("environmentUrls")
 
 
 def _non_empty(value: Any) -> bool:
@@ -307,62 +439,84 @@ def _account_profile(record: Any, user_id: str) -> dict[str, Any] | None:
     return search(record, 3)
 
 
-def _has_token(document: dict[str, Any], user_id: str) -> bool:
-    """Whether a credential is stored for ``user_id`` in the flat-key layout."""
-    for key in ("accessToken", "refreshToken"):
-        if _non_empty(document.get(user_state_key(user_id, TOKEN_STATE, key))):
-            return True
-    return False
+def _has_access_token(document: dict[str, Any], user_id: str) -> bool:
+    """Whether the credential the CLI's ``AuthService`` requires is stored for ``user_id``.
+
+    ``AuthService.authStatusFor$`` asks only for ``user_<userId>_token_accessToken``:
+    a missing access token means logged out, and a lingering refresh token
+    changes nothing.
+    """
+    return _non_empty(document.get(user_state_key(user_id, TOKEN_STATE, "accessToken")))
 
 
-def _flat_key_accounts(document: dict[str, Any]) -> tuple[list[tuple[str, str]], str | None]:
-    """Accounts proven logged in by the stateVersion >= 60 flat-key layout.
+def _flat_layout_governs(document: dict[str, Any]) -> bool:
+    """Whether the stateVersion >= 60 flat-key layout decides this document.
 
-    Returns ``([(user_id, email), ...], None)``.  An account is named by a
-    non-empty ``global_account_activeAccountId`` or by a
-    ``global_account_accounts`` entry with a non-empty email (the CLI's
-    ``AccountService.clean()`` leaves a logged-out account in place with an
-    empty email, so an entry alone proves nothing), and is proven by a
-    non-empty access or refresh token under ``user_<userId>_token_*``.
+    From migration 60 on the CLI knows only the flat keys: it ignores
+    ``authenticatedAccounts`` and, when migrating an older file, rebuilds the
+    flat keys from it.  So a file that declares such a version is judged by
+    the flat keys alone, and every other file by the legacy layout.
+    """
+    version = document.get("stateVersion")
+    return (
+        isinstance(version, int)
+        and not isinstance(version, bool)
+        and version >= FLAT_KEY_LAYOUT_STATE_VERSION
+    )
 
-    ``([], reason)`` comes back when the layout is present but proves nothing:
-    ``account_invalid`` for a malformed record or a proven account without a
-    usable email, ``unauthenticated`` when the named accounts hold no token.
-    ``([], None)`` means the layout is absent altogether and the legacy
-    ``authenticatedAccounts`` layout decides.
+
+def _active_flat_account(document: dict[str, Any]) -> tuple[str, str] | str:
+    """The account the CLI would act on in the stateVersion >= 60 layout.
+
+    Mirrors ``bw`` 2026.1.0 exactly.  The CLI acts on the account named by
+    ``global_account_activeAccountId`` alone (``AccountService.activeAccount$``)
+    and, without that id, reports ``unauthenticated`` whatever other account
+    records or tokens are stored; with it, ``AuthService.authStatusFor$``
+    reports logged out unless ``user_<id>_token_accessToken`` is stored.  No
+    other account's record is consulted, so an inactive account's token or
+    email never stands in for the active one's.
+
+    Returns ``(user_id, email)``; ``account_invalid`` for a malformed record
+    (or an active account without a usable email); ``unauthenticated`` when the
+    active account is not logged in, including the record ``bw logout``
+    leaves cleaned in place with an empty email.
     """
     accounts = document.get(STATE_KEY_ACCOUNTS)
     active = document.get(STATE_KEY_ACTIVE_ACCOUNT)
-    if accounts is None and active is None:
-        return [], None
     if accounts is not None and not isinstance(accounts, dict):
-        return [], "account_invalid"
+        return "account_invalid"
     if active is not None and not isinstance(active, str):
-        return [], "account_invalid"
-    records = accounts if isinstance(accounts, dict) else {}
-    named: list[str] = [active] if _non_empty(active) else []
-    for user_id, info in records.items():
-        if (
-            isinstance(user_id, str)
-            and user_id
-            and isinstance(info, dict)
-            and _non_empty(info.get("email"))
-            and user_id not in named
-        ):
-            named.append(user_id)
-    proven: list[tuple[str, str]] = []
-    for user_id in named:
-        record = records.get(user_id)
-        if isinstance(record, dict) and isinstance(record.get("email"), str) and not record["email"].strip():
-            continue  # a logged-out account: cleaned in place, its tokens are leftovers
-        if not _has_token(document, user_id):
-            continue
-        if not (isinstance(record, dict) and _non_empty(record.get("email"))):
-            return [], "account_invalid"
-        proven.append((user_id, record["email"].strip()))
-    if not proven:
-        return [], "unauthenticated"
-    return proven, None
+        return "account_invalid"
+    if not _non_empty(active):
+        return "unauthenticated"
+    if not _has_access_token(document, active):
+        return "unauthenticated"
+    record = accounts.get(active) if isinstance(accounts, dict) else None
+    if isinstance(record, dict) and isinstance(record.get("email"), str) and not record["email"].strip():
+        return "unauthenticated"  # logged out and cleaned in place: its token is a leftover
+    if not (isinstance(record, dict) and _non_empty(record.get("email"))):
+        return "account_invalid"
+    return active, record["email"].strip()
+
+
+def _legacy_named(document: dict[str, Any]) -> bool:
+    """Whether the legacy layout names at least one account id."""
+    accounts = document.get("authenticatedAccounts")
+    return (
+        isinstance(accounts, list)
+        and bool(accounts)
+        and all(isinstance(account, str) and account for account in accounts)
+    )
+
+
+def _legacy_emails(document: dict[str, Any]) -> list[str]:
+    """Emails of the accounts the legacy layout names that have a profile record."""
+    emails: list[str] = []
+    for user_id in document["authenticatedAccounts"]:
+        profile = _account_profile(document.get(user_id), user_id)
+        if profile is not None:
+            emails.append(str(profile["email"]))
+    return emails
 
 
 def validate_profile_document(
@@ -373,45 +527,43 @@ def validate_profile_document(
 ) -> str:
     """Return ``"ok"`` or a value-free reason code for one parsed ``data.json``.
 
-    An authenticated Bitwarden CLI profile names its logged-in accounts with
-    a stored credential.  In the stateVersion >= 60 layout that is a
-    non-empty ``global_account_activeAccountId`` (or a
-    ``global_account_accounts`` entry with a non-empty email) plus a token
-    under ``user_<userId>_token_accessToken`` or ``..._refreshToken``; in the
-    legacy layout a non-empty ``authenticatedAccounts`` list whose ids each
-    have a record holding a profile with the account email.  A blank default
-    (the file the CLI writes for a new or logged-out profile, including the
-    one it reinitialises after finding corrupt JSON) proves no account in
-    either layout, so it is never mistaken for a usable backup.  When a server
-    URL or account is configured, a profile pointing elsewhere is rejected as
-    well; the server check reads the active account's environment and fails
-    closed when it does not name the configured origin.
+    An authenticated Bitwarden CLI profile proves a logged-in account the way
+    the CLI itself decides.  In the stateVersion >= 60 layout that is a
+    non-empty ``global_account_activeAccountId`` with a non-empty
+    ``user_<id>_token_accessToken`` and an account record holding the email;
+    no other account's record counts, and a refresh token alone proves
+    nothing.  In the legacy layout it is a non-empty ``authenticatedAccounts``
+    list whose ids each have a record holding a profile with the account
+    email.  A blank default (the file the CLI writes for a new or logged-out
+    profile, including the one it reinitialises after finding corrupt JSON)
+    proves no account in either layout, so it is never mistaken for a usable
+    backup.  When a server URL or account is configured, a profile pointing
+    elsewhere is rejected as well; the server check reads the active account's
+    environment and fails closed when it does not name the configured origin
+    or when the configured URL itself is not a usable origin.
     """
     if not isinstance(document, dict) or not document:
         return "invalid_json"
-    flat_emails, flat_reason = _flat_key_accounts(document)
-    if flat_reason == "account_invalid":
-        return "account_invalid"
-    accounts = document.get("authenticatedAccounts")
-    legacy_named = (
-        isinstance(accounts, list)
-        and bool(accounts)
-        and all(isinstance(account, str) and account for account in accounts)
-    )
-    if not legacy_named and not flat_emails:
-        return "unauthenticated"
-    emails: list[str] = [email for _user_id, email in flat_emails]
-    if legacy_named:
-        for user_id in accounts:
-            profile = _account_profile(document.get(user_id), user_id)
-            if profile is not None:
-                emails.append(str(profile["email"]))
-    if not emails:
-        return "account_invalid"
-    if expected_server_url is not None:
-        active_user_id = flat_emails[0][0] if flat_emails else None
-        environment = _active_environment(document, active_user_id)
-        if _server_state(environment, _expected_origin(expected_server_url)) == "wrong_server":
+    active_user_id: str | None = None
+    if _flat_layout_governs(document):
+        account = _active_flat_account(document)
+        if isinstance(account, str):
+            return account
+        active_user_id, email = account
+        emails = [email]
+    else:
+        if not _legacy_named(document):
+            return "unauthenticated"
+        emails = _legacy_emails(document)
+        if not emails:
+            return "account_invalid"
+    if expected_server_url is not None and expected_server_url.strip():
+        try:
+            expected = _expected_origin(expected_server_url)
+        except ValueError:
+            return "wrong_server"  # a configured server that cannot be named is never matched
+        environment, legacy_urls = _active_environment(document, active_user_id)
+        if _server_state(environment, expected, legacy_urls) == "wrong_server":
             return "wrong_server"
     if expected_account is not None:
         wanted = expected_account.casefold()
@@ -476,6 +628,17 @@ def _signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
 
 
+def _absent(path: Path) -> bool:
+    """Whether ``path`` does not exist at all (as opposed to being unusable)."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _read_private_regular_file(
     path: Path, *, limit: int, exact_mode: int | None
 ) -> tuple[bytes, os.stat_result] | str:
@@ -533,9 +696,20 @@ def _close_quietly(fd: int) -> None:
         pass
 
 
-def _writable_destination(st: os.stat_result) -> bool:
-    """Whether an existing destination may be replaced: a regular file owned by the euid."""
-    return stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+def _replacement_refusal(st: os.stat_result | None) -> str | None:
+    """Why an existing destination may not be replaced, or None when it may.
+
+    Only a regular file owned by the effective UID is replaced; a missing
+    destination (``st`` is None) is fine.  The reason is a
+    ``SecurityPathError`` reason code.
+    """
+    if st is None:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return "not_regular"
+    if st.st_uid != os.geteuid():
+        return "wrong_owner"
+    return None
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -580,10 +754,9 @@ def atomic_write_0600(path: Path, data: bytes, *, root: Path) -> None:
     except OSError as exc:
         raise SecurityPathError("path", "unavailable") from exc
     if st is not None:
-        if not stat.S_ISREG(st.st_mode):
-            raise SecurityPathError("path", "not_regular")
-        if st.st_uid != os.geteuid():
-            raise SecurityPathError("path", "wrong_owner")
+        refusal = _replacement_refusal(st)
+        if refusal is not None:
+            raise SecurityPathError("path", refusal)
     tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
@@ -743,9 +916,22 @@ class ProfileGuard:
     # -- metrics -------------------------------------------------------------- #
 
     def backup_age_seconds(self) -> float | None:
+        """Age of the backup, or None unless it is a 0600 regular file of ours in a private directory.
+
+        A symlink, a directory, a permissive or foreign-owned file, or an
+        unsafe profile directory is no backup: it reports no age, exactly as
+        it is never restored from.
+        """
         try:
+            validate_private_dir(self._profile_dir, root=self._root)
             st = os.lstat(self._lkg_path)
-        except OSError:
+        except (OSError, SecurityPathError):
+            return None
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or stat.S_IMODE(st.st_mode) != 0o600
+        ):
             return None
         return max(0.0, time.time() - st.st_mtime)
 
@@ -776,7 +962,7 @@ class ProfileGuard:
         if minimum <= 0:
             return
         try:
-            free = free_disk_bytes(self._profile_dir)
+            free = free_disk_bytes(self._profile_dir, root=self._root)
         except OSError:
             self.low_disk_refusals += 1
             self._emit(
@@ -801,22 +987,33 @@ class ProfileGuard:
     def _inspect_data(self, *, force: bool = False) -> _Snapshot:
         """Validate data.json; an unchanged file reuses the cached verdict.
 
-        Content is returned only when the file was read in this call.  The
-        cache is keyed by (dev, ino, size, mtime, ctime) so a file that did not
-        change is neither re-read nor re-parsed.
+        The profile directory is validated first, on every path: a
+        ``bw-profile/`` swapped for a symlink, opened up, or replaced after
+        startup is refused before anything is read through it, read-only
+        commands and a disabled disk floor included.  A file that cannot be
+        inspected is ``missing`` only when it is truly absent; a stat failure
+        such as ``EACCES``, ``ENOTDIR``, ``ELOOP``, or ``EIO`` is ``unsafe``
+        like any other file that must not be written over.  Content is
+        returned only when the file was read in this call.  The cache is keyed
+        by (dev, ino, size, mtime, ctime) so a file that did not change is
+        neither re-read nor re-parsed, and it is dropped whenever the file
+        is not usable so no earlier verdict outlives the state it described.
         """
+        self._validate_profile_dir()
         path = self._data_path
         try:
             st = os.lstat(path)
+        except FileNotFoundError:
+            return self._unusable("missing")
         except OSError:
-            return _Snapshot(ProfileVerdict("missing"), None, None)
+            return self._unusable("unsafe")
         signature = _signature(st)
         cached = self._cache
         if cached is not None and cached.signature == signature and not force:
             return _Snapshot(cached.verdict, cached.digest, None)
         result = _read_private_regular_file(path, limit=MAX_PROFILE_BYTES, exact_mode=None)
         if isinstance(result, str):
-            return _Snapshot(ProfileVerdict(result), None, None)
+            return self._unusable(result)
         raw, fst = result
         signature = _signature(fst)
         cached = self._cache
@@ -832,9 +1029,34 @@ class ProfileGuard:
         self._cache = _CacheEntry(signature, ProfileVerdict(reason, len(raw)), digest)
         return _Snapshot(ProfileVerdict(reason, len(raw)), digest, raw if digest else None)
 
+    def _validate_profile_dir(self) -> None:
+        """Refuse a profile directory that is not the private directory of ours.
+
+        Raises ``SecurityPathError`` for a ``bw-profile/`` that is a symlink, a
+        non-directory, permissive, or foreign-owned, on every path.  A directory
+        that does not exist yet is not refused: that is a missing profile, which
+        the floor's walk-up and the restore handle like a missing file.
+        """
+        try:
+            validate_private_dir(self._profile_dir, root=self._root)
+        except SecurityPathError:
+            if _absent(self._profile_dir):
+                return
+            raise
+
+    def _unusable(self, reason: str) -> _Snapshot:
+        """Snapshot for a data.json that cannot be used; its cached verdict, if any, is dropped."""
+        self._cache = None
+        return _Snapshot(ProfileVerdict(reason), None, None)
+
     def _inspect_lkg(self) -> _Snapshot:
-        """Read and validate the backup; it must be a 0600 file owned by the euid."""
+        """Read and validate the backup; it must be a 0600 file owned by the euid.
+
+        The profile directory is validated again first: the backup is only
+        trusted inside the private directory it was written to.
+        """
         self._lkg_signature = None
+        self._validate_profile_dir()
         result = _read_private_regular_file(
             self._lkg_path, limit=MAX_PROFILE_BYTES, exact_mode=0o600
         )
@@ -1022,7 +1244,8 @@ class ProfileGuard:
 
 
 __all__ = [
-    "CLOUD_REGION_API_URLS",
+    "CLOUD_REGION_URLS",
+    "FLAT_KEY_LAYOUT_STATE_VERSION",
     "LKG_FILE_NAME",
     "MAX_PROFILE_BYTES",
     "PROFILE_FILE_NAME",

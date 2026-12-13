@@ -559,13 +559,28 @@ def _backup_detail(config: GarakConfig) -> str | None:
     return "a valid backup is present and garakd restores it at its next start"
 
 
+def _profile_problem(config: GarakConfig, problem: str, *, no_status: bool = True) -> str:
+    """A ``vault_profile`` failure detail: the problem, the backup that will repair it, and whether `bw` ran."""
+    parts = [problem]
+    backup = _backup_detail(config)
+    if backup is not None:
+        parts.append(backup)
+    if no_status:
+        parts.append("no status command was run")
+    return "; ".join(parts)
+
+
 def _vault_profile_check_locked(config: GarakConfig) -> DoctorCheck:
     data_path = config.bw_appdata_dir / "data.json"
     data_status = _private_file_status(data_path, exact_mode=0o600)
     # `bw status` initializes an absent profile and newer versions can migrate
     # profile state. Never invoke it unless a safe existing data file is present.
     if data_status == "missing":
-        return _check("vault_profile", "fail", "Bitwarden profile is uninitialized; no status command was run")
+        return _check(
+            "vault_profile",
+            "fail",
+            _profile_problem(config, "Bitwarden profile is uninitialized"),
+        )
     if data_status != "ok":
         return _check("vault_profile", "fail", "Bitwarden profile data is unsafe")
     try:
@@ -575,20 +590,25 @@ def _vault_profile_check_locked(config: GarakConfig) -> DoctorCheck:
             parse_constant=_reject_json_constant,
         )
     except _ReadLimitExceeded:
-        return _check("vault_profile", "fail", "Bitwarden profile data exceeds the read limit")
+        return _check(
+            "vault_profile",
+            "fail",
+            _profile_problem(config, "Bitwarden profile data exceeds the read limit"),
+        )
     except (OSError, UnicodeError, TypeError, ValueError, OverflowError):
         # Bitwarden's CLI initializes/migrates its profile before status and
         # may replace corrupt JSON. Refuse to invoke it for a corrupt profile.
-        backup = _backup_detail(config)
-        if backup is not None:
-            return _check(
-                "vault_profile",
-                "fail",
-                f"Bitwarden profile data is corrupt; {backup}; no status command was run",
-            )
-        return _check("vault_profile", "fail", "Bitwarden profile data is corrupt; no status command was run")
+        return _check(
+            "vault_profile",
+            "fail",
+            _profile_problem(config, "Bitwarden profile data is corrupt"),
+        )
     if not isinstance(profile_data, dict):
-        return _check("vault_profile", "fail", "Bitwarden profile data is invalid; no status command was run")
+        return _check(
+            "vault_profile",
+            "fail",
+            _profile_problem(config, "Bitwarden profile data is invalid"),
+        )
     del profile_data
 
     binary = Path(config.bw_binary).expanduser()
@@ -646,7 +666,13 @@ def _vault_profile_check_locked(config: GarakConfig) -> DoctorCheck:
     # state before the server check, which would otherwise send the operator to fix a URL
     # that is simply absent.
     if status == "unauthenticated":
-        return _check("vault_profile", "fail", "Bitwarden profile is unauthenticated")
+        # The CLI's own verdict on the (staged) profile: a blank or logged-out
+        # default.  Say whether garakd's backup will put the account back.
+        return _check(
+            "vault_profile",
+            "fail",
+            _profile_problem(config, "Bitwarden profile is unauthenticated", no_status=False),
+        )
 
     expected_url = config.vault_url.rstrip("/")
     actual_url = data.get("serverUrl")

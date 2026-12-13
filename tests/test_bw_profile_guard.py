@@ -6,6 +6,7 @@ Sentinels standing in for tokens and keys must never reach an event.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -189,7 +190,7 @@ class Rig:
         self.guard.set_event_sink(self.events.append)
         self.guard.settle_seconds = 0.0
         self.free = 1 << 40
-        monkeypatch.setattr(bw_profile, "free_disk_bytes", lambda path: self.free)
+        monkeypatch.setattr(bw_profile, "free_disk_bytes", lambda path, **_kwargs: self.free)
 
     def set_free(self, value: int) -> None:
         self.free = value
@@ -361,19 +362,73 @@ def test_known_account_without_tokens_is_unauthenticated() -> None:
     assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL, expected_account=ACCOUNT) == "unauthenticated"
 
 
-@pytest.mark.parametrize("token_key", ["accessToken", "refreshToken"])
-def test_either_stored_token_proves_the_account(token_key: str) -> None:
+@pytest.mark.parametrize(
+    ("mutate", "reason"),
+    [
+        # AuthService.authStatusFor$: only the access token proves the account.
+        (lambda d: d.__setitem__(f"user_{USER_ID}_token_accessToken", None), "unauthenticated"),
+        (lambda d: d.__setitem__(f"user_{USER_ID}_token_accessToken", ""), "unauthenticated"),
+        # AccountService.activeAccount$: without an active id nobody is logged in,
+        # whatever intact account records and tokens remain beside it.
+        (lambda d: d.__setitem__("global_account_activeAccountId", None), "unauthenticated"),
+        (lambda d: d.__setitem__("global_account_activeAccountId", ""), "unauthenticated"),
+        (lambda d: d.__setitem__("global_account_activeAccountId", "  "), "unauthenticated"),
+        (lambda d: d.pop("global_account_activeAccountId"), "unauthenticated"),
+    ],
+)
+def test_validator_mirrors_the_clis_own_authentication_rules(mutate, reason: str) -> None:
+    """What ``bw status --nointeraction`` reports for these states is ``unauthenticated`` (bw 2026.1.0)."""
     document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
-    del document[f"user_{USER_ID}_token_{token_key}"]
+    assert document[f"user_{USER_ID}_token_refreshToken"]  # lingers in every case below
+    mutate(document)
 
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL, expected_account=ACCOUNT) == reason
+    assert validate_profile_bytes(encode(document)) == reason
+
+
+def test_only_the_access_token_proves_the_account_a_refresh_token_alone_does_not() -> None:
+    document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
+    del document[f"user_{USER_ID}_token_refreshToken"]
     assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL, expected_account=ACCOUNT) == "ok"
 
+    document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
+    document[f"user_{USER_ID}_token_accessToken"] = None
+    assert document[f"user_{USER_ID}_token_refreshToken"]
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL, expected_account=ACCOUNT) == "unauthenticated"
 
-def test_account_named_by_its_record_alone_is_proven_when_it_holds_a_token() -> None:
-    # The active id is gone but the account record and its token are intact.
+
+def test_no_active_account_means_unauthenticated_however_intact_the_records_are() -> None:
+    # The active id is gone but the account record, its email, and its token are intact.
     document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
     document["global_account_activeAccountId"] = None
 
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL, expected_account=ACCOUNT) == "unauthenticated"
+
+
+def test_an_inactive_accounts_token_or_email_never_stands_in_for_the_active_one() -> None:
+    """The CLI acts on ``global_account_activeAccountId`` alone."""
+    # The active account holds no token; the inactive one does.
+    document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
+    document["global_account_activeAccountId"] = OTHER_ID
+    document["global_account_accounts"][OTHER_ID] = {"email": "other@example.invalid", "emailVerified": True}
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL, expected_account=ACCOUNT) == "unauthenticated"
+
+    # The active account is logged in for another server and email; the inactive
+    # one names the configured server and account and holds a token too.
+    document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
+    document["global_account_activeAccountId"] = OTHER_ID
+    document["global_account_accounts"][OTHER_ID] = {"email": "other@example.invalid", "emailVerified": True}
+    document[f"user_{OTHER_ID}_token_accessToken"] = "fixture-active-access-token"
+    document[f"user_{OTHER_ID}_environment_environment"] = {"region": "Self-hosted", "urls": {"base": "https://127.0.0.1:9999"}}
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL) == "wrong_server"
+    assert validate_profile_bytes(encode(document), expected_account=ACCOUNT) == "wrong_account"
+    assert validate_profile_bytes(encode(document), expected_server_url="https://127.0.0.1:9999", expected_account="other@example.invalid") == "ok"
+
+    # The active account is fine; a logged-out record beside it is not consulted
+    # for the email or the server.
+    document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
+    document["global_account_accounts"][OTHER_ID] = {"email": "", "emailVerified": False}
+    document[f"user_{OTHER_ID}_environment_environment"] = {"region": "EU", "urls": None}
     assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL, expected_account=ACCOUNT) == "ok"
 
 
@@ -408,12 +463,143 @@ def test_validator_rejects_damaged_flat_key_profiles(mutate, reason: str) -> Non
     assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL, expected_account=ACCOUNT) == reason
 
 
+def test_state_version_decides_the_layout_and_the_flat_keys_then_decide_alone() -> None:
+    # A stateVersion >= 60 file that still carries legacy records: the CLI
+    # ignores them, and so does the validator.
+    document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
+    document["global_account_activeAccountId"] = None
+    document[f"user_{USER_ID}_token_accessToken"] = None
+    document["authenticatedAccounts"] = [USER_ID]
+    document[USER_ID] = authenticated_profile()[USER_ID]
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL, expected_account=ACCOUNT) == "unauthenticated"
+
+    # An older file (or one without a version) with stray flat keys is read by
+    # the legacy layout, as a CLI of that version would read it.
+    document = authenticated_profile()
+    document["stateVersion"] = 59
+    document["global_account_activeAccountId"] = USER_ID
+    document[f"user_{USER_ID}_token_accessToken"] = ACCESS_TOKEN
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL, expected_account=ACCOUNT) == "ok"
+    del document["authenticatedAccounts"]
+    assert validate_profile_bytes(encode(document)) == "unauthenticated"
+
+
 def test_logged_out_account_beside_a_logged_in_one_does_not_hide_the_logged_in_one() -> None:
     document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL)
     document["global_account_accounts"][OTHER_ID] = {"email": "", "emailVerified": False}
-    document["global_account_activeAccountId"] = None
+    document["global_account_activeAccountId"] = USER_ID
 
     assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL, expected_account=ACCOUNT) == "ok"
+
+
+# --------------------------------------------------------------------------- #
+# Validator: the server check fails closed and reads every layout the CLI used
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("region", "urls"),
+    [
+        ("US", None),
+        ("US", {}),
+        ("US", {"base": None, "api": None}),
+        ("EU", None),
+        ("EU", {"base": None}),
+        # Stale self-hosted or cross-region URLs beside a cloud region: the region decides.
+        ("US", {"base": "https://vault.bitwarden.eu"}),
+        ("EU", {"base": "https://bitwarden.com"}),
+    ],
+)
+@pytest.mark.parametrize(
+    ("expected", "ok_regions"),
+    [
+        ("https://bitwarden.com", ("US",)),
+        ("https://vault.bitwarden.com", ("US",)),
+        ("https://api.bitwarden.com", ("US",)),
+        ("https://bitwarden.com/", ("US",)),
+        ("https://bitwarden.eu", ("EU",)),
+        ("https://vault.bitwarden.eu", ("EU",)),
+        ("https://api.bitwarden.eu", ("EU",)),
+    ],
+)
+def test_a_cloud_region_accepts_the_hosts_the_cli_uses_for_it(
+    region: str, urls: dict[str, Any] | None, expected: str, ok_regions: tuple[str, ...]
+) -> None:
+    """``bw config server https://bitwarden.com`` records ``{"region": "US", "urls": null}`` (bw 2026.1.0).
+
+    The bare domain, the web vault, and the API host of the region all name
+    that region; another region's hosts do not.
+    """
+    document = bw_authenticated(
+        user_id=USER_ID, email=ACCOUNT, server=None, region=region, cloud_urls=urls
+    )
+
+    reason = "ok" if region in ok_regions else "wrong_server"
+    assert validate_profile_bytes(encode(document), expected_server_url=expected) == reason
+    assert validate_profile_bytes(encode(document), expected_server_url=expected, expected_account=ACCOUNT) == reason
+
+
+@pytest.mark.parametrize(
+    ("environment", "reason"),
+    [
+        # The base URL is the server: an auxiliary URL cannot vouch for it.
+        ({"base": "https://127.0.0.1:9999", "icons": SERVER_URL + "/icons"}, "wrong_server"),
+        ({"base": "https://127.0.0.1:9999", "api": SERVER_URL + "/api", "identity": SERVER_URL + "/identity"}, "wrong_server"),
+        ({"base": SERVER_URL, "icons": "https://127.0.0.1:9999/icons"}, "ok"),
+        ({"base": SERVER_URL + "/", "notifications": None, "icons": None}, "ok"),
+        # Without a base URL the remaining stored URLs decide.
+        ({"base": None, "api": SERVER_URL + "/api"}, "ok"),
+        ({"base": " ", "icons": SERVER_URL + "/icons"}, "ok"),
+        ({"base": None, "icons": "https://127.0.0.1:9999/icons"}, "wrong_server"),
+        ({"base": None, "api": None}, "wrong_server"),
+    ],
+)
+def test_the_base_url_decides_the_server_before_any_auxiliary_url(environment: dict[str, Any], reason: str) -> None:
+    document = bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=None, region="Self-hosted", cloud_urls=environment)
+
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL) == reason
+
+
+@pytest.mark.parametrize(
+    ("where", "urls", "reason"),
+    [
+        # Older CLIs kept the URLs directly on global.environment ...
+        ("environment", {"base": SERVER_URL, "api": SERVER_URL + "/api"}, "ok"),
+        ("environment", {"base": SERVER_URL}, "ok"),
+        ("environment", {"base": "https://127.0.0.1:9999", "icons": SERVER_URL + "/icons"}, "wrong_server"),
+        ("environment", {"base": "https://127.0.0.1:9999"}, "wrong_server"),
+        ("environment", {"api": SERVER_URL + "/api"}, "ok"),
+        # ... or in a sibling global.environmentUrls record.
+        ("environmentUrls", {"base": SERVER_URL, "webVault": SERVER_URL}, "ok"),
+        ("environmentUrls", {"base": "https://127.0.0.1:9999", "notifications": SERVER_URL + "/notifications"}, "wrong_server"),
+        ("environmentUrls", {"base": "https://127.0.0.1:9999"}, "wrong_server"),
+        ("environmentUrls", {"identity": SERVER_URL + "/identity"}, "ok"),
+        ("environmentUrls", {"base": None, "api": None}, "wrong_server"),
+        ("environmentUrls", {}, "wrong_server"),
+        ("environmentUrls", "text", "wrong_server"),
+    ],
+)
+def test_legacy_direct_and_sibling_environment_urls_are_read(where: str, urls: Any, reason: str) -> None:
+    document = authenticated_profile()
+    del document["global"]["environment"]
+    document["global"][where] = urls
+
+    assert validate_profile_bytes(encode(document), expected_server_url=SERVER_URL) == reason
+
+
+@pytest.mark.parametrize("expected", ["not a url", "127.0.0.1:8443", "ftp://127.0.0.1", "https://", "://x", "https://[::1"])
+def test_a_configured_server_url_that_is_not_a_usable_origin_fails_closed(expected: str) -> None:
+    for payload in (encode(authenticated_profile()), encode(bw_authenticated(user_id=USER_ID, email=ACCOUNT, server=SERVER_URL))):
+        assert validate_profile_bytes(payload, expected_server_url=expected) == "wrong_server"
+
+
+def test_an_empty_configured_server_url_configures_nothing() -> None:
+    payload = encode(authenticated_profile())
+
+    assert validate_profile_bytes(payload, expected_server_url=None) == "ok"
+    assert validate_profile_bytes(payload, expected_server_url="") == "ok"
+    assert validate_profile_bytes(payload, expected_server_url="   ") == "ok"
+    assert validate_profile_bytes(payload, expected_server_url=SERVER_URL) == "ok"
 
 
 # --------------------------------------------------------------------------- #
@@ -724,13 +910,19 @@ def test_atomic_write_refuses_a_non_regular_destination(rig: Rig, obstacle: str)
 def test_atomic_write_refuses_a_destination_owned_by_someone_else(rig: Rig) -> None:
     rig.write_lkg(authenticated_profile())
     mine = os.lstat(rig.lkg_path)
-    assert bw_profile._writable_destination(mine) is True
+    assert bw_profile._replacement_refusal(None) is None  # a missing destination may be created
+    assert bw_profile._replacement_refusal(mine) is None
 
-    foreign = os.stat_result(
-        (mine.st_mode, mine.st_ino, mine.st_dev, mine.st_nlink, os.geteuid() + 1, mine.st_gid,
-         mine.st_size, mine.st_atime, mine.st_mtime, mine.st_ctime)
-    )
-    assert bw_profile._writable_destination(foreign) is False
+    def foreign(st: os.stat_result) -> os.stat_result:
+        return os.stat_result(
+            (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, os.geteuid() + 1, st.st_gid,
+             st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+        )
+
+    assert bw_profile._replacement_refusal(foreign(mine)) == "wrong_owner"
+    directory = os.lstat(rig.profile_dir)
+    assert bw_profile._replacement_refusal(directory) == "not_regular"
+    assert bw_profile._replacement_refusal(foreign(directory)) == "not_regular"
 
     # lstat is what decides: when it reports a foreign owner the write is refused before a temp file exists.
     real_lstat = os.lstat
@@ -1354,7 +1546,7 @@ def test_disk_floor_can_be_disabled(rig: Rig) -> None:
 
 
 def test_disk_floor_fails_closed_when_free_space_cannot_be_measured(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
-    def unavailable(path: Path) -> int:
+    def unavailable(path: Path, **_kwargs: Any) -> int:
         raise OSError("fixture statvfs failure")
 
     monkeypatch.setattr(bw_profile, "free_disk_bytes", unavailable)
@@ -1408,9 +1600,10 @@ def test_real_free_disk_bytes_fails_closed_on_an_unsafe_ancestor(
 def test_disk_floor_probes_the_profile_directory_itself_before_it_exists(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     probes: list[Path] = []
 
-    def recording(path: Path) -> int:
+    def recording(path: Path, **kwargs: Any) -> int:
         probes.append(path)
-        return REAL_FREE_DISK_BYTES(path)
+        assert kwargs == {"root": rig.home}  # the home is checked for swapped-in symlinks too
+        return REAL_FREE_DISK_BYTES(path, **kwargs)
 
     rig.data_path.unlink(missing_ok=True)
     rig.profile_dir.rmdir()  # a fresh install: no bw-profile/ yet
@@ -1423,7 +1616,9 @@ def test_disk_floor_probes_the_profile_directory_itself_before_it_exists(rig: Ri
     assert rig.guard.low_disk_refusals == 0
 
 
-def test_disk_floor_fails_closed_when_the_profile_directory_is_a_symlink(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_profile_directory_that_is_a_symlink_is_refused_before_the_floor_and_by_the_floor(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
     rig.data_path.unlink(missing_ok=True)
     rig.profile_dir.rmdir()
     elsewhere = rig.home / "elsewhere"
@@ -1431,12 +1626,229 @@ def test_disk_floor_fails_closed_when_the_profile_directory_is_a_symlink(rig: Ri
     rig.profile_dir.symlink_to(elsewhere, target_is_directory=True)
     monkeypatch.setattr(bw_profile, "free_disk_bytes", REAL_FREE_DISK_BYTES)
 
-    with pytest.raises(VaultLowDiskError) as caught:
+    # The guard refuses to read through it at all ...
+    with pytest.raises(SecurityPathError) as caught:
         rig.guard.before_bw("sync")
+    assert caught.value.reason_code == "symlink"
+    assert rig.reasons() == []
 
-    assert caught.value.reason == "disk_unavailable"
+    # ... and the floor itself, asked directly, measures nothing through it.
+    with pytest.raises(VaultLowDiskError) as floor:
+        rig.guard._enforce_disk_floor("sync")
+    assert floor.value.reason == "disk_unavailable"
     assert rig.events[0]["reason"] == "disk_unavailable"
     assert rig.events[0]["free_bytes"] is None
+
+
+@pytest.mark.parametrize("obstacle", ["symlink", "file"])
+def test_real_free_disk_bytes_with_root_refuses_a_component_swapped_in_below_the_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, obstacle: str
+) -> None:
+    """``lstat`` and ``O_NOFOLLOW`` look only at the last component of a path.
+
+    A ``bw-profile/`` reached through a swapped-in symlinked home is still a
+    directory to them; with ``root`` every component from the home down is
+    checked, the same stretch ``validate_private_dir`` inspects.
+    """
+    monkeypatch.setattr(bw_profile, "free_disk_bytes", REAL_FREE_DISK_BYTES)
+    home = tmp_path / "home"
+    (home / "bw-profile").mkdir(parents=True)
+    target = home / "bw-profile" / "data.json"  # the path the floor measures
+    healthy = REAL_FREE_DISK_BYTES(target, root=home)
+    assert healthy == REAL_FREE_DISK_BYTES(home)
+
+    moved = tmp_path / "moved"
+    home.rename(moved)
+    if obstacle == "symlink":
+        home.symlink_to(moved, target_is_directory=True)
+        # Without ``root`` the probe follows the symlinked home unknowingly ...
+        assert REAL_FREE_DISK_BYTES(target) == REAL_FREE_DISK_BYTES(moved)
+    else:
+        home.write_text("not a directory")
+        with pytest.raises(OSError):
+            REAL_FREE_DISK_BYTES(target)  # ENOTDIR is not "missing": no walk-up past it
+    with pytest.raises(OSError):
+        REAL_FREE_DISK_BYTES(target, root=home)
+
+    # ``bw-profile`` itself, swapped for a symlink, is refused with or without ``root``.
+    (moved / "bw-profile").rename(tmp_path / "profile-moved")
+    os.symlink(tmp_path / "profile-moved", moved / "bw-profile", target_is_directory=True)
+    with pytest.raises(OSError):
+        REAL_FREE_DISK_BYTES(moved / "bw-profile" / "data.json")
+    with pytest.raises(OSError):
+        REAL_FREE_DISK_BYTES(moved / "bw-profile" / "data.json", root=moved)
+
+
+def test_real_free_disk_bytes_measures_the_directory_it_inspected_through_its_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bw_profile, "free_disk_bytes", REAL_FREE_DISK_BYTES)
+    real_fstatvfs = os.fstatvfs
+    measured: list[tuple[os.stat_result, os.statvfs_result]] = []
+
+    def recording(fd: int) -> os.statvfs_result:
+        st = os.fstat(fd)
+        assert stat.S_ISDIR(st.st_mode)
+        measured.append((st, real_fstatvfs(fd)))
+        return measured[-1][1]
+
+    monkeypatch.setattr(os, "fstatvfs", recording)
+    monkeypatch.setattr(os, "statvfs", lambda *_args, **_kwargs: pytest.fail("measured by name"))
+
+    free = REAL_FREE_DISK_BYTES(tmp_path / "bw-profile" / "data.json")
+
+    assert len(measured) == 1  # one descriptor, the nearest existing ancestor, closed afterwards
+    inspected = os.lstat(tmp_path)
+    assert (measured[0][0].st_dev, measured[0][0].st_ino) == (inspected.st_dev, inspected.st_ino)
+    assert free == measured[0][1].f_bavail * measured[0][1].f_frsize
+
+
+def test_real_free_disk_bytes_fails_closed_when_the_inspected_directory_is_swapped_before_the_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bw_profile, "free_disk_bytes", REAL_FREE_DISK_BYTES)
+    real_lstat = os.lstat
+
+    def swapped(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        st = real_lstat(path, *args, **kwargs)
+        if os.fspath(path) == str(tmp_path):
+            # Another directory sits there by the time it is opened.
+            return os.stat_result(
+                (st.st_mode, st.st_ino + 1, st.st_dev, st.st_nlink, st.st_uid, st.st_gid,
+                 st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+        return st
+
+    monkeypatch.setattr(os, "lstat", swapped)
+
+    with pytest.raises(OSError):
+        REAL_FREE_DISK_BYTES(tmp_path / "bw-profile" / "data.json")
+
+
+# --------------------------------------------------------------------------- #
+# Guard: the profile directory is validated on every path
+# --------------------------------------------------------------------------- #
+
+
+def swap_profile_dir_for_symlink(rig: Rig) -> Path:
+    """Move bw-profile/ aside and leave a symlink to it where the guard expects the directory."""
+    moved = rig.home / "moved"
+    rig.profile_dir.rename(moved)
+    rig.profile_dir.symlink_to(moved, target_is_directory=True)
+    return moved
+
+
+@pytest.mark.parametrize("command", ["list", "get", "encode", "status", "sync"])
+def test_guard_refuses_to_touch_a_profile_directory_swapped_for_a_symlink(rig: Rig, command: str) -> None:
+    rig.write_data(authenticated_profile())
+    rig.guard.before_bw("sync")  # the backup and the cache are in place
+    swap_profile_dir_for_symlink(rig)
+
+    with pytest.raises(SecurityPathError) as caught:
+        rig.guard.before_bw(command)
+
+    assert caught.value.reason_code == "symlink"
+    with pytest.raises(SecurityPathError):
+        rig.guard.after_bw(command)
+    with pytest.raises(SecurityPathError):
+        rig.guard.startup()
+    with pytest.raises(SecurityPathError):
+        rig.guard._inspect_lkg()
+    assert rig.reasons() == ["lkg_saved"]  # nothing restored, backed up, or reported: bw never ran
+
+
+def test_guard_reads_nothing_through_a_swapped_directory_with_the_floor_disabled(rig: Rig) -> None:
+    """``min_free_disk_bytes = 0`` leaves the read-only commands no way around the check."""
+    disabled = GarakConfig(
+        home_dir=rig.home,
+        listeners=(ListenerAddress("127.0.0.1", 18110),),
+        vault_url=SERVER_URL,
+        vault_account=ACCOUNT,
+        master_source="file",
+        master_file=rig.home / "master",
+        min_free_disk_bytes=0,
+    )
+    disabled.validate()
+    rig.write_data(authenticated_profile())
+    guard = ProfileGuard(disabled)
+    guard.settle_seconds = 0.0
+    guard.startup()
+    swap_profile_dir_for_symlink(rig)
+
+    with pytest.raises(SecurityPathError):
+        guard.before_bw("list")
+
+
+def test_guard_refuses_a_profile_directory_that_is_not_a_directory(rig: Rig) -> None:
+    rig.profile_dir.rmdir()
+    rig.profile_dir.write_text("not a directory")
+
+    with pytest.raises(SecurityPathError) as caught:
+        rig.guard.before_bw("list")
+
+    assert caught.value.reason_code == "not_directory"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(errno.EACCES, "permission denied"),
+        NotADirectoryError(errno.ENOTDIR, "not a directory"),
+        OSError(errno.ELOOP, "too many levels of symbolic links"),
+        OSError(errno.EIO, "input/output error"),
+    ],
+    ids=["EACCES", "ENOTDIR", "ELOOP", "EIO"],
+)
+def test_inspect_data_calls_a_stat_failure_unsafe_not_missing_and_drops_the_cache(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    good = encode(authenticated_profile())
+    rig.write_data(good)
+    rig.guard.before_bw("sync")
+    assert rig.guard._cache is not None and rig.guard._cache.verdict.valid
+    rig.events.clear()
+    real_lstat = os.lstat
+
+    def failing(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fspath(path) == str(rig.data_path):
+            raise error
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", failing)
+
+    assert rig.guard._inspect_data().verdict.reason == "unsafe"
+    assert rig.guard._cache is None  # the earlier "ok" verdict does not outlive the file it described
+    assert rig.guard.after_bw("sync") is True  # valid before the command, unusable now: not to be trusted
+    assert rig.data_path.read_bytes() == good  # never written over
+    assert rig.reasons() == ["lkg_restore_failed"]  # the refusal is audited, not filed as "missing"
+    assert rig.events[0] == {
+        "result": "error",
+        "reason": "lkg_restore_failed",
+        "command": "sync",
+        "profile_state": "unsafe",
+        "backup_state": "not_consulted",
+    }
+
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    rig.data_path.unlink()
+    assert rig.guard._inspect_data().verdict.reason == "missing"  # only a truly absent file is "missing"
+    assert rig.guard._cache is None
+
+
+@pytest.mark.parametrize("reason", ["unsafe", "too_large", "unreadable"])
+def test_inspect_data_drops_the_cache_whenever_the_file_cannot_be_read(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    rig.write_data(authenticated_profile())
+    rig.guard.before_bw("sync")
+    assert rig.guard._cache is not None and rig.guard._cache.verdict.valid
+    monkeypatch.setattr(bw_profile, "_read_private_regular_file", lambda path, **_kwargs: reason)
+    rig.write_data(authenticated_profile(sync_count=1), age=0.0)  # a new signature: read again
+
+    snapshot = rig.guard._inspect_data()
+
+    assert snapshot.verdict.reason == reason
+    assert rig.guard._cache is None
 
 
 # --------------------------------------------------------------------------- #
@@ -1480,6 +1892,36 @@ def test_backup_age_is_reported_from_the_backup_file(rig: Rig) -> None:
     age = rig.guard.metrics()["profile_backup_age_seconds"]
 
     assert age is not None and 85.0 <= age <= 95.0
+
+
+@pytest.mark.parametrize("damage", ["symlink", "directory", "permissive", "foreign", "permissive_directory", "symlinked_directory"])
+def test_backup_age_is_reported_only_for_a_trusted_backup_in_a_private_directory(rig: Rig, damage: str) -> None:
+    rig.write_data(authenticated_profile())
+    rig.guard.before_bw("sync")
+    assert rig.guard.backup_age_seconds() is not None
+
+    if damage == "symlink":
+        rig.lkg_path.unlink()
+        os.symlink(tmp_target(rig), rig.lkg_path)
+    elif damage == "directory":
+        rig.lkg_path.unlink()
+        rig.lkg_path.mkdir(mode=0o700)
+    elif damage == "permissive":
+        os.chmod(rig.lkg_path, 0o644)
+    elif damage == "foreign":
+        real = os.geteuid()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os, "geteuid", lambda: real + 1)
+            assert rig.guard.backup_age_seconds() is None
+            assert rig.guard.metrics()["profile_backup_age_seconds"] is None
+        return
+    elif damage == "permissive_directory":
+        os.chmod(rig.profile_dir, 0o755)
+    else:
+        swap_profile_dir_for_symlink(rig)
+
+    assert rig.guard.backup_age_seconds() is None
+    assert rig.guard.metrics()["profile_backup_age_seconds"] is None
 
 
 def test_min_free_disk_bytes_configuration_contract() -> None:

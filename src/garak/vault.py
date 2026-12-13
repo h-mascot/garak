@@ -632,6 +632,15 @@ class BitwardenCLIAdapter:
         # profile.  After any command: restore it when bw damaged data.json.
         try:
             self._profile.before_bw(command)
+        except VaultLowDiskError as exc:
+            # Nothing ran, but the refusal is the broker's state from now on.
+            # Name it at once: otherwise a warm adapter keeps answering
+            # /health "ready" on the strength of a recent sync while every
+            # fetch fails.  The next probe re-tries the floor itself, so the
+            # state recovers by itself once space is freed.
+            self._last_health_state = exc.health_state
+            self._invalidate_health_cache()
+            raise
         except VaultError:
             raise
         except Exception as exc:
@@ -1057,17 +1066,27 @@ class BitwardenCLIAdapter:
             self._health_cached_result = None
             self._health_cached_at = None
 
+    def _sync_fresh_for_health(self, now: float) -> bool:
+        """Whether the last successful sync is young enough to answer /health from without probing.
+
+        Never while the disk floor is refusing profile writes: a recent sync
+        says nothing about whether the broker can still operate, so in that
+        state the floor is probed again (which is also how the state recovers
+        by itself once space is freed).
+        """
+        return (
+            self._last_health_state != "low_disk"
+            and self._session is not None
+            and self._sync_ok
+            and self._last_sync_completed_at is not None
+            and (now - self._last_sync_completed_at) < self._config.sync_health_max_age_seconds
+        )
+
     def _run_health_probe_locked(self) -> tuple[bool, str]:
         now = self._clock.monotonic()
         if now < self._recovery_backoff_until:
             return False, self._last_health_state
-        if (
-            self._session is not None
-            and self._sync_ok
-            and self._last_sync_completed_at is not None
-            and (now - self._last_sync_completed_at)
-            < self._config.sync_health_max_age_seconds
-        ):
+        if self._sync_fresh_for_health(now):
             return True, "ready"
 
         # Short health budget (<= 10s), never the full 105s fetch budget.
@@ -1141,14 +1160,7 @@ class BitwardenCLIAdapter:
         try:
             acquired = self._op_lock.acquire(timeout=HEALTH_LOCK_WAIT_SECONDS)
             if not acquired:
-                now = self._clock.monotonic()
-                if (
-                    self._session is not None
-                    and self._sync_ok
-                    and self._last_sync_completed_at is not None
-                    and (now - self._last_sync_completed_at)
-                    < self._config.sync_health_max_age_seconds
-                ):
+                if self._sync_fresh_for_health(self._clock.monotonic()):
                     result = (True, "ready")
                 elif self._last_health_state in (
                     "unauthenticated",

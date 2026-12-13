@@ -207,7 +207,7 @@ def ample_free_disk(monkeypatch: pytest.MonkeyPatch):
     cases) is exercised by the tests that restore it from
     ``tests.test_bw_profile_guard.REAL_FREE_DISK_BYTES``.
     """
-    monkeypatch.setattr(bw_profile, "free_disk_bytes", lambda path: 1 << 40)
+    monkeypatch.setattr(bw_profile, "free_disk_bytes", lambda path, **_kwargs: 1 << 40)
 
 
 @pytest.fixture
