@@ -50,6 +50,7 @@ from garak.vault import (
     FieldSelector,
     VaultAdapter,
     VaultCatalog,
+    _is_strict_uuid,
     item_has_tag,
     item_is_readable,
 )
@@ -2492,6 +2493,8 @@ class GarakService:
                     status=409, body=body, headers={"Cache-Control": "no-store"}
                 )
             if status == 200:
+                if not _is_strict_uuid(renamed_item_id):
+                    return self._error_response(503, "unavailable", request_id)
                 return HttpResponse(
                     status=200,
                     body={
@@ -2650,6 +2653,11 @@ class GarakService:
             except ItemNotFoundError as exc:
                 return finish(404, exc.reason, public_code="not_found")
             except AmbiguousMatchError as exc:
+                if exc.reason == "ambiguous_item" and any(
+                    not isinstance(cand, dict) or not _is_strict_uuid(cand.get("item_id"))
+                    for cand in (exc.candidates or [])
+                ):
+                    return finish(503, "vault_unavailable")
                 return finish(409, exc.reason, candidates=exc.candidates)
             except (TargetNameExistsError, FileExistsError):
                 return finish(409, "target_name_exists")
@@ -2685,7 +2693,8 @@ class GarakService:
                     else None
                 )
                 return finish(503, reason, extra_fields=extra_rename)
-        assert result is not None
+        if not isinstance(result, dict) or not _is_strict_uuid(result.get("item_id")):
+            return finish(503, "vault_unavailable")
         renamed_item_id = result["item_id"]
         return finish(200, "ok")
 

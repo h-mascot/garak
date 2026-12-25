@@ -47,6 +47,7 @@ from garak.master import (
     _communicate_bounded,
 )
 from garak.security import (
+    AtomicWritePostReplaceError,
     atomic_write_private_file,
     ensure_private_dir,
     validate_private_dir,
@@ -99,10 +100,29 @@ MAX_LEDGER_REQUEST_RECORDS = 256
 _LEDGER_ENTRY_KEYS = frozenset(
     {"vault_scope", "kind", "key", "request_id", "phase", "status", "updated_at"}
 )
+_LEDGER_OPTIONAL_KEYS = frozenset({"target_id"})
+_LEDGER_ALL_KEYS = _LEDGER_ENTRY_KEYS | _LEDGER_OPTIONAL_KEYS
 _LEDGER_KINDS = frozenset({"item", "folder", "rename"})
+_LEDGER_STATUSES = frozenset(
+    {"unresolved", "in_progress", "committed", "reconciled", "aborted"}
+)
+_LEDGER_ACTIVE_RESERVATION_STATUSES = frozenset({"unresolved", "committed"})
 _STRICT_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
+
+
+def _is_strict_uuid(value: Any) -> bool:
+    return isinstance(value, str) and _STRICT_UUID_RE.fullmatch(value) is not None
+
+
+class _LedgerPostReplaceError(VaultUnavailableError):
+    """Pending-mutation ledger file was replaced, then post-replace directory sync failed."""
+
+    post_replace: bool = True
+
+    def __init__(self) -> None:
+        super().__init__("pending_mutation_ledger_failed")
 
 
 @dataclass(frozen=True)
@@ -670,6 +690,9 @@ class BitwardenCLIAdapter:
     """
 
     _accepts_request_id: bool = True
+    _synced_since_last_mutation: bool = False
+    _active_rename_dest_key: str | None = None
+    _state_dir_sync_needed: bool = False
 
     def __init__(
         self,
@@ -698,11 +721,17 @@ class BitwardenCLIAdapter:
         self._index: dict[str, list[str]] | None = None
         self._index_built_at: float | None = None
         self._sync_in_progress: bool = False
+        self._synced_since_last_mutation = False
         self._op_deadline: float | None = None
         self._op_cancel_event: threading.Event | None = None
         self._op_cancel_reason: str | None = None
         self._on_before_spawn: Callable[[], None] | None = None
         self._op_spawn_entered: bool = False
+        self._active_rename_dest_key = None
+        self._state_dir_sync_needed = False
+        self._pending_never_launched_cleanups: dict[
+            tuple[str, str, str, str], dict[str, str] | None
+        ] = {}
         self._bg_stop = threading.Event()
         self._bg_thread: threading.Thread | None = None
         self.background_sync_count: int = 0
@@ -801,6 +830,7 @@ class BitwardenCLIAdapter:
         self._session = None
         self._sync_ok = False
         self._sync_timed_out = False
+        self._synced_since_last_mutation = False
         self._invalidate_vault_caches_locked()
 
     def _on_terminal_vault_locked(self, exc: VaultLockedError) -> None:
@@ -836,30 +866,45 @@ class BitwardenCLIAdapter:
         )
 
     def _validate_ledger_entries(
-        self, raw_entries: Any
+        self, raw_entries: Any, *, is_reservation: bool = False
     ) -> list[dict[str, str]]:
         if not isinstance(raw_entries, list):
             raise ValueError("invalid_ledger_list")
         validated: list[dict[str, str]] = []
         for entry in raw_entries:
+            if not isinstance(entry, dict):
+                raise ValueError("invalid_ledger_entry")
+            keys = set(entry.keys())
             if (
-                not isinstance(entry, dict)
-                or set(entry.keys()) != _LEDGER_ENTRY_KEYS
+                not (_LEDGER_ENTRY_KEYS <= keys <= _LEDGER_ALL_KEYS)
                 or entry.get("kind") not in _LEDGER_KINDS
+                or entry.get("status") not in _LEDGER_STATUSES
                 or not all(isinstance(v, str) and v for v in entry.values())
             ):
                 raise ValueError("invalid_ledger_entry")
-            validated.append(
-                {
-                    "vault_scope": entry["vault_scope"],
-                    "kind": entry["kind"],
-                    "key": entry["key"],
-                    "request_id": entry["request_id"],
-                    "phase": entry["phase"],
-                    "status": entry["status"],
-                    "updated_at": entry["updated_at"],
-                }
-            )
+            target_id = entry.get("target_id")
+            if target_id is not None and not _is_strict_uuid(target_id):
+                raise ValueError("invalid_ledger_target_uuid")
+            if entry["kind"] == "rename":
+                if is_reservation:
+                    if target_id is None:
+                        raise ValueError("missing_rename_reservation_target_uuid")
+                elif not _is_strict_uuid(entry["key"]):
+                    raise ValueError("invalid_rename_request_uuid")
+            if is_reservation and entry["status"] not in _LEDGER_ACTIVE_RESERVATION_STATUSES:
+                raise ValueError("invalid_reservation_status")
+            clean: dict[str, str] = {
+                "vault_scope": entry["vault_scope"],
+                "kind": entry["kind"],
+                "key": entry["key"],
+                "request_id": entry["request_id"],
+                "phase": entry["phase"],
+                "status": entry["status"],
+                "updated_at": entry["updated_at"],
+            }
+            if target_id is not None:
+                clean["target_id"] = target_id
+            validated.append(clean)
         return validated
 
     def _load_mutation_ledger_locked(
@@ -915,8 +960,12 @@ class BitwardenCLIAdapter:
                 "requests",
             }:
                 raise ValueError("invalid_ledger_shape")
-            reservations = self._validate_ledger_entries(doc["reservations"])
-            requests = self._validate_ledger_entries(doc["requests"])
+            reservations = self._validate_ledger_entries(
+                doc["reservations"], is_reservation=True
+            )
+            requests = self._validate_ledger_entries(
+                doc["requests"], is_reservation=False
+            )
             return reservations, requests
         except (OSError, SecurityPathError, UnicodeError, ValueError, TypeError):
             raise VaultUnavailableError("pending_mutation_ledger_failed") from None
@@ -954,8 +1003,39 @@ class BitwardenCLIAdapter:
             ensure_private_dir(self._config.home_dir)
             ensure_private_dir(self._config.state_dir, root=self._config.home_dir)
             atomic_write_private_file(path, payload, root=self._config.home_dir)
+            self._state_dir_sync_needed = False
+        except AtomicWritePostReplaceError:
+            self._state_dir_sync_needed = True
+            raise _LedgerPostReplaceError() from None
         except (OSError, SecurityPathError):
             raise VaultUnavailableError("pending_mutation_ledger_failed") from None
+
+    def _sync_state_dir_if_needed_locked(self, *, strict: bool = False) -> None:
+        if not self._state_dir_sync_needed:
+            return
+        try:
+            if not self._config.state_dir.exists():
+                self._state_dir_sync_needed = False
+                return
+            validate_private_dir(self._config.state_dir, root=self._config.home_dir)
+            dir_fd = os.open(str(self._config.state_dir), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            self._state_dir_sync_needed = False
+        except (OSError, SecurityPathError):
+            if strict:
+                raise VaultUnavailableError("pending_mutation_ledger_failed") from None
+
+    def _never_launched_cleanups_dict(
+        self,
+    ) -> dict[tuple[str, str, str, str], dict[str, str] | None]:
+        cleanups = getattr(self, "_pending_never_launched_cleanups", None)
+        if cleanups is None:
+            cleanups = {}
+            self._pending_never_launched_cleanups = cleanups
+        return cleanups
 
     def _make_ledger_entry(
         self,
@@ -965,8 +1045,11 @@ class BitwardenCLIAdapter:
         request_id: str,
         phase: str,
         status: str,
+        target_id: str | None = None,
     ) -> dict[str, str]:
-        return {
+        if target_id is not None and not _is_strict_uuid(target_id):
+            raise VaultMalformedResponseError()
+        entry: dict[str, str] = {
             "vault_scope": self._vault_scope(),
             "kind": kind,
             "key": key,
@@ -975,6 +1058,9 @@ class BitwardenCLIAdapter:
             "status": status,
             "updated_at": self._ledger_utc_iso(),
         }
+        if target_id is not None:
+            entry["target_id"] = target_id
+        return entry
 
     @staticmethod
     def _upsert_request_entry(
@@ -983,6 +1069,72 @@ class BitwardenCLIAdapter:
         filtered = [r for r in requests if r["request_id"] != entry["request_id"]]
         filtered.append(entry)
         return filtered[-MAX_LEDGER_REQUEST_RECORDS:]
+
+    def _apply_pending_never_launched_cleanups_to_loaded(
+        self,
+        reservations: list[dict[str, str]],
+        requests: list[dict[str, str]],
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]], bool]:
+        pending = self._never_launched_cleanups_dict()
+        if not pending:
+            return reservations, requests, False
+        changed = False
+        cleaned_reservations: list[dict[str, str]] = []
+        for entry in reservations:
+            cleanup_key = (
+                entry["vault_scope"],
+                entry["kind"],
+                entry["key"],
+                entry["request_id"],
+            )
+            if cleanup_key in pending and entry["status"] == "unresolved":
+                changed = True
+                continue
+            cleaned_reservations.append(entry)
+        updated_requests = list(requests)
+        for (_scope, _kind, _key, req_id), abort_entry in pending.items():
+            if abort_entry is None:
+                continue
+            existing_req = next(
+                (r for r in updated_requests if r["request_id"] == req_id), None
+            )
+            if existing_req is None or existing_req["status"] == "unresolved":
+                updated_requests = self._upsert_request_entry(
+                    updated_requests, dict(abort_entry)
+                )
+                changed = True
+        return cleaned_reservations, updated_requests, changed
+
+    def _flush_never_launched_cleanups_locked(
+        self, *, strict: bool = False
+    ) -> None:
+        pending = self._never_launched_cleanups_dict()
+        if not pending:
+            self._sync_state_dir_if_needed_locked(strict=strict)
+            return
+        try:
+            reservations, requests = self._load_mutation_ledger_locked(create_dirs=False)
+        except VaultUnavailableError:
+            if strict:
+                raise
+            return
+        reservations, requests, changed = (
+            self._apply_pending_never_launched_cleanups_to_loaded(
+                reservations, requests
+            )
+        )
+        if not changed:
+            self._sync_state_dir_if_needed_locked(strict=strict)
+            if not self._state_dir_sync_needed:
+                pending.clear()
+            return
+        try:
+            self._save_mutation_ledger_locked(reservations, requests)
+        except VaultUnavailableError:
+            if strict:
+                raise
+            return
+        pending.clear()
 
     def _record_spawn_reservation_locked(
         self,
@@ -993,6 +1145,11 @@ class BitwardenCLIAdapter:
         phase: str,
     ) -> None:
         reservations, requests = self._load_mutation_ledger_locked(create_dirs=True)
+        reservations, requests, _ = (
+            self._apply_pending_never_launched_cleanups_to_loaded(
+                reservations, requests
+            )
+        )
         entry = self._make_ledger_entry(
             kind=kind,
             key=key,
@@ -1015,16 +1172,35 @@ class BitwardenCLIAdapter:
             requests,
             for_new_reservation=True,
         )
+        self._never_launched_cleanups_dict().clear()
 
-    def _resolve_reservation_locked(
+    def _confirm_reservation_locked(
         self,
         *,
         kind: Literal["item", "folder"],
         key: str,
-        request_entry: dict[str, str] | None = None,
+        request_id: str,
+        phase: str,
+        target_id: str,
+        request_entry: dict[str, str],
     ) -> None:
+        if not _is_strict_uuid(target_id):
+            raise VaultMalformedResponseError()
         reservations, requests = self._load_mutation_ledger_locked(create_dirs=True)
-        scope = self._vault_scope()
+        reservations, requests, _ = (
+            self._apply_pending_never_launched_cleanups_to_loaded(
+                reservations, requests
+            )
+        )
+        guard_entry = self._make_ledger_entry(
+            kind=kind,
+            key=key,
+            request_id=request_id,
+            phase=phase,
+            status="committed",
+            target_id=target_id,
+        )
+        scope = guard_entry["vault_scope"]
         reservations = [
             r
             for r in reservations
@@ -1032,9 +1208,45 @@ class BitwardenCLIAdapter:
                 r["vault_scope"] == scope and r["kind"] == kind and r["key"] == key
             )
         ]
+        reservations.append(guard_entry)
+        requests = self._upsert_request_entry(requests, request_entry)
+        self._save_mutation_ledger_locked(reservations, requests)
+        self._never_launched_cleanups_dict().clear()
+
+    def _resolve_reservation_locked(
+        self,
+        *,
+        kind: Literal["item", "folder", "rename"],
+        key: str,
+        request_id: str | None = None,
+        request_entry: dict[str, str] | None = None,
+    ) -> None:
+        scope = self._vault_scope()
+        pending = self._never_launched_cleanups_dict()
+        if request_id is not None:
+            pending[(scope, kind, key, request_id)] = (
+                dict(request_entry) if request_entry is not None else None
+            )
+        reservations, requests = self._load_mutation_ledger_locked(create_dirs=True)
+        reservations, requests, _ = (
+            self._apply_pending_never_launched_cleanups_to_loaded(
+                reservations, requests
+            )
+        )
+        reservations = [
+            r
+            for r in reservations
+            if not (
+                r["vault_scope"] == scope
+                and r["kind"] == kind
+                and r["key"] == key
+                and (request_id is None or r["request_id"] == request_id)
+            )
+        ]
         if request_entry is not None:
             requests = self._upsert_request_entry(requests, request_entry)
         self._save_mutation_ledger_locked(reservations, requests)
+        pending.clear()
 
     def _record_request_phase_locked(
         self,
@@ -1045,7 +1257,10 @@ class BitwardenCLIAdapter:
         phase: str,
         status: str,
     ) -> None:
-        reservations, requests = self._load_mutation_ledger_locked(create_dirs=True)
+        if kind == "rename" and not _is_strict_uuid(key):
+            raise VaultMalformedResponseError()
+        dest_key = self._active_rename_dest_key if kind == "rename" else None
+        scope = self._vault_scope()
         entry = self._make_ledger_entry(
             kind=kind,
             key=key,
@@ -1053,11 +1268,77 @@ class BitwardenCLIAdapter:
             phase=phase,
             status=status,
         )
+        pending = self._never_launched_cleanups_dict()
+        if dest_key is not None and status == "aborted":
+            pending[(scope, "rename", dest_key, request_id)] = dict(entry)
+        reservations, requests = self._load_mutation_ledger_locked(create_dirs=True)
+        reservations, requests, _ = (
+            self._apply_pending_never_launched_cleanups_to_loaded(
+                reservations, requests
+            )
+        )
+        for_new_reservation = False
+        if dest_key is not None:
+            if phase == "edit_spawned" and status == "unresolved":
+                res_entry = self._make_ledger_entry(
+                    kind="rename",
+                    key=dest_key,
+                    request_id=request_id,
+                    phase="edit_spawned",
+                    status="unresolved",
+                    target_id=key,
+                )
+                reservations = [
+                    r
+                    for r in reservations
+                    if not (
+                        r["vault_scope"] == scope
+                        and r["kind"] == "rename"
+                        and r["key"] == dest_key
+                    )
+                ]
+                reservations.append(res_entry)
+                for_new_reservation = True
+            elif status == "aborted":
+                reservations = [
+                    r
+                    for r in reservations
+                    if not (
+                        r["vault_scope"] == scope
+                        and r["kind"] == "rename"
+                        and r["key"] == dest_key
+                        and r["request_id"] == request_id
+                    )
+                ]
+            elif phase == "edit_committed" and status == "committed":
+                res_entry = self._make_ledger_entry(
+                    kind="rename",
+                    key=dest_key,
+                    request_id=request_id,
+                    phase="edit_committed",
+                    status="committed",
+                    target_id=key,
+                )
+                reservations = [
+                    r
+                    for r in reservations
+                    if not (
+                        r["vault_scope"] == scope
+                        and r["kind"] == "rename"
+                        and r["key"] == dest_key
+                    )
+                ]
+                reservations.append(res_entry)
         requests = self._upsert_request_entry(requests, entry)
-        self._save_mutation_ledger_locked(reservations, requests)
+        self._save_mutation_ledger_locked(
+            reservations,
+            requests,
+            for_new_reservation=for_new_reservation,
+        )
+        pending.clear()
 
     def _has_unresolved_reservation_locked(
-        self, *, kind: Literal["item", "folder"], key: str
+        self, *, kind: Literal["item", "folder", "rename"], key: str
     ) -> bool:
         reservations, _requests = self._load_mutation_ledger_locked(create_dirs=False)
         scope = self._vault_scope()
@@ -1065,14 +1346,45 @@ class BitwardenCLIAdapter:
             r["vault_scope"] == scope
             and r["kind"] == kind
             and r["key"] == key
-            and r["status"] == "unresolved"
+            and r["status"] in _LEDGER_ACTIVE_RESERVATION_STATUSES
+            for r in reservations
+        )
+
+    def _has_blocking_name_reservation_locked(self, key: str) -> bool:
+        reservations, _requests = self._load_mutation_ledger_locked(create_dirs=False)
+        scope = self._vault_scope()
+        return any(
+            r["vault_scope"] == scope
+            and r["kind"] in ("item", "rename")
+            and r["key"] == key
+            and r["status"] in _LEDGER_ACTIVE_RESERVATION_STATUSES
+            for r in reservations
+        )
+
+    def _has_blocking_rename_target_locked(self, target_id: str) -> bool:
+        reservations, _requests = self._load_mutation_ledger_locked(create_dirs=False)
+        scope = self._vault_scope()
+        wanted_id = target_id.lower()
+        return any(
+            r["vault_scope"] == scope
+            and r["kind"] == "rename"
+            and r.get("target_id", "").lower() == wanted_id
+            and r["status"] in _LEDGER_ACTIVE_RESERVATION_STATUSES
             for r in reservations
         )
 
     def _reconcile_live_items_locked(
-        self, live_norm_names: set[str], *, strict: bool = False
+        self,
+        live_norm_names: set[str],
+        *,
+        live_norm_name_by_uuid: dict[str, str] | None = None,
+        trashed_uuids: set[str] | None = None,
+        strict: bool = False,
     ) -> None:
-        if not live_norm_names:
+        self._flush_never_launched_cleanups_locked(strict=strict)
+        live_by_uuid = live_norm_name_by_uuid or {}
+        trashed = trashed_uuids or set()
+        if not live_norm_names and not live_by_uuid and not trashed:
             return
         try:
             reservations, requests = self._load_mutation_ledger_locked(create_dirs=False)
@@ -1083,24 +1395,49 @@ class BitwardenCLIAdapter:
         if not reservations:
             return
         scope = self._vault_scope()
-        matched_req_ids: set[str] = set()
+        reconciled_item_req_ids: set[str] = set()
+        reconciled_rename_req_ids: set[str] = set()
         remaining: list[dict[str, str]] = []
         for entry in reservations:
-            if (
-                entry["vault_scope"] == scope
-                and entry["kind"] == "item"
-                and entry["key"] in live_norm_names
-            ):
-                matched_req_ids.add(entry["request_id"])
-            else:
+            if entry["vault_scope"] != scope:
                 remaining.append(entry)
+                continue
+            kind = entry["kind"]
+            target_id = entry.get("target_id")
+            if kind == "item":
+                if target_id is not None:
+                    tid = target_id.lower()
+                    if tid in live_by_uuid or tid in trashed:
+                        if entry["status"] == "unresolved":
+                            reconciled_item_req_ids.add(entry["request_id"])
+                        continue
+                elif entry["key"] in live_norm_names:
+                    if entry["status"] == "unresolved":
+                        reconciled_item_req_ids.add(entry["request_id"])
+                    continue
+            elif kind == "rename" and target_id is not None:
+                tid = target_id.lower()
+                if live_by_uuid.get(tid) == entry["key"]:
+                    if entry["status"] == "unresolved":
+                        reconciled_rename_req_ids.add(entry["request_id"])
+                    continue
+                if entry["status"] == "committed" and tid in trashed:
+                    continue
+            remaining.append(entry)
         if len(remaining) == len(reservations):
             return
         ts = self._ledger_utc_iso()
         updated_requests: list[dict[str, str]] = []
         for req in requests:
-            if req["request_id"] in matched_req_ids and req["status"] == "unresolved":
-                req = dict(req, phase="item_reconciled", status="reconciled", updated_at=ts)
+            if req["status"] == "unresolved":
+                if req["request_id"] in reconciled_item_req_ids:
+                    req = dict(
+                        req, phase="item_reconciled", status="reconciled", updated_at=ts
+                    )
+                elif req["request_id"] in reconciled_rename_req_ids:
+                    req = dict(
+                        req, phase="edit_reconciled", status="reconciled", updated_at=ts
+                    )
             updated_requests.append(req)
         try:
             self._save_mutation_ledger_locked(remaining, updated_requests)
@@ -1108,7 +1445,13 @@ class BitwardenCLIAdapter:
             if strict:
                 raise
 
-    def _reconcile_live_folder_locked(self, *, strict: bool = False) -> None:
+    def _reconcile_live_folder_locked(
+        self,
+        *,
+        observed_folder_id: str | None = None,
+        strict: bool = False,
+    ) -> None:
+        self._flush_never_launched_cleanups_locked(strict=strict)
         try:
             reservations, requests = self._load_mutation_ledger_locked(create_dirs=False)
         except VaultUnavailableError:
@@ -1120,15 +1463,24 @@ class BitwardenCLIAdapter:
         scope = self._vault_scope()
         matched_req_ids: set[str] = set()
         remaining: list[dict[str, str]] = []
+        obs_lower = observed_folder_id.lower() if observed_folder_id is not None else None
         for entry in reservations:
             if (
                 entry["vault_scope"] == scope
                 and entry["kind"] == "folder"
                 and entry["key"] == AGENT_FOLDER_RESERVATION_KEY
             ):
-                matched_req_ids.add(entry["request_id"])
-            else:
-                remaining.append(entry)
+                target_id = entry.get("target_id")
+                if target_id is not None:
+                    if obs_lower is not None and obs_lower == target_id.lower():
+                        if entry["status"] == "unresolved":
+                            matched_req_ids.add(entry["request_id"])
+                        continue
+                elif observed_folder_id is not None:
+                    if entry["status"] == "unresolved":
+                        matched_req_ids.add(entry["request_id"])
+                    continue
+            remaining.append(entry)
         if len(remaining) == len(reservations):
             return
         ts = self._ledger_utc_iso()
@@ -1157,12 +1509,26 @@ class BitwardenCLIAdapter:
     ) -> tuple[int, bytes, bytes]:
         spawn_hook_ran = False
         self._op_spawn_entered = False
+        prev_synced_since_mutation = self._synced_since_last_mutation
+
+        def _safe_never_spawned() -> None:
+            self._synced_since_last_mutation = prev_synced_since_mutation
+            try:
+                on_never_spawned()
+            except VaultUnavailableError:
+                pass
 
         def _hook() -> None:
             nonlocal spawn_hook_ran
             if not spawn_hook_ran:
-                on_before_spawn()
+                try:
+                    on_before_spawn()
+                except VaultUnavailableError as exc:
+                    if getattr(exc, "post_replace", False):
+                        _safe_never_spawned()
+                    raise
                 spawn_hook_ran = True
+                self._synced_since_last_mutation = False
 
         custom_run_bw = "_run_bw" in self.__dict__
         if custom_run_bw and getattr(self, "_profile", None) is None:
@@ -1171,7 +1537,7 @@ class BitwardenCLIAdapter:
             try:
                 rem = self._check_op_liveness_locked()
             except (RequestCancelledError, VaultUnavailableError):
-                on_never_spawned()
+                _safe_never_spawned()
                 raise
             if rem is not None and rem < timeout:
                 timeout = rem
@@ -1190,13 +1556,13 @@ class BitwardenCLIAdapter:
             return rc, out, err
         except RequestCancelledError:
             if spawn_hook_ran and not self._op_spawn_entered:
-                on_never_spawned()
+                _safe_never_spawned()
             raise
         except VaultUnavailableError as exc:
             if spawn_hook_ran and (
                 not self._op_spawn_entered or exc.reason == "bw_exec_failed"
             ):
-                on_never_spawned()
+                _safe_never_spawned()
             raise
         finally:
             self._on_before_spawn = None
@@ -1241,6 +1607,7 @@ class BitwardenCLIAdapter:
             # precedence over a child timeout/output error.
             self._sync_ok = False
             self._sync_timed_out = False
+            self._synced_since_last_mutation = False
             self._invalidate_vault_caches_locked()
             if spawn_err is not None:
                 self._session = None
@@ -1268,6 +1635,7 @@ class BitwardenCLIAdapter:
         """
         self._sync_ok = False
         self._sync_timed_out = False
+        self._synced_since_last_mutation = False
         self._invalidate_vault_caches_locked()
         self._last_health_state = "vault_unavailable"
         self._invalidate_health_cache()
@@ -1539,6 +1907,7 @@ class BitwardenCLIAdapter:
         self._last_sync_completed_at = self._clock.monotonic()
         self._sync_ok = True
         self._sync_timed_out = False
+        self._synced_since_last_mutation = True
         self._last_health_state = "ready"
 
     def _recover_once_locked(self, deadline: float) -> None:
@@ -1575,7 +1944,7 @@ class BitwardenCLIAdapter:
         return True
 
     def _list_items_locked(
-        self, deadline: float
+        self, deadline: float, *, strict_reconcile: bool = False
     ) -> tuple[list[ItemSummary], list[str], list[str]]:
         """List value-free live item summaries, all live names, and ID-less live names.
 
@@ -1598,14 +1967,23 @@ class BitwardenCLIAdapter:
             raise VaultUnavailableError("list_items_invalid_shape")
 
         live_names: list[str] = []
+        live_norm_name_by_uuid: dict[str, str] = {}
+        trashed_uuids: set[str] = set()
         for entry in raw_items:
-            if (
-                not isinstance(entry, dict)
-                or entry.get("deletedDate")
-                or not isinstance(entry.get("name"), str)
-            ):
+            if not isinstance(entry, dict):
                 continue
-            live_names.append(entry["name"])
+            raw_id = entry.get("id")
+            valid_uuid = raw_id.lower() if _is_strict_uuid(raw_id) else None
+            if entry.get("deletedDate"):
+                if valid_uuid is not None:
+                    trashed_uuids.add(valid_uuid)
+                continue
+            raw_name = entry.get("name")
+            if not isinstance(raw_name, str):
+                continue
+            live_names.append(raw_name)
+            if valid_uuid is not None:
+                live_norm_name_by_uuid[valid_uuid] = raw_name.strip().casefold()
 
         idless_names = idless_live_names(raw_items)
         summaries = summarize_live_items(raw_items)
@@ -1620,10 +1998,12 @@ class BitwardenCLIAdapter:
                 by_name.setdefault(missing_id_name, []).append("")
             self._index = by_name
             self._index_built_at = self._clock.monotonic()
-        if self._sync_ok and live_names:
+        if strict_reconcile or (self._sync_ok and self._synced_since_last_mutation):
             self._reconcile_live_items_locked(
                 {existing.strip().casefold() for existing in live_names},
-                strict=False,
+                live_norm_name_by_uuid=live_norm_name_by_uuid,
+                trashed_uuids=trashed_uuids,
+                strict=strict_reconcile,
             )
         return summaries, live_names, idless_names
 
@@ -2091,6 +2471,7 @@ class BitwardenCLIAdapter:
         """
         needs_sync = not (
             self._sync_ok
+            and self._synced_since_last_mutation
             and self._last_sync_started_at is not None
             and self._last_sync_started_at >= arrival_monotonic
         )
@@ -2293,27 +2674,30 @@ class BitwardenCLIAdapter:
         self, item: dict[str, Any], *, deadline: float
     ) -> str | None:
         wanted = item["name"].strip().casefold()
-        live_names = self._list_live_names_locked(deadline)
+        _summaries, live_names, _idless_names = self._list_items_locked(
+            deadline, strict_reconcile=True
+        )
+        del _summaries, _idless_names
         try:
             live_norm_names = {existing.strip().casefold() for existing in live_names}
         finally:
             del live_names
-        self._reconcile_live_items_locked(live_norm_names, strict=True)
         if wanted in live_norm_names:
             raise FileExistsError("duplicate_item")
-        if self._has_unresolved_reservation_locked(kind="item", key=wanted):
+        if self._has_blocking_name_reservation_locked(wanted):
             raise VaultUnavailableError("pending_mutation_unreconciled")
-        existing_folder_id = self._find_agent_folder_id_locked(deadline)
-        if existing_folder_id is not None:
-            self._reconcile_live_folder_locked(strict=True)
-            return existing_folder_id
+        existing_folder_id = self._find_agent_folder_id_locked(
+            deadline, strict_reconcile=True
+        )
         if self._has_unresolved_reservation_locked(
             kind="folder", key=AGENT_FOLDER_RESERVATION_KEY
         ):
             raise VaultUnavailableError("pending_mutation_unreconciled")
-        return None
+        return existing_folder_id
 
-    def _find_agent_folder_id_locked(self, deadline: float) -> str | None:
+    def _find_agent_folder_id_locked(
+        self, deadline: float, *, strict_reconcile: bool = False
+    ) -> str | None:
         rc, out, err = self._run_bw(
             ["list", "folders", "--nointeraction"],
             timeout=self._step_timeout(deadline, BW_LIST_TIMEOUT),
@@ -2335,13 +2719,18 @@ class BitwardenCLIAdapter:
         if len(matches) > 1:
             raise VaultUnavailableError("ambiguous_folder")
         if not matches:
+            if strict_reconcile or (self._sync_ok and self._synced_since_last_mutation):
+                self._flush_never_launched_cleanups_locked(strict=strict_reconcile)
             return None
         folder = matches[0]
         folder_id = folder.get("id")
         if not isinstance(folder_id, str) or not folder_id.strip():
             raise VaultUnavailableError("invalid_folder")
-        if self._sync_ok:
-            self._reconcile_live_folder_locked(strict=False)
+        if strict_reconcile or (self._sync_ok and self._synced_since_last_mutation):
+            self._reconcile_live_folder_locked(
+                observed_folder_id=folder_id,
+                strict=strict_reconcile,
+            )
         return folder_id
 
     def _create_agent_folder_locked(
@@ -2372,6 +2761,7 @@ class BitwardenCLIAdapter:
             self._resolve_reservation_locked(
                 kind="folder",
                 key=AGENT_FOLDER_RESERVATION_KEY,
+                request_id=request_id,
                 request_entry=self._make_ledger_entry(
                     kind="folder",
                     key=AGENT_FOLDER_RESERVATION_KEY,
@@ -2428,9 +2818,12 @@ class BitwardenCLIAdapter:
         phase_state["folder_resolved"] = False
         self._op_cancel_reason = "cancelled_after_folder_create"
         try:
-            self._resolve_reservation_locked(
+            self._confirm_reservation_locked(
                 kind="folder",
                 key=AGENT_FOLDER_RESERVATION_KEY,
+                request_id=request_id,
+                phase="folder_created",
+                target_id=folder_id,
                 request_entry=self._make_ledger_entry(
                     kind="item",
                     key=item_key,
@@ -2442,6 +2835,7 @@ class BitwardenCLIAdapter:
         except VaultError:
             self._sync_ok = False
             self._sync_timed_out = False
+            self._synced_since_last_mutation = False
             self._invalidate_vault_caches_locked()
             raise
         phase_state["folder_resolved"] = True
@@ -2460,8 +2854,12 @@ class BitwardenCLIAdapter:
         existing = (
             prelisted_folder_id
             if prelisted
-            else self._find_agent_folder_id_locked(deadline)
+            else self._find_agent_folder_id_locked(deadline, strict_reconcile=True)
         )
+        if not prelisted and self._has_unresolved_reservation_locked(
+            kind="folder", key=AGENT_FOLDER_RESERVATION_KEY
+        ):
+            raise VaultUnavailableError("pending_mutation_unreconciled")
         if existing is not None:
             return existing
         return self._create_agent_folder_locked(
@@ -2516,6 +2914,7 @@ class BitwardenCLIAdapter:
             self._resolve_reservation_locked(
                 kind="item",
                 key=item_key,
+                request_id=request_id,
                 request_entry=self._make_ledger_entry(
                     kind="item",
                     key=item_key,
@@ -2579,9 +2978,12 @@ class BitwardenCLIAdapter:
         phase_state["phase"] = "item_created"
         self._op_cancel_event = None
         try:
-            self._resolve_reservation_locked(
+            self._confirm_reservation_locked(
                 kind="item",
                 key=item_key,
+                request_id=request_id,
+                phase="item_created",
+                target_id=created_id,
                 request_entry=self._make_ledger_entry(
                     kind="item",
                     key=item_key,
@@ -2593,6 +2995,7 @@ class BitwardenCLIAdapter:
         except VaultError:
             self._sync_ok = False
             self._sync_timed_out = False
+            self._synced_since_last_mutation = False
             self._invalidate_vault_caches_locked()
             raise
         return created_id
@@ -2748,42 +3151,64 @@ class BitwardenCLIAdapter:
         pinned_state: dict[str, Any],
         request_id: str,
     ) -> str:
-        summaries, live_names, idless_names = self._list_items_locked(deadline)
-        try:
-            live_norm_names = {existing.strip().casefold() for existing in live_names}
-        finally:
-            del live_names
-        self._reconcile_live_items_locked(live_norm_names, strict=True)
+        if item_id is not None and not _is_strict_uuid(item_id):
+            raise VaultMalformedResponseError()
+        summaries, _live_names, idless_names = self._list_items_locked(
+            deadline, strict_reconcile=True
+        )
+        del _live_names
         try:
             if item_id is None:
                 _check_no_idless_match(summaries, idless_names, name=name)
+                if any(
+                    summary.name == name and not _is_strict_uuid(summary.item_id)
+                    for summary in summaries
+                ):
+                    raise VaultMalformedResponseError()
                 target = select_named_item(
                     summaries, name=name, match_username=match_username
                 )
+                if not _is_strict_uuid(target.item_id):
+                    raise VaultMalformedResponseError()
                 pinned_id = pinned_state.get("target_id")
                 if pinned_id is None:
                     target_id = target.item_id
                     pinned_state["target_id"] = target_id
                 else:
+                    if not _is_strict_uuid(pinned_id):
+                        raise VaultMalformedResponseError()
                     if target.item_id != pinned_id:
                         raise ItemNotFoundError("item_not_found")
                     target_id = pinned_id
             else:
                 target_id = item_id
 
+            if not _is_strict_uuid(target_id):
+                raise VaultMalformedResponseError()
+
             wanted = new_name.strip().casefold()
             if any(
-                summary.item_id != target_id and summary.name.strip().casefold() == wanted
+                summary.item_id.lower() != target_id.lower()
+                and summary.name.strip().casefold() == wanted
                 for summary in summaries
             ) or any(existing.strip().casefold() == wanted for existing in idless_names):
                 raise TargetNameExistsError("target_name_exists")
-            if self._has_unresolved_reservation_locked(kind="item", key=wanted):
+            if self._has_blocking_name_reservation_locked(
+                wanted
+            ) or self._has_blocking_rename_target_locked(target_id):
                 raise VaultUnavailableError("pending_mutation_unreconciled")
         finally:
             del summaries
             del idless_names
 
         item = self._get_item_by_id_locked(target_id, deadline)
+        fetched_id = item.get("id")
+        if (
+            not _is_strict_uuid(fetched_id)
+            or fetched_id.lower() != target_id.lower()
+        ):
+            self._release_item(item)
+            raise VaultMalformedResponseError()
         if item.get("name") != name or item.get("deletedDate"):
             self._release_item(item)
             raise ItemNotFoundError(
@@ -2828,55 +3253,62 @@ class BitwardenCLIAdapter:
                 status="aborted",
             )
 
+        self._active_rename_dest_key = wanted
         try:
-            rc, edit_stdout, edit_stderr = self._run_bw_mutation_locked(
-                ["edit", "item", target_id, "--nointeraction"],
-                timeout=self._step_timeout(deadline, BW_EDIT_TIMEOUT),
-                session=self._session,
-                input_bytes=encoded,
-                on_before_spawn=_before_spawn,
-                on_never_spawned=_never_spawned,
-            )
-        except (VaultLowDiskError, RequestCancelledError):
-            raise
-        except Exception:
-            self._sync_ok = False
-            self._sync_timed_out = False
-            self._invalidate_vault_caches_locked()
-            raise
-        finally:
-            del encoded
-        if rc != 0:
-            is_locked = _is_session_invalidated_output(edit_stderr, edit_stdout)
+            try:
+                rc, edit_stdout, edit_stderr = self._run_bw_mutation_locked(
+                    ["edit", "item", target_id, "--nointeraction"],
+                    timeout=self._step_timeout(deadline, BW_EDIT_TIMEOUT),
+                    session=self._session,
+                    input_bytes=encoded,
+                    on_before_spawn=_before_spawn,
+                    on_never_spawned=_never_spawned,
+                )
+            except (VaultLowDiskError, RequestCancelledError):
+                raise
+            except Exception:
+                self._sync_ok = False
+                self._sync_timed_out = False
+                self._synced_since_last_mutation = False
+                self._invalidate_vault_caches_locked()
+                raise
+            finally:
+                del encoded
+            if rc != 0:
+                is_locked = _is_session_invalidated_output(edit_stderr, edit_stdout)
+                del edit_stdout, edit_stderr
+                self._sync_ok = False
+                self._sync_timed_out = False
+                self._synced_since_last_mutation = False
+                self._invalidate_vault_caches_locked()
+                if is_locked:
+                    raise VaultLockedError("session_invalidated")
+                self._last_health_state = "vault_unavailable"
+                raise VaultUnavailableError("edit_operation_failed")
             del edit_stdout, edit_stderr
+            pinned_state["edit_committed"] = True
+            # Clear pre-edit sync freshness, read caches, and pre-write cancellation
+            # IMMEDIATELY upon confirmed edit BEFORE any fallible ledger write.
             self._sync_ok = False
             self._sync_timed_out = False
+            self._synced_since_last_mutation = False
             self._invalidate_vault_caches_locked()
-            if is_locked:
-                raise VaultLockedError("session_invalidated")
-            self._last_health_state = "vault_unavailable"
-            raise VaultUnavailableError("edit_operation_failed")
-        del edit_stdout, edit_stderr
-        pinned_state["edit_committed"] = True
-        # Clear pre-edit sync freshness, read caches, and pre-write cancellation
-        # IMMEDIATELY upon confirmed edit BEFORE any fallible ledger write.
-        self._sync_ok = False
-        self._sync_timed_out = False
-        self._invalidate_vault_caches_locked()
-        self._invalidate_health_cache()
-        self._op_cancel_event = None
-        try:
-            self._record_request_phase_locked(
-                kind="rename",
-                key=target_id,
-                request_id=request_id,
-                phase="edit_committed",
-                status="committed",
-            )
-        except VaultError as exc:
-            exc.mutation_phase = "edit_committed_ledger_failed"  # type: ignore[attr-defined]
-            raise
-        return target_id
+            self._invalidate_health_cache()
+            self._op_cancel_event = None
+            try:
+                self._record_request_phase_locked(
+                    kind="rename",
+                    key=target_id,
+                    request_id=request_id,
+                    phase="edit_committed",
+                    status="committed",
+                )
+            except VaultError as exc:
+                exc.mutation_phase = "edit_committed_ledger_failed"  # type: ignore[attr-defined]
+                raise
+            return target_id
+        finally:
+            self._active_rename_dest_key = None
 
     def list_items(
         self,
@@ -2952,14 +3384,17 @@ class BitwardenCLIAdapter:
                 and isinstance(entry.get("name"), str)
             ):
                 names[entry["id"]] = entry["name"]
-        if kind == "folders" and self._sync_ok:
+        if kind == "folders" and self._sync_ok and self._synced_since_last_mutation:
             agent_matches = [
                 fid
                 for fid, fname in names.items()
                 if fname == "agent-created" and fid.strip()
             ]
             if len(agent_matches) == 1:
-                self._reconcile_live_folder_locked(strict=False)
+                self._reconcile_live_folder_locked(
+                    observed_folder_id=agent_matches[0],
+                    strict=False,
+                )
         return names
 
     def start_background_sync(self) -> None:
@@ -3602,19 +4037,29 @@ class FakeVaultAdapter:
         match_username: str | None,
         item_id: str | None,
     ) -> dict[str, str]:
+        if item_id is not None and not _is_strict_uuid(item_id):
+            raise VaultMalformedResponseError()
         summaries = summarize_live_items(self._cached_items)
         idless_names = idless_live_names(self._cached_items)
         if item_id is None:
             _check_no_idless_match(summaries, idless_names, name=name)
+            if any(
+                summary.name == name and not _is_strict_uuid(summary.item_id)
+                for summary in summaries
+            ):
+                raise VaultMalformedResponseError()
             target = select_named_item(
                 summaries, name=name, match_username=match_username
             )
+            if not _is_strict_uuid(target.item_id):
+                raise VaultMalformedResponseError()
             target_id = target.item_id
         else:
             target_id = item_id
         wanted = new_name.strip().casefold()
         if any(
-            summary.item_id != target_id and summary.name.strip().casefold() == wanted
+            summary.item_id.lower() != target_id.lower()
+            and summary.name.strip().casefold() == wanted
             for summary in summaries
         ) or any(existing.strip().casefold() == wanted for existing in idless_names):
             raise TargetNameExistsError("target_name_exists")
@@ -3623,6 +4068,9 @@ class FakeVaultAdapter:
         )
         if target_item is None:
             raise ItemNotFoundError("item_not_found")
+        fetched_id = target_item.get("id")
+        if not _is_strict_uuid(fetched_id) or fetched_id.lower() != target_id.lower():
+            raise VaultMalformedResponseError()
         if target_item.get("name") != name or target_item.get("deletedDate"):
             raise ItemNotFoundError(
                 "item_name_mismatch" if item_id is not None else "item_not_found"

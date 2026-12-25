@@ -25,6 +25,8 @@ KEY_SECRET_BYTES = 32  # 256-bit cryptographically random secret
 class AtomicWritePostReplaceError(OSError):
     """The destination was replaced, but the directory sync failed afterward."""
 
+    post_replace: bool = True
+
 
 def apply_private_umask() -> None:
     """Enforce umask 077 so newly created files/dirs are owner-only."""
