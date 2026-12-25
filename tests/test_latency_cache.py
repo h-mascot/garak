@@ -138,7 +138,7 @@ def test_enabled_rename_and_trash_never_return_stale_identity(short_home: Path):
     assert _calls(calls) == ["get", "sync", "list"]
     assert _get(adapter, "fixture/renamed") == value
     _calls(calls)
-    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/renamed", "deletedDate": "fixture-deleted", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/renamed", "deletedDate": "2026-01-01T00:00:00.000Z", "login": {"password": value}}])
     with pytest.raises(ItemNotFoundError):
         _get(adapter, "fixture/renamed")
 

@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -112,7 +113,13 @@ _STRICT_UUID_RE = re.compile(
 )
 _ISO_DELETED_DATE_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}"
-    r"(?:[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})?)?\Z"
+    r"(?:[Tt](?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})(?:\.\d{1,9})?"
+    r"(?:[Zz]|[+-](?P<tz_hour>\d{2}):(?P<tz_minute>\d{2}))?)?\Z"
+)
+_JSON_WHITESPACE = " \t\r\n"
+_FORBIDDEN_LINE_CHAR_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
 )
 
 
@@ -125,12 +132,28 @@ def _classify_deleted_date(value: Any) -> Literal["live", "trashed", "malformed"
 
     Only ``None`` (live) or a valid ISO-8601 date/timestamp string (trashed)
     is accepted.  Any other value (e.g. ``"false"``, ``False``, empty string,
-    non-string, unparseable string, or invalid calendar date) is ``"malformed"``.
+    non-string, unparseable string, out-of-range time/timezone offset, or
+    invalid calendar date) is ``"malformed"``.
     """
     if value is None:
         return "live"
-    if not isinstance(value, str) or _ISO_DELETED_DATE_RE.fullmatch(value) is None:
+    if not isinstance(value, str):
         return "malformed"
+    match = _ISO_DELETED_DATE_RE.fullmatch(value)
+    if match is None:
+        return "malformed"
+    hour_s = match.group("hour")
+    if hour_s is not None:
+        if (
+            int(hour_s) > 23
+            or int(match.group("minute")) > 59
+            or int(match.group("second")) > 59
+        ):
+            return "malformed"
+    tz_hour_s = match.group("tz_hour")
+    if tz_hour_s is not None:
+        if int(tz_hour_s) > 23 or int(match.group("tz_minute")) > 59:
+            return "malformed"
     normalized = value
     if normalized.endswith(("Z", "z")):
         normalized = normalized[:-1] + "+00:00"
@@ -475,30 +498,52 @@ def parse_env_notes(notes: str, field: str) -> str | None:
     return None
 
 
+def _iter_lf_lines(text: str) -> list[str]:
+    """Split text strictly on LF (`\\n`), preserving offsets without splitting on control bytes."""
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def _starts_with_json_value_token(stripped: str) -> bool:
+    if not stripped:
+        return False
+    ch = stripped[0]
+    if ch in ("{", "[", '"', "-") or ("0" <= ch <= "9"):
+        return True
+    return stripped.startswith(("true", "false", "null", "NaN", "Infinity"))
+
+
 def parse_bw_json(
     raw: bytes, *, expected_start: str, decode_errors: str = "replace"
 ) -> Any:
     """Parse one unambiguous JSON value from bw CLI stdout.
 
-    Skips leading warning lines (including warnings containing braces/brackets),
-    accepts trailing non-JSON text lines after the decoded JSON value, rejects
-    duplicate object keys, non-finite JSON constants, and ambiguous
-    multi-document JSON streams, and bounds decode attempts to prevent
-    quadratic rescanning on non-JSON payloads.
+    Skips explicitly non-JSON leading/trailing CLI warning lines, rejects
+    non-RFC-8259 whitespace or control bytes (such as ``0x1e`` or ``0x0b``),
+    duplicate object keys, non-finite JSON constants or float overflows, and
+    any extra leading/trailing JSON document (including JSON scalars such as
+    ``null``, booleans, numbers, or strings), and bounds decode attempts to
+    prevent quadratic rescanning on non-JSON payloads.
     """
     text = raw.decode("utf-8", errors=decode_errors)
     decoder = json.JSONDecoder(
         object_pairs_hook=_no_duplicate_json_keys,
         parse_constant=_reject_nonfinite_json_constant,
+        parse_float=_parse_finite_json_float,
     )
     offset = 0
     attempts = 0
     found = False
     found_value: Any = None
     found_end = 0
-    for line in text.splitlines(keepends=True):
-        stripped = line.lstrip()
-        if stripped and stripped[0] in ("{", "["):
+    for line in _iter_lf_lines(text):
+        stripped = line.lstrip(_JSON_WHITESPACE)
+        if _starts_with_json_value_token(stripped):
             attempts += 1
             if attempts > MAX_JSON_DECODE_ATTEMPTS:
                 break
@@ -506,7 +551,8 @@ def parse_bw_json(
             try:
                 candidate, candidate_end = decoder.raw_decode(text, offset + lead)
             except json.JSONDecodeError:
-                pass
+                if _FORBIDDEN_LINE_CHAR_RE.search(line) is not None:
+                    raise ValueError("bw_json_invalid_whitespace_or_control") from None
             else:
                 if stripped.startswith(expected_start):
                     found_value = candidate
@@ -514,34 +560,34 @@ def parse_bw_json(
                     found = True
                     break
                 raise ValueError("bw_json_ambiguous_multi_document")
+        elif _FORBIDDEN_LINE_CHAR_RE.search(line) is not None:
+            raise ValueError("bw_json_invalid_whitespace_or_control")
         offset += len(line)
 
     if not found:
         raise ValueError("bw_json_not_found")
 
     rest = text[found_end:]
-    if rest.strip():
+    if rest.strip(_JSON_WHITESPACE):
         first_nl = rest.find("\n")
-        same_line_tail = (rest if first_nl == -1 else rest[:first_nl]).strip()
+        same_line_tail = (rest if first_nl == -1 else rest[:first_nl]).strip(
+            _JSON_WHITESPACE
+        )
         if same_line_tail:
             raise ValueError("bw_json_ambiguous_multi_document")
         tail = rest[first_nl + 1 :]
-        tail_offset = 0
-        tail_attempts = 0
-        for tail_line in tail.splitlines(keepends=True):
-            tail_stripped = tail_line.lstrip()
-            if tail_stripped and tail_stripped[0] in ("{", "["):
-                tail_attempts += 1
-                if tail_attempts > MAX_JSON_DECODE_ATTEMPTS:
-                    raise ValueError("bw_json_ambiguous_multi_document")
-                tail_lead = len(tail_line) - len(tail_stripped)
-                try:
-                    decoder.raw_decode(tail, tail_offset + tail_lead)
-                except json.JSONDecodeError:
-                    pass
-                else:
-                    raise ValueError("bw_json_ambiguous_multi_document")
-            tail_offset += len(tail_line)
+        for tail_line in _iter_lf_lines(tail):
+            if _FORBIDDEN_LINE_CHAR_RE.search(tail_line) is not None:
+                raise ValueError("bw_json_invalid_whitespace_or_control")
+            tail_stripped = tail_line.lstrip(_JSON_WHITESPACE)
+            if not tail_stripped:
+                continue
+            if _starts_with_json_value_token(tail_stripped) or tail_stripped[0] in (
+                "}",
+                "]",
+                ",",
+            ):
+                raise ValueError("bw_json_ambiguous_multi_document")
 
     return found_value
 
@@ -559,20 +605,30 @@ def _reject_nonfinite_json_constant(_token: str) -> Any:
     raise ValueError("non_finite_json_constant")
 
 
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non_finite_json_float")
+    return value
+
+
 def _parse_strict_json_object(raw: bytes) -> dict[str, Any]:
     """Decode raw bytes as strict UTF-8 and parse ONE unambiguous JSON object.
 
     Rejects invalid UTF-8 bytes, leading warnings, trailing garbage,
-    multi-object streams, non-object JSON values, non-finite constants, and
-    duplicate keys at any nesting depth.
+    non-RFC-8259 whitespace or control bytes (such as ``0x1e`` or ``0x0b``),
+    multi-object streams, non-object JSON values, non-finite constants or
+    overflow floats, and duplicate keys at any nesting depth.
     """
-    text = raw.decode("utf-8", errors="strict").strip()
-    if not text.startswith("{") or not text.endswith("}"):
+    text = raw.decode("utf-8", errors="strict")
+    trimmed = text.strip(_JSON_WHITESPACE)
+    if not trimmed.startswith("{") or not trimmed.endswith("}"):
         raise ValueError("bw_not_single_json_object")
     doc = json.loads(
         text,
         object_pairs_hook=_no_duplicate_json_keys,
         parse_constant=_reject_nonfinite_json_constant,
+        parse_float=_parse_finite_json_float,
     )
     if not isinstance(doc, dict):
         raise ValueError("bw_not_json_object")
@@ -743,7 +799,12 @@ def _normalize_url(url: str | None) -> str:
 def _encode_bw_payload(value: dict[str, Any]) -> bytes:
     """Base64-encode UTF-8 JSON for Bitwarden CLI stdin (matching ``bw encode``)."""
     return base64.b64encode(
-        json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        json.dumps(
+            value,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
     )
 
 
@@ -1053,6 +1114,7 @@ class BitwardenCLIAdapter:
                 raw.decode("utf-8", errors="strict"),
                 object_pairs_hook=_no_duplicate_json_keys,
                 parse_constant=_reject_nonfinite_json_constant,
+                parse_float=_parse_finite_json_float,
             )
             if not isinstance(doc, dict) or set(doc.keys()) != {
                 "reservations",
@@ -1088,6 +1150,7 @@ class BitwardenCLIAdapter:
                 {"reservations": reservations, "requests": bounded_requests},
                 separators=(",", ":"),
                 ensure_ascii=False,
+                allow_nan=False,
             ).encode("utf-8")
             + b"\n"
         )
@@ -2171,6 +2234,7 @@ class BitwardenCLIAdapter:
     def _get_item_by_id_locked(self, item_id: str, deadline: float) -> dict[str, Any]:
         """Fetch one full item by id; the caller drops it as soon as possible."""
         if not _is_strict_uuid(item_id):
+            self._invalidate_vault_caches_locked()
             raise VaultMalformedResponseError()
         rc, item_stdout, item_stderr = self._run_bw(
             ["get", "item", item_id, "--nointeraction"],
@@ -2185,21 +2249,30 @@ class BitwardenCLIAdapter:
             raise VaultUnavailableError("get_item_failed")
         if getattr(self, "_strict_get_item", False):
             try:
-                return _parse_strict_json_object(item_stdout)
+                item = _parse_strict_json_object(item_stdout)
             except Exception:
+                self._invalidate_vault_caches_locked()
                 raise VaultMalformedResponseError() from None
             finally:
                 del item_stdout
-        try:
-            item = parse_bw_json(
-                item_stdout, expected_start="{", decode_errors="strict"
-            )
-        except Exception as exc:
-            raise VaultUnavailableError("get_item_invalid_json") from exc
-        finally:
-            del item_stdout
-        if not isinstance(item, dict):
-            raise VaultUnavailableError("get_item_invalid_json")
+        else:
+            try:
+                item = parse_bw_json(
+                    item_stdout, expected_start="{", decode_errors="strict"
+                )
+            except Exception as exc:
+                self._invalidate_vault_caches_locked()
+                raise VaultUnavailableError("get_item_invalid_json") from exc
+            finally:
+                del item_stdout
+            if not isinstance(item, dict):
+                self._invalidate_vault_caches_locked()
+                raise VaultUnavailableError("get_item_invalid_json")
+        returned_id = item.get("id")
+        if not _is_strict_uuid(returned_id) or returned_id.lower() != item_id.lower():
+            self._release_item(item)
+            self._invalidate_vault_caches_locked()
+            raise VaultMalformedResponseError()
         return item
 
     @staticmethod
@@ -2245,10 +2318,12 @@ class BitwardenCLIAdapter:
             ids = self._index.get(name, [])
             if len(ids) != 1 or not ids[0]:
                 raise _StaleIndex()
-            if not _is_strict_uuid(ids[0]):
+            cached_id = ids[0]
+            if not _is_strict_uuid(cached_id):
+                self._invalidate_vault_caches_locked()
                 raise VaultMalformedResponseError()
             rc, item_stdout, item_stderr = self._run_bw(
-                ["get", "item", ids[0], "--nointeraction"],
+                ["get", "item", cached_id, "--nointeraction"],
                 timeout=self._step_timeout(deadline, BW_GET_TIMEOUT),
                 session=self._session,
             )
@@ -2261,14 +2336,27 @@ class BitwardenCLIAdapter:
                     item_stdout, expected_start="{", decode_errors="strict"
                 )
             except Exception as exc:
+                self._invalidate_vault_caches_locked()
                 raise VaultUnavailableError("get_item_invalid_json") from exc
             finally:
                 del item_stdout
+            if not isinstance(item, dict):
+                self._invalidate_vault_caches_locked()
+                raise VaultMalformedResponseError()
+            returned_id = item.get("id")
             if (
-                not isinstance(item, dict)
-                or item.get("name") != name
-                or _classify_deleted_date(item.get("deletedDate")) != "live"
+                not _is_strict_uuid(returned_id)
+                or returned_id.lower() != cached_id.lower()
             ):
+                self._release_item(item)
+                self._invalidate_vault_caches_locked()
+                raise VaultMalformedResponseError()
+            del_state = _classify_deleted_date(item.get("deletedDate"))
+            if del_state == "malformed":
+                self._release_item(item)
+                self._invalidate_vault_caches_locked()
+                raise VaultMalformedResponseError()
+            if item.get("name") != name or del_state != "live":
                 self._release_item(item)
                 raise _StaleIndex()
             try:
@@ -3069,8 +3157,12 @@ class BitwardenCLIAdapter:
         phase_state: dict[str, Any],
     ) -> str:
         payload = dict(item, folderId=folder_id)
-        encoded = _encode_bw_payload(payload)
-        del payload
+        try:
+            encoded = _encode_bw_payload(payload)
+        except (UnicodeError, ValueError, TypeError):
+            raise VaultMalformedResponseError() from None
+        finally:
+            del payload
         # Always drop the name->UUID index across and after bw create item so no
         # caller can resolve through an unverified in-place entry.
         self._invalidate_vault_caches_locked()
@@ -3431,7 +3523,7 @@ class BitwardenCLIAdapter:
         item["name"] = new_name  # the only field this operation ever changes
         try:
             encoded = _encode_bw_payload(item)
-        except UnicodeError:
+        except (UnicodeError, ValueError, TypeError):
             raise VaultMalformedResponseError() from None
         finally:
             self._release_item(item)
