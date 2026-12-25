@@ -85,9 +85,9 @@ elif cmd == "unlock":
 elif cmd == "sync":
     print("Syncing complete.")
 elif cmd == "list":
-    print(json.dumps([{{"id": "fixture-id", "name": "fixture/smoke"}}]))
+    print(json.dumps([{{"id": "11111111-1111-4111-8111-000000000001", "name": "fixture/smoke"}}]))
 elif cmd == "get":
-    print(json.dumps({{"id": "fixture-id", "type": 1, "name": "fixture/smoke", "login": {{"password": {secret_value!r}}}}}))
+    print(json.dumps({{"id": "11111111-1111-4111-8111-000000000001", "type": 1, "name": "fixture/smoke", "login": {{"password": {secret_value!r}}}}}))
 elif cmd == "lock":
     print("fixture vault locked")
 """,
@@ -144,10 +144,10 @@ def test_deadline_based_per_step_bw_timeouts_and_120s_client_default(
             return 0, b"Syncing complete.\n", b""
         if command == "list":
             clock.advance(30.0)
-            return 0, json.dumps([{"id": "fixture-id", "name": "fixture/smoke"}]).encode(), b""
+            return 0, json.dumps([{"id": "11111111-1111-4111-8111-000000000001", "name": "fixture/smoke"}]).encode(), b""
         if command == "get":
             clock.advance(5.0)
-            return 0, json.dumps({"id": "fixture-id", "type": 1, "name": "fixture/smoke", "login": {"password": secret_value}}).encode(), b""
+            return 0, json.dumps({"id": "11111111-1111-4111-8111-000000000001", "type": 1, "name": "fixture/smoke", "login": {"password": secret_value}}).encode(), b""
         raise AssertionError(f"unexpected command {args}")
 
     monkeypatch.setattr(adapter, "_run_bw", fake_run_bw)
@@ -216,10 +216,10 @@ elif cmd == "sync":
     print("Syncing complete.")
 elif cmd == "list":
     print("fixture warning [list]")
-    print(json.dumps([{{"id": "fixture-id", "name": "fixture/smoke"}}]))
+    print(json.dumps([{{"id": "11111111-1111-4111-8111-000000000001", "name": "fixture/smoke"}}]))
 elif cmd == "get":
     print("fixture warning {{get}}")
-    print(json.dumps({{"id": "fixture-id", "type": 1, "name": "fixture/smoke", "login": {{"password": {secret_value!r}}}}}))
+    print(json.dumps({{"id": "11111111-1111-4111-8111-000000000001", "type": 1, "name": "fixture/smoke", "login": {{"password": {secret_value!r}}}}}))
 """,
         encoding="utf-8",
     )

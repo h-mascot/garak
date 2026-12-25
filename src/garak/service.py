@@ -7,7 +7,6 @@ import hashlib
 import os
 import re
 import secrets
-import shutil
 import threading
 import time
 from contextlib import contextmanager
@@ -19,6 +18,7 @@ from typing import Any, Callable
 from garak import __version__
 from garak.alerts import AlertManager
 from garak.audit import AuditWriter
+from garak.bw_profile import free_disk_bytes
 from garak.clock import Clock, SystemClock
 from garak.config import GarakConfig
 from garak.errors import (
@@ -26,6 +26,7 @@ from garak.errors import (
     AuditUnavailableError,
     ItemNotFoundError,
     KeyNotFoundError,
+    RequestCancelledError,
     StateUnavailableError,
     TargetNameExistsError,
     UnsupportedValueError,
@@ -49,6 +50,7 @@ from garak.vault import (
     FieldSelector,
     VaultAdapter,
     VaultCatalog,
+    _is_strict_uuid,
     item_has_tag,
     item_is_readable,
 )
@@ -233,6 +235,10 @@ def _validate_optional_text(
     trimmed = value.strip()
     if not trimmed:
         raise ValueError(f"invalid_{label}")
+    try:
+        trimmed.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"invalid_{label}") from exc
     if len(trimmed) > max_chars:
         raise ValueError(f"{label}_too_long")
     return trimmed
@@ -372,6 +378,8 @@ def parse_and_validate_rename_body(
     new_name = _validate_item_name(
         payload["new_name"], max_item_name_bytes=max_item_name_bytes
     )
+    if not new_name.strip():
+        raise ValueError("invalid_new_name")
     match_username, item_id = _validate_item_selector(
         payload, max_match_username_chars=max_match_username_chars
     )
@@ -487,6 +495,12 @@ class GarakService:
         set_registration_checker = getattr(self.alerts, "set_registration_checker", None)
         if callable(set_registration_checker):
             set_registration_checker(self.keystore.resolve_alert_identity)
+        # Profile protection (disk floor, last-known-good backup, restore) runs
+        # inside the vault adapter under its own locks; its events are audited
+        # here as value-free ``bw_profile`` rows.
+        set_audit_sink = getattr(vault, "set_audit_sink", None)
+        if callable(set_audit_sink):
+            set_audit_sink(self._audit_bw_profile)
         self.clock = clock or SystemClock()
         self.rate_limiter = rate_limiter or SlidingWindowRateLimiter(
             max_requests=config.rate_limit_max_requests,
@@ -668,13 +682,23 @@ class GarakService:
         self.audit.close()
         self.keystore.close()
 
-    def _acquire_lock_until(self, lock: threading.Lock, deadline: float) -> None:
+    def _acquire_lock_until(
+        self,
+        lock: threading.Lock,
+        deadline: float,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         """Acquire a request-path lock without extending its deadline."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("cancelled_before_write")
         remaining = deadline - self.clock.monotonic()
         if remaining <= 0:
             raise VaultUnavailableError("read_timeout")
         wall_deadline = time.monotonic() + remaining
         while not lock.acquire(blocking=False):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RequestCancelledError("cancelled_before_write")
             if self.clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
                 raise VaultUnavailableError("read_timeout")
             time.sleep(
@@ -684,13 +708,22 @@ class GarakService:
                     max(0.0, deadline - self.clock.monotonic()),
                 )
             )
+        if cancel_event is not None and cancel_event.is_set():
+            lock.release()
+            raise RequestCancelledError("cancelled_before_write")
         if self.clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
             lock.release()
             raise VaultUnavailableError("read_timeout")
 
     @contextmanager
-    def _lock_until(self, lock: threading.Lock, deadline: float):
-        self._acquire_lock_until(lock, deadline)
+    def _lock_until(
+        self,
+        lock: threading.Lock,
+        deadline: float,
+        *,
+        cancel_event: threading.Event | None = None,
+    ):
+        self._acquire_lock_until(lock, deadline, cancel_event=cancel_event)
         try:
             yield
         finally:
@@ -1126,6 +1159,29 @@ class GarakService:
         except AuditUnavailableError:
             return False
 
+    def _audit_bw_profile(self, event: dict[str, Any]) -> None:
+        """Project one profile-protection event into a ``bw_profile`` audit row.
+
+        The adapter supplies ``result`` and ``reason`` plus byte counts and
+        reason codes only; nothing derived from file contents ever reaches the
+        audit log through this path.
+        """
+        extra = dict(event)
+        result = extra.pop("result", "ok")
+        reason = extra.pop("reason", "unknown")
+        if result not in ("ok", "error"):
+            result = "error"
+        self._safe_audit(
+            self._base_audit(
+                request_id=None,
+                operation="bw_profile",
+                result=result,
+                reason=reason,
+                http_status=None,
+                extra=extra,
+            )
+        )
+
     def _write_lifecycle_event(
         self,
         *,
@@ -1423,25 +1479,54 @@ class GarakService:
 
     def handle_create(self, *, peer_ip: str, auth_header: str | None, content_type: str | None, raw_body: bytes, cancel_event: threading.Event | None = None) -> HttpResponse:
         request_id = _new_request_id()
+        arrival = self.clock.monotonic()
+        deadline = arrival + self.config.read_timeout_seconds
         rec = None
         role = None
         name = None
         item_type = None
-        def finish(status: int, reason: str) -> HttpResponse:
-            outcome = "created" if status == 201 else "denied" if status < 500 else "error"
+        def finish(
+            status: int,
+            reason: str,
+            *,
+            public_code: str | None = None,
+            extra_fields: dict[str, Any] | None = None,
+        ) -> HttpResponse:
+            outcome = (
+                "created"
+                if status == 201
+                else "denied"
+                if status < 500 and status != 499
+                else "error"
+            )
+            extra: dict[str, Any] = {
+                "item_type": item_type,
+                "outcome": outcome,
+                "role": role,
+            }
+            if extra_fields:
+                extra.update(extra_fields)
             record = self._base_audit(request_id=request_id, operation="secret_create", result=outcome,
                 reason=reason, http_status=status, peer_ip=peer_ip,
                 agent_id=rec.agent_id if rec else None, agent_name=rec.agent_name if rec else None,
-                key_id=rec.key_id if rec else None, item_name=name, extra={"item_type": item_type, "outcome": outcome, "role": role})
+                key_id=rec.key_id if rec else None, item_name=name, extra=extra)
             audited = self._safe_audit(record)
             self._safe_alert(self.alerts.record_write, peer_ip=peer_ip, request_id=request_id,
                 agent_id=rec.agent_id if rec else None, key_id=rec.key_id if rec else None, outcome=outcome)
             if not audited:
-                status, reason = 503, "unavailable"
+                metric_reason = (
+                    "audit_unavailable_after_commit"
+                    if status == 201
+                    else "audit_unavailable"
+                )
+                status, reason, public_code = 503, metric_reason, "unavailable"
             self._record_metric(status, reason)
             if status == 201:
                 return HttpResponse(status=201, body={"request_id": request_id}, headers={"Cache-Control": "no-store"})
-            return self._error_response(status, reason, request_id)
+            if status in (499, 503):
+                status = 503
+                public_code = "unavailable"
+            return self._error_response(status, public_code or reason, request_id)
         if peer_ip not in self.config.allowed_peers:
             return finish(403, "source_denied")
         if not self.keystore.is_healthy:
@@ -1454,8 +1539,12 @@ class GarakService:
         if auth.status != "valid" or auth.record is None:
             return finish(401, "unauthorized")
         rec = auth.record
-        role = self.keystore.get_agent_role(rec.agent_id)
-        if not self.keystore.authorize_action(rec, "secret_create"):
+        try:
+            role = self.keystore.get_agent_role(rec.agent_id)
+            authorized = self.keystore.authorize_action(rec, "secret_create")
+        except StateUnavailableError:
+            return finish(503, "unavailable")
+        if not authorized:
             return finish(403, "forbidden")
         try:
             if not content_type or content_type.split(";", 1)[0].strip().lower() != "application/json" or not raw_body or len(raw_body) > self.config.max_body_bytes:
@@ -1463,9 +1552,13 @@ class GarakService:
             data = json.loads(raw_body.decode("utf-8"), object_pairs_hook=_no_duplicate_keys_hook, parse_constant=_reject_json_constant)
             if not isinstance(data, dict) or set(data) - {"name", "type", "username", "password", "uri", "notes"}:
                 raise ValueError()
+            for field_val in data.values():
+                if not isinstance(field_val, str):
+                    raise ValueError()
+                field_val.encode("utf-8")
             candidate = data.get("name")
             kind = data.get("type")
-            if not isinstance(candidate, str) or not candidate.strip() or _has_control_chars(candidate) or len(candidate.encode()) > self.config.max_item_name_bytes:
+            if not isinstance(candidate, str) or not candidate.strip() or _has_control_chars(candidate) or len(candidate.encode("utf-8")) > self.config.max_item_name_bytes:
                 raise ValueError()
             if kind == "login":
                 if set(data) - {"name", "type", "username", "password", "uri"} or not isinstance(data.get("password"), str) or not data["password"] or any(not isinstance(data[k], str) for k in ("username", "uri") if k in data):
@@ -1482,8 +1575,12 @@ class GarakService:
             name, item_type = candidate, kind
         except (ValueError, UnicodeError, TypeError):
             return finish(400, "bad_request")
+        if not self._accepting:
+            return finish(503, "shutting_down")
+        if cancel_event is not None and cancel_event.is_set():
+            return finish(499, "cancelled_before_write")
         if not self.audit.probe_and_recover():
-            return finish(503, "unavailable")
+            return finish(503, "audit_unavailable")
         try:
             self.audit.write(self._base_audit(
                 request_id=request_id, operation="secret_create", result="pending",
@@ -1492,19 +1589,80 @@ class GarakService:
                 item_name=name, extra={"item_type": item_type, "outcome": "pending", "role": role},
             ))
         except AuditUnavailableError:
-            return finish(503, "unavailable")
+            return finish(503, "audit_unavailable")
         try:
-            with self._release_lock:
+            self._acquire_lock_until(
+                self._release_lock, deadline, cancel_event=cancel_event
+            )
+        except RequestCancelledError:
+            return finish(499, "cancelled_before_write")
+        except VaultUnavailableError:
+            return finish(503, "read_timeout")
+        try:
+            with self._held_lock(self._release_lock):
                 current = self.keystore.get_key(rec.key_id)
                 role = self.keystore.get_agent_role(rec.agent_id)
                 if current is None or current.is_revoked or not self.keystore.authorize_action(current, "secret_create"):
                     return finish(403, "forbidden")
-                with self._worker_lock:
-                    self.vault.create_item(item, timeout_seconds=self.config.read_timeout_seconds)
+                if cancel_event is not None and cancel_event.is_set():
+                    return finish(499, "cancelled_before_write")
+                with self._lock_until(
+                    self._worker_lock, deadline, cancel_event=cancel_event
+                ):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return finish(499, "cancelled_before_write")
+                    remaining = deadline - self.clock.monotonic()
+                    if remaining <= 0:
+                        raise VaultUnavailableError("read_timeout")
+                    vault_clock = getattr(self.vault, "_clock", None)
+                    vault_deadline = (
+                        deadline
+                        if vault_clock is None or vault_clock is self.clock
+                        else None
+                    )
+                    create_kw: dict[str, Any] = {
+                        "timeout_seconds": remaining,
+                        "deadline": vault_deadline,
+                        "cancel_event": cancel_event,
+                    }
+                    if getattr(self.vault, "_accepts_request_id", False):
+                        create_kw["request_id"] = request_id
+                    self.vault.create_item(item, **create_kw)
+        except RequestCancelledError as exc:
+            cancel_reason = (
+                exc.reason
+                if exc.reason
+                in ("cancelled_before_write", "cancelled_after_folder_create")
+                else "cancelled_before_write"
+            )
+            extra_cancel = (
+                {"mutation_phase": cancel_reason}
+                if cancel_reason == "cancelled_after_folder_create"
+                else None
+            )
+            return finish(499, cancel_reason, extra_fields=extra_cancel)
         except FileExistsError:
             return finish(409, "conflict")
-        except (VaultError, StateUnavailableError):
-            return finish(503, "unavailable")
+        except VaultError as exc:
+            preserved_reasons = (
+                "read_timeout",
+                "bw_timeout",
+                "profile_guard_failed",
+                "create_malformed_response",
+                "pending_mutation_unreconciled",
+                "pending_mutation_ledger_failed",
+                "pending_mutation_ledger_full",
+            )
+            reason = exc.reason if exc.reason in preserved_reasons else exc.health_state
+            extra_err: dict[str, Any] = {}
+            if exc.reason != reason:
+                extra_err["vault_reason"] = exc.reason
+            mutation_phase = getattr(exc, "mutation_phase", None)
+            if isinstance(mutation_phase, str) and mutation_phase:
+                extra_err["mutation_phase"] = mutation_phase
+            return finish(503, reason, extra_fields=extra_err or None)
+        except StateUnavailableError:
+            return finish(503, "state_unavailable")
         return finish(201, "created")
 
     def handle_fetch(
@@ -2279,12 +2437,13 @@ class GarakService:
             public_code: str | None = None,
             candidates: list[dict[str, Any]] | None = None,
             retry_after: int | None = None,
+            extra_fields: dict[str, Any] | None = None,
         ) -> HttpResponse:
             if status == 200:
                 result, outcome = "ok", "renamed"
             elif status == 404:
                 result, outcome = "not_found", "denied"
-            elif status < 500:
+            elif status < 500 and status != 499:
                 result, outcome = "denied", "denied"
             else:
                 result, outcome = "error", "error"
@@ -2296,6 +2455,8 @@ class GarakService:
                 # Structured 409: id/username/type only, capped at 25.  Audit
                 # records the count, never a username.
                 body, extra["candidate_count"] = ambiguous_item_body(request_id, candidates)
+            if extra_fields:
+                extra.update(extra_fields)
             audited = self._safe_audit(
                 self._base_audit(
                     request_id=request_id,
@@ -2322,13 +2483,20 @@ class GarakService:
                 outcome=outcome,
             )
             if not audited:
-                status, reason, body = 503, "unavailable", None
+                metric_reason = (
+                    "audit_unavailable_after_commit"
+                    if status == 200
+                    else "audit_unavailable"
+                )
+                status, reason, body = 503, metric_reason, None
             self._record_metric(status, reason)
             if status == 409 and body is not None:
                 return HttpResponse(
                     status=409, body=body, headers={"Cache-Control": "no-store"}
                 )
             if status == 200:
+                if not _is_strict_uuid(renamed_item_id):
+                    return self._error_response(503, "unavailable", request_id)
                 return HttpResponse(
                     status=200,
                     body={
@@ -2358,9 +2526,10 @@ class GarakService:
         # RBAC precedes input parsing, like the create endpoint.
         try:
             role = self.keystore.get_agent_role(rec.agent_id)
+            authorized = self.keystore.authorize_action(rec, "secret_rename")
         except StateUnavailableError:
             return finish(503, "state_unavailable")
-        if not self.keystore.authorize_action(rec, "secret_rename"):
+        if not authorized:
             self._record_verified_denial(rec, peer_ip=peer_ip, request_id=request_id)
             return finish(403, "role_denied")
 
@@ -2389,6 +2558,8 @@ class GarakService:
             return finish(429, "rate_limited", retry_after=retry_after)
         if not self._accepting:
             return finish(503, "shutting_down")
+        if cancel_event is not None and cancel_event.is_set():
+            return finish(499, "cancelled_before_write")
         if not self.audit.is_healthy and not self.audit.probe_and_recover():
             return finish(503, "audit_unavailable")
 
@@ -2418,7 +2589,11 @@ class GarakService:
             return finish(503, "unavailable")
 
         try:
-            self._acquire_lock_until(self._release_lock, deadline)
+            self._acquire_lock_until(
+                self._release_lock, deadline, cancel_event=cancel_event
+            )
+        except RequestCancelledError:
+            return finish(499, "cancelled_before_write")
         except VaultUnavailableError:
             return finish(503, "read_timeout")
         with self._held_lock(self._release_lock):
@@ -2427,12 +2602,17 @@ class GarakService:
             try:
                 current = self.keystore.get_key(rec.key_id)
                 role = self.keystore.get_agent_role(rec.agent_id)
+                authorized = (
+                    current is not None
+                    and not current.is_revoked
+                    and self.keystore.authorize_action(current, "secret_rename")
+                )
             except StateUnavailableError:
                 return finish(503, "state_unavailable")
             if current is None or current.is_revoked:
                 self._record_verified_denial(rec, peer_ip=peer_ip, request_id=request_id)
                 return finish(401, "key_revoked", public_code="unauthorized")
-            if not self.keystore.authorize_action(current, "secret_rename"):
+            if not authorized:
                 self._record_verified_denial(rec, peer_ip=peer_ip, request_id=request_id)
                 return finish(403, "role_denied")
             if not (
@@ -2444,23 +2624,79 @@ class GarakService:
             if cancel_event is not None and cancel_event.is_set():
                 return finish(499, "cancelled_before_write")
             try:
-                with self._lock_until(self._worker_lock, deadline):
-                    result = self.vault.rename_item(
-                        name=name,
-                        new_name=new_name,
-                        match_username=request.match_username,
-                        item_id=request.item_id,
-                        timeout_seconds=self.config.read_timeout_seconds,
+                with self._lock_until(
+                    self._worker_lock, deadline, cancel_event=cancel_event
+                ):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return finish(499, "cancelled_before_write")
+                    remaining = deadline - self.clock.monotonic()
+                    if remaining <= 0:
+                        return finish(503, "read_timeout")
+                    vault_clock = getattr(self.vault, "_clock", None)
+                    vault_deadline = (
+                        deadline
+                        if vault_clock is None or vault_clock is self.clock
+                        else None
                     )
+                    rename_kw: dict[str, Any] = {
+                        "name": name,
+                        "new_name": new_name,
+                        "match_username": request.match_username,
+                        "item_id": request.item_id,
+                        "timeout_seconds": remaining,
+                        "deadline": vault_deadline,
+                        "cancel_event": cancel_event,
+                    }
+                    if getattr(self.vault, "_accepts_request_id", False):
+                        rename_kw["request_id"] = request_id
+                    result = self.vault.rename_item(**rename_kw)
+            except RequestCancelledError:
+                return finish(499, "cancelled_before_write")
             except ItemNotFoundError as exc:
                 return finish(404, exc.reason, public_code="not_found")
             except AmbiguousMatchError as exc:
+                if exc.reason == "ambiguous_item" and any(
+                    not isinstance(cand, dict) or not _is_strict_uuid(cand.get("item_id"))
+                    for cand in (exc.candidates or [])
+                ):
+                    return finish(503, "vault_unavailable")
                 return finish(409, exc.reason, candidates=exc.candidates)
             except (TargetNameExistsError, FileExistsError):
                 return finish(409, "target_name_exists")
             except VaultError as exc:
-                return finish(503, exc.health_state)
-        assert result is not None
+                mutation_phase = getattr(exc, "mutation_phase", None)
+                if mutation_phase in (
+                    "edit_committed_refresh_failed",
+                    "edit_committed_ledger_failed",
+                    "edit_committed",
+                ):
+                    return finish(
+                        503,
+                        mutation_phase,
+                        extra_fields={
+                            "mutation_phase": mutation_phase,
+                            "vault_reason": exc.reason,
+                        },
+                    )
+                rename_preserved_reasons = (
+                    "read_timeout",
+                    "pending_mutation_unreconciled",
+                    "pending_mutation_ledger_failed",
+                    "pending_mutation_ledger_full",
+                )
+                reason = (
+                    exc.reason
+                    if exc.reason in rename_preserved_reasons
+                    else exc.health_state
+                )
+                extra_rename = (
+                    {"mutation_phase": mutation_phase}
+                    if isinstance(mutation_phase, str) and mutation_phase
+                    else None
+                )
+                return finish(503, reason, extra_fields=extra_rename)
+        if not isinstance(result, dict) or not _is_strict_uuid(result.get("item_id")):
+            return finish(503, "vault_unavailable")
         renamed_item_id = result["item_id"]
         return finish(200, "ok")
 
@@ -3548,9 +3784,10 @@ class GarakService:
         with self._queue_cond:
             queue_depth = self._queued_reads + (1 if self._worker_busy else 0)
 
+        # Free space where the profile lives, the same filesystem the disk floor
+        # measures; the Garak home may sit on another mount.
         try:
-            disk = shutil.disk_usage(self.config.home_dir)
-            disk_free_bytes = disk.free
+            disk_free_bytes = free_disk_bytes(self.config.bw_appdata_dir, root=self.config.home_dir)
         except OSError:
             disk_free_bytes = None
 
@@ -3603,6 +3840,10 @@ class GarakService:
                 "audit_write_failures": self.audit.write_failure_count,
                 "pending_admin_events": pending_admin,
                 "disk_free_bytes": disk_free_bytes,
+                "min_free_disk_bytes": self.config.min_free_disk_bytes,
+                "profile_backup_age_seconds": vault_metrics.get("profile_backup_age_seconds"),
+                "profile_restores": vault_metrics.get("profile_restores", 0),
+                "low_disk_refusals": vault_metrics.get("low_disk_refusals", 0),
                 "alert_backlog": alert_metrics["alert_backlog"],
                 "alerts_dropped": alert_metrics["alerts_dropped"],
                 "oldest_pending_alert_utc": alert_metrics["oldest_pending_alert_utc"],

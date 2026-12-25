@@ -90,6 +90,7 @@ HEALTH_STATES = frozenset(
         "busy",
         "master_unavailable",
         "unauthenticated",
+        "low_disk",
         "state_unavailable",
         "shutting_down",
         "unknown",

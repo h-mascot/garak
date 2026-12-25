@@ -369,7 +369,7 @@ def test_t01_bw_cli_adapter_profile_isolation_argv_safety_and_lock_not_logout(
         "invalidate_once": True,
         "items": [
             {
-                "id": "uuid-bw-1",
+                "id": "11111111-1111-4111-8111-000000000001",
                 "type": 1,
                 "name": "sample/credential",
                 "login": {"password": secret_val},

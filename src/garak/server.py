@@ -131,6 +131,14 @@ class GarakDaemon:
 
     def start(self) -> None:
         if isinstance(self.vault, BitwardenCLIAdapter):
+            # Repair a damaged on-disk profile from its last-known-good copy
+            # before anything can observe the broker.
+            try:
+                self.vault.recover_profile_on_startup()
+            except Exception:
+                # The daemon still starts fail-closed: the first bw call
+                # repeats the check and health reports the profile state.
+                pass
             self.vault.start_background_sync()
         self.http_server.start()
         try:
