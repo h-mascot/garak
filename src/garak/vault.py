@@ -2132,7 +2132,10 @@ class BitwardenCLIAdapter:
             ) + timeout_seconds
         self._acquire_op_lock_until(effective_deadline, cancel_event=cancel_event)
         flock_fd: int | None = None
-        phase_state: dict[str, str] = {"phase": "pre_spawn"}
+        phase_state: dict[str, Any] = {
+            "phase": "pre_spawn",
+            "folder_resolved": False,
+        }
         try:
             flock_fd = self._acquire_profile_flock(
                 deadline=effective_deadline, cancel_event=cancel_event
@@ -2200,25 +2203,13 @@ class BitwardenCLIAdapter:
                     raise
                 except VaultLockedError as exc:
                     self._on_terminal_vault_locked(exc)
-                    if phase_state["phase"] == "folder_created":
-                        exc.mutation_phase = "aborted_after_folder_create"  # type: ignore[attr-defined]
-                        try:
-                            self._record_request_phase_locked(
-                                kind="item",
-                                key=wanted,
-                                request_id=req_id,
-                                phase="aborted_after_folder_create",
-                                status="aborted",
-                            )
-                        except VaultUnavailableError:
-                            pass
-                    elif phase_state["phase"] in ("folder_spawned", "item_spawned"):
-                        exc.mutation_phase = phase_state["phase"]  # type: ignore[attr-defined]
-                    raise
-                except VaultError as exc:
-                    if phase_state["phase"] == "folder_created":
-                        exc.mutation_phase = "aborted_after_folder_create"  # type: ignore[attr-defined]
-                        if not isinstance(exc, VaultLowDiskError):
+                    if phase_state["phase"] == "item_created":
+                        exc.mutation_phase = "item_created"  # type: ignore[attr-defined]
+                    elif phase_state["phase"] == "folder_created":
+                        if not phase_state.get("folder_resolved"):
+                            exc.mutation_phase = "folder_created"  # type: ignore[attr-defined]
+                        else:
+                            exc.mutation_phase = "aborted_after_folder_create"  # type: ignore[attr-defined]
                             try:
                                 self._record_request_phase_locked(
                                     kind="item",
@@ -2229,6 +2220,36 @@ class BitwardenCLIAdapter:
                                 )
                             except VaultUnavailableError:
                                 pass
+                    elif phase_state["phase"] in ("folder_spawned", "item_spawned"):
+                        exc.mutation_phase = phase_state["phase"]  # type: ignore[attr-defined]
+                    raise
+                except VaultError as exc:
+                    if phase_state["phase"] == "item_created":
+                        exc.mutation_phase = "item_created"  # type: ignore[attr-defined]
+                    elif phase_state["phase"] == "folder_created":
+                        if not phase_state.get("folder_resolved"):
+                            exc.mutation_phase = "folder_created"  # type: ignore[attr-defined]
+                        else:
+                            exc.mutation_phase = "aborted_after_folder_create"  # type: ignore[attr-defined]
+                            if (
+                                not isinstance(exc, VaultLowDiskError)
+                                and exc.reason
+                                not in (
+                                    "pending_mutation_ledger_failed",
+                                    "pending_mutation_ledger_full",
+                                    "profile_guard_failed",
+                                )
+                            ):
+                                try:
+                                    self._record_request_phase_locked(
+                                        kind="item",
+                                        key=wanted,
+                                        request_id=req_id,
+                                        phase="aborted_after_folder_create",
+                                        status="aborted",
+                                    )
+                                except VaultUnavailableError:
+                                    pass
                     elif phase_state["phase"] in ("folder_spawned", "item_spawned"):
                         exc.mutation_phase = phase_state["phase"]  # type: ignore[attr-defined]
                     elif (
@@ -2329,7 +2350,7 @@ class BitwardenCLIAdapter:
         *,
         request_id: str,
         item_key: str,
-        phase_state: dict[str, str],
+        phase_state: dict[str, Any],
     ) -> str:
         self._invalidate_vault_caches_locked()
 
@@ -2403,19 +2424,27 @@ class BitwardenCLIAdapter:
         finally:
             del folder_out, folder_err
 
-        self._resolve_reservation_locked(
-            kind="folder",
-            key=AGENT_FOLDER_RESERVATION_KEY,
-            request_entry=self._make_ledger_entry(
-                kind="item",
-                key=item_key,
-                request_id=request_id,
-                phase="folder_created",
-                status="in_progress",
-            ),
-        )
         phase_state["phase"] = "folder_created"
+        phase_state["folder_resolved"] = False
         self._op_cancel_reason = "cancelled_after_folder_create"
+        try:
+            self._resolve_reservation_locked(
+                kind="folder",
+                key=AGENT_FOLDER_RESERVATION_KEY,
+                request_entry=self._make_ledger_entry(
+                    kind="item",
+                    key=item_key,
+                    request_id=request_id,
+                    phase="folder_created",
+                    status="in_progress",
+                ),
+            )
+        except VaultError:
+            self._sync_ok = False
+            self._sync_timed_out = False
+            self._invalidate_vault_caches_locked()
+            raise
+        phase_state["folder_resolved"] = True
         return folder_id
 
     def _resolve_agent_folder_id_locked(
@@ -2426,7 +2455,7 @@ class BitwardenCLIAdapter:
         prelisted: bool = False,
         request_id: str,
         item_key: str,
-        phase_state: dict[str, str],
+        phase_state: dict[str, Any],
     ) -> str:
         existing = (
             prelisted_folder_id
@@ -2451,7 +2480,7 @@ class BitwardenCLIAdapter:
         folder_created: bool = False,
         request_id: str,
         item_key: str,
-        phase_state: dict[str, str],
+        phase_state: dict[str, Any],
     ) -> str:
         payload = dict(item, folderId=folder_id)
         encoded = _encode_bw_payload(payload)
@@ -2547,18 +2576,25 @@ class BitwardenCLIAdapter:
         finally:
             del create_out, create_err
 
-        self._resolve_reservation_locked(
-            kind="item",
-            key=item_key,
-            request_entry=self._make_ledger_entry(
+        phase_state["phase"] = "item_created"
+        self._op_cancel_event = None
+        try:
+            self._resolve_reservation_locked(
                 kind="item",
                 key=item_key,
-                request_id=request_id,
-                phase="item_created",
-                status="committed",
-            ),
-        )
-        phase_state["phase"] = "item_created"
+                request_entry=self._make_ledger_entry(
+                    kind="item",
+                    key=item_key,
+                    request_id=request_id,
+                    phase="item_created",
+                    status="committed",
+                ),
+            )
+        except VaultError:
+            self._sync_ok = False
+            self._sync_timed_out = False
+            self._invalidate_vault_caches_locked()
+            raise
         return created_id
 
     def rename_item(

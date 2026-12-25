@@ -3119,3 +3119,428 @@ else:
     finally:
         harness.service.vault = harness.vault
         harness.service.config = orig_cfg
+
+
+def test_round6_folder_created_ledger_resolution_failure_preserves_phase_and_reconciles(
+    harness,
+):
+    """Round 6 IMPORTANT 1 (folder_created ledger resolution failure):
+    - Advancing in-memory phase to `folder_created` BEFORE `_resolve_reservation_locked` preserves
+      `mutation_phase == "folder_created"` and `reason == "pending_mutation_ledger_failed"` in the
+      final audit when the post-create ledger save fails.
+    - The durable unresolved `"folder"` reservation remains intact on disk, `bw create item` is not
+      spawned, and once reconciled via `bw sync`, a retry reuses the single created folder (0 extra
+      folder mutations) and succeeds with HTTP 201.
+    """
+    from dataclasses import replace
+    from garak.errors import VaultUnavailableError
+    from garak.vault import AGENT_FOLDER_RESERVATION_KEY, BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r6-folder-ledger'
+    state = root / 'r6-folder-ledger-state.json'
+    calls = root / 'r6-folder-ledger-calls.jsonl'
+    secret_pw = 'R6-FOLDER-LEDGER-NEVER-LEAK-901'
+    state.write_text(json.dumps({
+        'remote_folders': [],
+        'pending_remote_folders': [],
+        'reveal_pending_folders_on_sync': False,
+        'remote_items': [],
+        'local_folders': [],
+        'local_items': [],
+        'seq': 1,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, copy, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r6-folder')
+elif a[0] == 'sync':
+    if st.get('reveal_pending_folders_on_sync') and st.get('pending_remote_folders'):
+        st['remote_folders'].extend(st['pending_remote_folders'])
+        st['pending_remote_folders'] = []
+    st['local_folders'] = copy.deepcopy(st['remote_folders'])
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    json.dump(st, open(state_path, 'w'))
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st['local_' + a[1]]))
+elif a[0] == 'get':
+    matches = [x for x in st['local_items'] if x.get('id') == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == 'create' and a[1] == 'folder':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['object'] = 'folder'
+    obj['id'] = f"aaaaaaaa-bbbb-4ccc-8ddd-{{st['seq']:012x}}"
+    st['pending_remote_folders'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['object'] = 'item'
+    obj['id'] = f"bbbbbbbb-cccc-4ddd-8eee-{{st['seq']:012x}}"
+    st['remote_items'].append(copy.deepcopy(obj))
+    st['local_items'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(
+        harness.config,
+        bw_binary=str(script),
+        vault_ca_cert=None,
+        fetch_sync_max_age_seconds=300.0,
+        item_index_ttl_seconds=600.0,
+        min_free_disk_bytes=0,
+    )
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+        create_body = json.dumps({
+            'name': 'folder-ledger-fail-secret',
+            'type': 'login',
+            'username': 'operator',
+            'password': secret_pw,
+        }).encode()
+
+        real_save_ledger = adapter._save_mutation_ledger_locked
+
+        def fail_only_on_folder_created(reservations, requests, *, for_new_reservation=False):
+            if requests and requests[-1].get('phase') == 'folder_created':
+                raise VaultUnavailableError('pending_mutation_ledger_failed')
+            return real_save_ledger(
+                reservations, requests, for_new_reservation=for_new_reservation
+            )
+
+        adapter._save_mutation_ledger_locked = fail_only_on_folder_created
+        calls.write_text('')
+        try:
+            st_fail, _, b_fail = harness.http_request(
+                'POST', '/v1/secrets/create', body=create_body, headers=headers
+            )
+        finally:
+            adapter._save_mutation_ledger_locked = real_save_ledger
+
+        assert st_fail == 503 and b_fail['error']['code'] == 'unavailable'
+        logged_1 = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert sum(c == ['create', 'folder'] for c in logged_1) == 1
+        assert sum(c == ['create', 'item'] for c in logged_1) == 0
+        assert adapter._sync_ok is False and adapter._index is None
+
+        # 1. Final audit records confirmed `folder_created` phase and `pending_mutation_ledger_failed`.
+        all_audits = harness.read_all_audit_records()
+        assert secret_pw not in json.dumps(all_audits)
+        fail_audit = [r for r in all_audits if r.get('request_id') == b_fail['request_id']][-1]
+        assert fail_audit['http_status'] == 503
+        assert fail_audit['outcome'] == 'error'
+        assert fail_audit['reason'] == 'pending_mutation_ledger_failed'
+        assert fail_audit['mutation_phase'] == 'folder_created'
+
+        # 2. Durable unresolved folder reservation remains intact on disk.
+        ledger_raw = cfg.pending_mutations_path.read_text('utf-8')
+        assert secret_pw not in ledger_raw
+        ledger_doc = json.loads(ledger_raw)
+        assert len(ledger_doc['reservations']) == 1
+        res_entry = ledger_doc['reservations'][0]
+        assert res_entry['kind'] == 'folder'
+        assert res_entry['key'] == AGENT_FOLDER_RESERVATION_KEY
+        assert res_entry['phase'] == 'folder_spawned'
+        assert res_entry['status'] == 'unresolved'
+        assert res_entry['request_id'] == b_fail['request_id']
+        req_entry = next(r for r in ledger_doc['requests'] if r['request_id'] == b_fail['request_id'])
+        assert req_entry['phase'] == 'folder_spawned' and req_entry['status'] == 'unresolved'
+
+        # While the folder is not yet visible on sync, retry fails closed with 0 extra mutations.
+        calls.write_text('')
+        st_unrec, _, b_unrec = harness.http_request(
+            'POST', '/v1/secrets/create', body=create_body, headers=headers
+        )
+        assert st_unrec == 503 and b_unrec['error']['code'] == 'unavailable'
+        assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+        unrec_audit = [
+            r for r in harness.read_all_audit_records()
+            if r.get('request_id') == b_unrec['request_id']
+        ][-1]
+        assert unrec_audit['reason'] == 'pending_mutation_unreconciled'
+
+        # 3. Once sync reveals the created folder, safe retry reconciles the reservation,
+        #    performs 0 extra folder creates, creates the item once, and succeeds with 201.
+        st = json.loads(state.read_text())
+        st['reveal_pending_folders_on_sync'] = True
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        st_retry, _, _ = harness.http_request(
+            'POST', '/v1/secrets/create', body=create_body, headers=headers
+        )
+        assert st_retry == 201
+        retry_cmds = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert sum(c == ['create', 'folder'] for c in retry_cmds) == 0
+        assert sum(c == ['create', 'item'] for c in retry_cmds) == 1
+
+        final_db = json.loads(state.read_text())
+        assert len(final_db['remote_folders']) == 1
+        assert len(final_db['remote_items']) == 1
+
+        reconciled_ledger = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        assert reconciled_ledger['reservations'] == []
+        orig_req = next(
+            r for r in reconciled_ledger['requests'] if r['request_id'] == b_fail['request_id']
+        )
+        assert orig_req['phase'] == 'folder_reconciled' and orig_req['status'] == 'reconciled'
+
+        st_fetch, _, b_fetch = harness.http_request(
+            'POST',
+            '/v1/secrets/fetch',
+            body=json.dumps({'name': 'folder-ledger-fail-secret'}).encode(),
+            headers=headers,
+        )
+        assert st_fetch == 200 and b_fetch['value'] == secret_pw
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round6_item_created_ledger_resolution_failure_preserves_phase_and_reconciles(
+    harness,
+):
+    """Round 6 IMPORTANT 1 (item_created ledger resolution failure):
+    - Advancing in-memory phase to `item_created` BEFORE `_resolve_reservation_locked` and carrying
+      `item_created` through `create_item`'s exception handler records `mutation_phase == "item_created"`
+      and `reason == "pending_mutation_ledger_failed"` in the final audit when the post-create ledger
+      save fails.
+    - The durable unresolved `"item"` reservation remains intact on disk, no extra mutation occurs,
+      and once reconciled via `bw sync`, retry performs 0 extra mutations (409 conflict while the
+      committed item is present, 200 fetch of the secret, and 201 create once free).
+    """
+    from dataclasses import replace
+    from garak.errors import VaultUnavailableError
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r6-item-ledger'
+    state = root / 'r6-item-ledger-state.json'
+    calls = root / 'r6-item-ledger-calls.jsonl'
+    folder_uuid = 'cccccccc-dddd-4eee-8fff-000000000902'
+    secret_note = 'R6-ITEM-LEDGER-NEVER-LEAK-902'
+    state.write_text(json.dumps({
+        'remote_folders': [{'id': folder_uuid, 'name': 'agent-created'}],
+        'remote_items': [
+            {'id': 'dddddddd-eeee-4fff-8000-000000000001', 'type': 1, 'name': 'seed-r6', 'login': {'password': 'seed-pw'}}
+        ],
+        'pending_remote_items': [],
+        'reveal_pending_items_on_sync': False,
+        'local_folders': [],
+        'local_items': [],
+        'seq': 1,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, copy, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r6-item')
+elif a[0] == 'sync':
+    if st.get('reveal_pending_items_on_sync') and st.get('pending_remote_items'):
+        st['remote_items'].extend(st['pending_remote_items'])
+        st['pending_remote_items'] = []
+    st['local_folders'] = copy.deepcopy(st['remote_folders'])
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    json.dump(st, open(state_path, 'w'))
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st['local_' + a[1]]))
+elif a[0] == 'get':
+    matches = [x for x in st['local_items'] if x.get('id') == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['object'] = 'item'
+    obj['id'] = f"eeeeeeee-ffff-4000-8111-{{st['seq']:012x}}"
+    st['pending_remote_items'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(
+        harness.config,
+        bw_binary=str(script),
+        vault_ca_cert=None,
+        fetch_sync_max_age_seconds=300.0,
+        item_index_ttl_seconds=600.0,
+        min_free_disk_bytes=0,
+    )
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        # Warm sync freshness and name->UUID index first.
+        st_warm, _, b_warm = harness.http_request(
+            'POST',
+            '/v1/secrets/fetch',
+            body=json.dumps({'name': 'seed-r6'}).encode(),
+            headers=headers,
+        )
+        assert st_warm == 200 and b_warm['value'] == 'seed-pw'
+        assert adapter._sync_ok is True and adapter._index is not None
+
+        create_body = json.dumps({
+            'name': '  Item-Ledger-Fail-Secret  ',
+            'type': 'secure_note',
+            'notes': f'NOTE_TOKEN={secret_note}',
+        }).encode()
+
+        real_save_ledger = adapter._save_mutation_ledger_locked
+
+        def fail_only_on_item_created(reservations, requests, *, for_new_reservation=False):
+            if requests and requests[-1].get('phase') == 'item_created':
+                raise VaultUnavailableError('pending_mutation_ledger_failed')
+            return real_save_ledger(
+                reservations, requests, for_new_reservation=for_new_reservation
+            )
+
+        adapter._save_mutation_ledger_locked = fail_only_on_item_created
+        calls.write_text('')
+        try:
+            st_fail, _, b_fail = harness.http_request(
+                'POST', '/v1/secrets/create', body=create_body, headers=headers
+            )
+        finally:
+            adapter._save_mutation_ledger_locked = real_save_ledger
+
+        assert st_fail == 503 and b_fail['error']['code'] == 'unavailable'
+        logged_1 = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert sum(c == ['create', 'folder'] for c in logged_1) == 0
+        assert sum(c == ['create', 'item'] for c in logged_1) == 1
+        assert adapter._sync_ok is False and adapter._index is None
+
+        # 1. Final audit records confirmed `item_created` phase and `pending_mutation_ledger_failed`.
+        all_audits = harness.read_all_audit_records()
+        assert secret_note not in json.dumps(all_audits)
+        fail_audit = [r for r in all_audits if r.get('request_id') == b_fail['request_id']][-1]
+        assert fail_audit['http_status'] == 503
+        assert fail_audit['outcome'] == 'error'
+        assert fail_audit['reason'] == 'pending_mutation_ledger_failed'
+        assert fail_audit['mutation_phase'] == 'item_created'
+
+        # 2. Durable unresolved item reservation remains intact on disk.
+        ledger_raw = cfg.pending_mutations_path.read_text('utf-8')
+        assert secret_note not in ledger_raw
+        ledger_doc = json.loads(ledger_raw)
+        assert len(ledger_doc['reservations']) == 1
+        res_entry = ledger_doc['reservations'][0]
+        assert res_entry['kind'] == 'item'
+        assert res_entry['key'] == 'item-ledger-fail-secret'
+        assert res_entry['phase'] == 'item_spawned'
+        assert res_entry['status'] == 'unresolved'
+        assert res_entry['request_id'] == b_fail['request_id']
+        req_entry = next(r for r in ledger_doc['requests'] if r['request_id'] == b_fail['request_id'])
+        assert req_entry['phase'] == 'item_spawned' and req_entry['status'] == 'unresolved'
+
+        # While the created item is not yet visible on sync, retry fails closed with 0 extra mutations.
+        calls.write_text('')
+        st_unrec, _, b_unrec = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'ITEM-LEDGER-FAIL-SECRET', 'type': 'secure_note', 'notes': secret_note}).encode(),
+            headers=headers,
+        )
+        assert st_unrec == 503 and b_unrec['error']['code'] == 'unavailable'
+        assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+        unrec_audit = [
+            r for r in harness.read_all_audit_records()
+            if r.get('request_id') == b_unrec['request_id']
+        ][-1]
+        assert unrec_audit['reason'] == 'pending_mutation_unreconciled'
+
+        # 3. Once sync reveals the committed item, safe retry reconciles the reservation with
+        #    0 extra mutations (409 conflict for the committed name, 200 fetch of the secret,
+        #    and 201 create once the name is clear).
+        st = json.loads(state.read_text())
+        st['reveal_pending_items_on_sync'] = True
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        st_dup, _, b_dup = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'item-ledger-fail-secret', 'type': 'secure_note', 'notes': secret_note}).encode(),
+            headers=headers,
+        )
+        assert st_dup == 409 and b_dup['error']['code'] == 'conflict'
+        assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+        assert sum(
+            it['name'].strip().casefold() == 'item-ledger-fail-secret'
+            for it in json.loads(state.read_text())['remote_items']
+        ) == 1
+
+        reconciled_ledger = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        assert reconciled_ledger['reservations'] == []
+        orig_req = next(
+            r for r in reconciled_ledger['requests'] if r['request_id'] == b_fail['request_id']
+        )
+        assert orig_req['phase'] == 'item_reconciled' and orig_req['status'] == 'reconciled'
+
+        st_fetch, _, b_fetch = harness.http_request(
+            'POST',
+            '/v1/secrets/fetch',
+            body=json.dumps({
+                'name': '  Item-Ledger-Fail-Secret  ',
+                'selector': {'kind': 'custom', 'name': 'NOTE_TOKEN'},
+            }).encode(),
+            headers=headers,
+        )
+        assert st_fetch == 200 and b_fetch['value'] == secret_note
+
+        # If the item is subsequently removed upstream after reconciliation, a retry creates it cleanly (201).
+        st = json.loads(state.read_text())
+        st['remote_items'] = [
+            it for it in st['remote_items']
+            if it['name'].strip().casefold() != 'item-ledger-fail-secret'
+        ]
+        state.write_text(json.dumps(st))
+        st_recreate, _, _ = harness.http_request(
+            'POST', '/v1/secrets/create', body=create_body, headers=headers
+        )
+        assert st_recreate == 201
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
