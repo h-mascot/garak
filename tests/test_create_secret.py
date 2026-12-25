@@ -66,10 +66,16 @@ def test_bitwarden_create_uses_folder_and_stdin():
     from garak.vault import BitwardenCLIAdapter
 
     adapter = object.__new__(BitwardenCLIAdapter)
+    adapter._config = GarakConfig()
     adapter._clock = FakeClock()
     adapter._op_lock = threading.Lock()
     adapter._session = 'session'
     adapter._index = None
+    adapter._index_built_at = None
+    adapter._agent_folder_id = None
+    adapter._sync_ok = False
+    adapter._last_sync_started_at = None
+    adapter._last_sync_completed_at = None
     adapter._acquire_profile_flock = lambda **kw: 1
     adapter._release_profile_flock = lambda fd: None
     adapter._ensure_session_locked = lambda deadline: None
@@ -82,20 +88,22 @@ def test_bitwarden_create_uses_folder_and_stdin():
             return 0, b'[]', b''
         if args[:2] == ['list', 'folders']:
             return 0, b'[]', b''
-        if args == ['encode']:
-            return 0, base64.b64encode(input_bytes), b''
         if args[:2] == ['create', 'folder']:
             assert json.loads(base64.b64decode(input_bytes)) == {'name': 'agent-created'}
             return 0, b'{"id":"folder-id"}', b''
         if args[:2] == ['create', 'item']:
             payload = json.loads(base64.b64decode(input_bytes))
             assert payload['folderId'] == 'folder-id'
-            return 0, b'{}', b''
+            return 0, b'{"id":"item-1"}', b''
         raise AssertionError(args)
     adapter._run_bw = run
     adapter.create_item({'name': 'x', 'type': 1, 'login': {'password': 'secret'}}, timeout_seconds=20)
-    assert sum(c[0] == 'sync' for c in calls) == 2
-    assert sum(c[0] == ('encode',) for c in calls) == 2
+    assert sum(c[0] == 'sync' for c in calls) == 1
+    assert sum(c[0] == ('encode',) for c in calls) == 0
+    # Second create on the same session reuses the cached agent-created folder ID.
+    calls.clear()
+    adapter.create_item({'name': 'y', 'type': 1, 'login': {'password': 'secret'}}, timeout_seconds=20)
+    assert not any(c[0][:2] in (('list', 'folders'), ('create', 'folder')) for c in calls)
 
 
 def test_http_admin_and_real_bw_cli(harness):
@@ -169,9 +177,11 @@ elif a[0] == 'create':
         assert len(db['folders']) == 1 and db['folders'][0]['name'] == 'agent-created'
         assert all(x['folderId'] == db['folders'][0]['id'] for x in db['items'])
         commands = [json.loads(x) for x in calls.read_text().splitlines()]
-        assert sum(c[0] == 'encode' for c in commands) == 5
+        assert sum(c[0] == 'encode' for c in commands) == 0
+        assert sum(c[:2] == ['list', 'folders'] for c in commands) == 1
+        assert sum(c[:2] == ['create', 'folder'] for c in commands) == 1
         assert sum(c[:2] == ['create', 'item'] for c in commands) == 4
-        assert sum(c[0] == 'sync' for c in commands) >= 8
+        assert sum(c[0] == 'sync' for c in commands) == 5
         records = [r for r in harness.read_all_audit_records() if r['operation'] == 'secret_create' and r['outcome'] != 'pending']
         assert len(records) == len(events) == 14
         assert all({'operation', 'agent_id', 'key_id', 'peer_ip', 'item_name', 'item_type', 'outcome', 'request_id'} <= r.keys() for r in records)
@@ -270,3 +280,394 @@ def test_legacy_write_flag_migrates(short_home):
         assert 'can_write' not in {r[1] for r in store._conn.execute('PRAGMA table_info(keys)')}
     finally:
         store.close()
+
+
+def test_encode_bw_payload_matches_bw_encode_utf8_json():
+    import base64
+    from garak.vault import _encode_bw_payload
+
+    sample = {
+        'name': 'Entity default-org machine credential — Worf',
+        'type': 2,
+        'secureNote': {'type': 0},
+        'notes': 'TOKEN="alpha=1"\nUNICODE=🔐café\n',
+        'folderId': 'folder-123',
+    }
+    encoded = _encode_bw_payload(sample)
+    assert isinstance(encoded, bytes)
+    assert b'\n' not in encoded
+    decoded_utf8 = base64.b64decode(encoded, validate=True).decode('utf-8')
+    assert json.loads(decoded_utf8) == sample
+    assert decoded_utf8 == json.dumps(sample, separators=(',', ':'), ensure_ascii=False)
+
+
+def test_warm_enterprise_create_spawns_only_create_item_and_heals_deleted_folder(harness):
+    from dataclasses import replace
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-enterprise-create'
+    state = root / 'enterprise-vault.json'
+    calls = root / 'enterprise-calls.jsonl'
+    state.write_text(json.dumps({
+        'items': [{'id': 'seed-1', 'type': 1, 'name': 'seed/login', 'login': {'password': 'seed-pw'}}],
+        'folders': [{'id': 'folder-orig', 'name': 'agent-created'}],
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, json, sys
+state_path = {str(state)!r}
+state = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('enterprise-session')
+elif a[0] == 'sync':
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(state[a[1]]))
+elif a[0] == 'get':
+    matches = [it for it in state['items'] if it['id'] == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == 'create':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    if a[1] == 'folder':
+        obj['id'] = 'folder-recreated'
+        state['folders'].append(obj)
+    else:
+        valid_folders = {{f['id'] for f in state['folders']}}
+        if obj.get('folderId') not in valid_folders:
+            sys.stderr.write('Folder does not exist.\\n')
+            sys.exit(1)
+        obj['id'] = f"item-{{len(state['items']) + 1}}"
+        state['items'].append(obj)
+    with open(state_path, 'w') as f:
+        json.dump(state, f)
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(
+        harness.config,
+        bw_binary=str(script),
+        vault_ca_cert=None,
+        fetch_sync_max_age_seconds=300.0,
+        item_index_ttl_seconds=600.0,
+        background_sync_interval_seconds=120.0,
+        health_slow_sync_grace_seconds=300.0,
+    )
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        key = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}
+
+        # Warm session + index via one fetch, and warm folder cache via first create.
+        st, _, fetched = harness.http_request(
+            'POST', '/v1/secrets/fetch', body=json.dumps({'name': 'seed/login'}).encode(), headers=headers
+        )
+        assert st == 200 and fetched['value'] == 'seed-pw'
+        st, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'warmup-note', 'type': 'secure_note', 'notes': 'KEY=warmup'}).encode(),
+            headers=headers,
+        )
+        assert st == 201
+        calls.write_text('')
+
+        # Warm Enterprise create: spawns ONLY `bw create item --nointeraction` (1 subprocess!).
+        harness.clock.advance(45.0)
+        worf_secret = 'fixture-worf-token-9928'
+        st, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({
+                'name': 'Entity default-org machine credential - Worf',
+                'type': 'secure_note',
+                'notes': f'MACHINE_TOKEN={worf_secret}',
+            }).encode(),
+            headers=headers,
+        )
+        assert st == 201
+        recorded = [json.loads(line) for line in calls.read_text().splitlines()]
+        assert recorded == [['create', 'item', '--nointeraction']]
+
+        # Duplicate detection hits the updated warm index in-memory with 0 subprocesses.
+        calls.write_text('')
+        st, _, dup_body = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({
+                'name': '  entity default-org machine credential - worf  ',
+                'type': 'secure_note',
+                'notes': 'MACHINE_TOKEN=other',
+            }).encode(),
+            headers=headers,
+        )
+        assert st == 409 and dup_body['error']['code'] == 'conflict'
+        assert calls.read_text() == ''
+
+        # Immediate fetch of the newly created item resolves via the updated warm index (1 get subprocess).
+        st, _, got = harness.http_request(
+            'POST',
+            '/v1/secrets/fetch',
+            body=json.dumps({
+                'name': 'Entity default-org machine credential - Worf',
+                'selector': {'kind': 'custom', 'name': 'MACHINE_TOKEN'},
+            }).encode(),
+            headers=headers,
+        )
+        assert st == 200 and got['value'] == worf_secret
+        recorded_fetch = [json.loads(line) for line in calls.read_text().splitlines()]
+        assert len(recorded_fetch) == 1 and recorded_fetch[0][:2] == ['get', 'item']
+
+        # If the cached agent-created folder is deleted upstream, create self-heals once.
+        db = json.loads(state.read_text())
+        db['folders'] = []
+        state.write_text(json.dumps(db))
+        calls.write_text('')
+        st, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'after-folder-delete', 'type': 'secure_note', 'notes': 'K=V'}).encode(),
+            headers=headers,
+        )
+        assert st == 201
+        healed = [json.loads(line) for line in calls.read_text().splitlines()]
+        assert [c[:2] for c in healed] == [
+            ['create', 'item'],
+            ['list', 'folders'],
+            ['create', 'folder'],
+            ['create', 'item'],
+        ]
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_create_recovers_from_session_invalidation_and_detects_upstream_duplicate(harness):
+    from dataclasses import replace
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-recover-create'
+    state = root / 'recover-vault.json'
+    state.write_text(json.dumps({
+        'items': [{'id': 'seed-1', 'type': 1, 'name': 'seed/login', 'login': {'password': 'pw'}}],
+        'folders': [{'id': 'folder-1', 'name': 'agent-created'}],
+        'active_session': 'sess-0',
+        'unlocks': 0,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, json, os, sys
+state_path = {str(state)!r}
+state = json.load(open(state_path))
+a = sys.argv[1:]
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+    sys.exit(0)
+if a[0] == 'unlock':
+    state['unlocks'] += 1
+    state['active_session'] = f"sess-{{state['unlocks']}}"
+    json.dump(state, open(state_path, 'w'))
+    print(state['active_session'])
+    sys.exit(0)
+if os.environ.get('BW_SESSION') != state.get('active_session'):
+    sys.stderr.write('Vault is locked.\\n')
+    sys.exit(1)
+if a[0] == 'sync':
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(state[a[1]]))
+elif a[0] == 'get':
+    print(json.dumps([x for x in state['items'] if x['id'] == a[2]][0]))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = f"item-{{len(state['items']) + 1}}"
+    state['items'].append(obj)
+    json.dump(state, open(state_path, 'w'))
+    print(json.dumps(obj))
+''')
+    script.chmod(0o700)
+    cfg = replace(
+        harness.config,
+        bw_binary=str(script),
+        vault_ca_cert=None,
+        fetch_sync_max_age_seconds=300.0,
+        item_index_ttl_seconds=600.0,
+    )
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        key = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}
+
+        # Warm session, index, and folder cache.
+        assert harness.http_request(
+            'POST', '/v1/secrets/fetch', body=json.dumps({'name': 'seed/login'}).encode(), headers=headers
+        )[0] == 200
+        assert harness.http_request(
+            'POST', '/v1/secrets/create',
+            body=json.dumps({'name': 'first-item', 'type': 'login', 'password': 'p1'}).encode(),
+            headers=headers,
+        )[0] == 201
+
+        # Invalidate BW_SESSION externally: warm create hits `Vault is locked.` on `bw create item`,
+        # recovers once (`status` + `unlock` + `sync`), and succeeds with 201.
+        db = json.loads(state.read_text())
+        db['active_session'] = 'invalidated'
+        state.write_text(json.dumps(db))
+        st, _, _ = harness.http_request(
+            'POST', '/v1/secrets/create',
+            body=json.dumps({'name': 'recovered-item', 'type': 'login', 'password': 'p2'}).encode(),
+            headers=headers,
+        )
+        assert st == 201
+        assert adapter.metrics()['unlock_recovery_count'] == 1
+
+        # Invalidate BW_SESSION AND add an external item with the same name upstream:
+        # recovery sync discovers the upstream item and returns 409 conflict instead of duplicating.
+        db = json.loads(state.read_text())
+        db['active_session'] = 'invalidated-again'
+        db['items'].append({'id': 'ext-1', 'type': 1, 'name': 'upstream-dup', 'login': {'password': 'ext'}})
+        state.write_text(json.dumps(db))
+        st, _, body = harness.http_request(
+            'POST', '/v1/secrets/create',
+            body=json.dumps({'name': 'UPSTREAM-DUP', 'type': 'login', 'password': 'ours'}).encode(),
+            headers=headers,
+        )
+        assert st == 409 and body['error']['code'] == 'conflict'
+        assert sum(it['name'].casefold() == 'upstream-dup' for it in json.loads(state.read_text())['items']) == 1
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_create_deadlines_bound_all_locks_and_respect_cancellation(harness):
+    import fcntl
+    import threading
+    import time
+    from dataclasses import replace
+    from garak.errors import VaultUnavailableError
+    from garak.vault import BitwardenCLIAdapter
+
+    service = harness.service
+    key = service.admin_create_key(
+        agent_id='data', agent_name='Data', scopes=[], peer_uid=os.geteuid()
+    )['token']
+    service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+    raw = json.dumps({'name': 'bounded-item', 'type': 'login', 'password': 'secret'}).encode()
+
+    orig_cfg = service.config
+    try:
+        # 1. Pre-write cancellation aborts without mutating the vault and records 499 in audit.
+        vault = Vault()
+        service.vault = vault
+        cancel = threading.Event()
+        cancel.set()
+        resp = service.handle_create(
+            peer_ip='127.0.0.1',
+            auth_header='Bearer ' + key,
+            content_type='application/json',
+            raw_body=raw,
+            cancel_event=cancel,
+        )
+        assert resp.status == 503 and resp.body['error']['code'] == 'unavailable'
+        assert not vault.items
+        last_audit = [r for r in harness.read_all_audit_records() if r['operation'] == 'secret_create'][-1]
+        assert last_audit['http_status'] == 499
+        assert last_audit['reason'] == 'cancelled_before_write'
+        assert last_audit['outcome'] == 'error'
+
+        # 2. Contended _release_lock and _worker_lock return 503 within read_timeout_seconds.
+        service.config = replace(service.config, read_timeout_seconds=0.06)
+        for lock in (service._release_lock, service._worker_lock):
+            assert lock.acquire(blocking=False)
+            try:
+                t0 = time.monotonic()
+                r = service.handle_create(
+                    peer_ip='127.0.0.1',
+                    auth_header='Bearer ' + key,
+                    content_type='application/json',
+                    raw_body=raw,
+                )
+                elapsed = time.monotonic() - t0
+            finally:
+                lock.release()
+            assert r.status == 503 and r.body['error']['code'] == 'unavailable'
+            assert elapsed < 0.3
+            assert not vault.items
+
+        # 3. Arrival-based remaining budget is passed to vault.create_item (never restarted).
+        seen_timeouts = []
+        class RecordingVault:
+            def create_item(self, item, *, timeout_seconds):
+                seen_timeouts.append(timeout_seconds)
+
+            def lock_on_shutdown(self):
+                return None
+
+        service.vault = RecordingVault()
+        service.config = replace(service.config, read_timeout_seconds=10.0)
+        orig_acquire = service._acquire_lock_until
+        def delayed_acquire(lock, deadline):
+            if lock is service._release_lock:
+                harness.clock.advance(3.5)
+            return orig_acquire(lock, deadline)
+        service._acquire_lock_until = delayed_acquire
+        try:
+            r = service.handle_create(
+                peer_ip='127.0.0.1',
+                auth_header='Bearer ' + key,
+                content_type='application/json',
+                raw_body=raw,
+            )
+            assert r.status == 201
+            assert len(seen_timeouts) == 1 and 6.0 <= seen_timeouts[0] <= 6.6
+        finally:
+            service._acquire_lock_until = orig_acquire
+
+        # 4. Contended adapter._op_lock and profile flock in BitwardenCLIAdapter.create_item are deadline-bounded.
+        harness.config.home_dir.chmod(0o700)
+        adapter = BitwardenCLIAdapter(harness.config, harness.master_provider)
+        assert adapter._op_lock.acquire(blocking=False)
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(VaultUnavailableError, match='read_timeout'):
+                adapter.create_item({'name': 'x', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=0.06)
+            assert time.monotonic() - t0 < 0.3
+        finally:
+            adapter._op_lock.release()
+
+        lock_fd = os.open(str(adapter._config.bw_lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            t0 = time.monotonic()
+            with pytest.raises(VaultUnavailableError, match='read_timeout'):
+                adapter.create_item({'name': 'x', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=0.06)
+            assert time.monotonic() - t0 < 0.3
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+    finally:
+        service.vault = harness.vault
+        service.config = orig_cfg

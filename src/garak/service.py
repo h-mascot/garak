@@ -1452,12 +1452,20 @@ class GarakService:
 
     def handle_create(self, *, peer_ip: str, auth_header: str | None, content_type: str | None, raw_body: bytes, cancel_event: threading.Event | None = None) -> HttpResponse:
         request_id = _new_request_id()
+        arrival = self.clock.monotonic()
+        deadline = arrival + self.config.read_timeout_seconds
         rec = None
         role = None
         name = None
         item_type = None
-        def finish(status: int, reason: str) -> HttpResponse:
-            outcome = "created" if status == 201 else "denied" if status < 500 else "error"
+        def finish(status: int, reason: str, *, public_code: str | None = None) -> HttpResponse:
+            outcome = (
+                "created"
+                if status == 201
+                else "denied"
+                if status < 500 and status != 499
+                else "error"
+            )
             record = self._base_audit(request_id=request_id, operation="secret_create", result=outcome,
                 reason=reason, http_status=status, peer_ip=peer_ip,
                 agent_id=rec.agent_id if rec else None, agent_name=rec.agent_name if rec else None,
@@ -1466,11 +1474,14 @@ class GarakService:
             self._safe_alert(self.alerts.record_write, peer_ip=peer_ip, request_id=request_id,
                 agent_id=rec.agent_id if rec else None, key_id=rec.key_id if rec else None, outcome=outcome)
             if not audited:
-                status, reason = 503, "unavailable"
+                status, reason, public_code = 503, "unavailable", "unavailable"
             self._record_metric(status, reason)
             if status == 201:
                 return HttpResponse(status=201, body={"request_id": request_id}, headers={"Cache-Control": "no-store"})
-            return self._error_response(status, reason, request_id)
+            if status in (499, 503):
+                status = 503
+                public_code = "unavailable"
+            return self._error_response(status, public_code or reason, request_id)
         if peer_ip not in self.config.allowed_peers:
             return finish(403, "source_denied")
         if not self.keystore.is_healthy:
@@ -1483,7 +1494,10 @@ class GarakService:
         if auth.status != "valid" or auth.record is None:
             return finish(401, "unauthorized")
         rec = auth.record
-        role = self.keystore.get_agent_role(rec.agent_id)
+        try:
+            role = self.keystore.get_agent_role(rec.agent_id)
+        except StateUnavailableError:
+            return finish(503, "unavailable")
         if not self.keystore.authorize_action(rec, "secret_create"):
             return finish(403, "forbidden")
         try:
@@ -1511,6 +1525,10 @@ class GarakService:
             name, item_type = candidate, kind
         except (ValueError, UnicodeError, TypeError):
             return finish(400, "bad_request")
+        if not self._accepting:
+            return finish(503, "shutting_down")
+        if cancel_event is not None and cancel_event.is_set():
+            return finish(499, "cancelled_before_write")
         if not self.audit.probe_and_recover():
             return finish(503, "unavailable")
         try:
@@ -1523,17 +1541,31 @@ class GarakService:
         except AuditUnavailableError:
             return finish(503, "unavailable")
         try:
-            with self._release_lock:
+            self._acquire_lock_until(self._release_lock, deadline)
+        except VaultUnavailableError:
+            return finish(503, "read_timeout")
+        try:
+            with self._held_lock(self._release_lock):
                 current = self.keystore.get_key(rec.key_id)
                 role = self.keystore.get_agent_role(rec.agent_id)
                 if current is None or current.is_revoked or not self.keystore.authorize_action(current, "secret_create"):
                     return finish(403, "forbidden")
-                with self._worker_lock:
-                    self.vault.create_item(item, timeout_seconds=self.config.read_timeout_seconds)
+                if cancel_event is not None and cancel_event.is_set():
+                    return finish(499, "cancelled_before_write")
+                with self._lock_until(self._worker_lock, deadline):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return finish(499, "cancelled_before_write")
+                    remaining = deadline - self.clock.monotonic()
+                    if remaining <= 0:
+                        raise VaultUnavailableError("read_timeout")
+                    self.vault.create_item(item, timeout_seconds=remaining)
         except FileExistsError:
             return finish(409, "conflict")
-        except (VaultError, StateUnavailableError):
-            return finish(503, "unavailable")
+        except VaultError as exc:
+            reason = "read_timeout" if exc.reason == "read_timeout" else exc.health_state
+            return finish(503, reason)
+        except StateUnavailableError:
+            return finish(503, "state_unavailable")
         return finish(201, "created")
 
     def handle_fetch(
@@ -2479,7 +2511,7 @@ class GarakService:
                         new_name=new_name,
                         match_username=request.match_username,
                         item_id=request.item_id,
-                        timeout_seconds=self.config.read_timeout_seconds,
+                        timeout_seconds=deadline - self.clock.monotonic(),
                     )
             except ItemNotFoundError as exc:
                 return finish(404, exc.reason, public_code="not_found")

@@ -256,3 +256,231 @@ def test_health_grace_default_off(short_home: Path):
     adapter._last_sync_completed_at -= 120.0
     adapter._sync_locked = lambda _deadline: (_ for _ in ()).throw(VaultUnavailableError("bw_timeout"))
     assert adapter._run_health_probe_locked()[0] is False
+
+
+def test_health_stays_ready_during_and_between_background_syncs_with_enterprise_config(
+    short_home: Path,
+):
+    import threading
+    from garak.clock import FakeClock
+
+    clock = FakeClock(monotonic_start=1000.0)
+    binary, items, calls = _fake_bw(short_home.parent)
+    config = GarakConfig(
+        home_dir=short_home,
+        listeners=(ListenerAddress("127.0.0.1", 18110),),
+        allowed_peers=frozenset({"127.0.0.1"}),
+        bw_binary=str(binary),
+        vault_ca_cert=None,
+        vault_account="fixture@example.invalid",
+        # Default sync_health_max_age_seconds (60.0) is intentionally left unset
+        # as on Enterprise while fetch/background/grace windows are larger.
+        fetch_sync_max_age_seconds=300.0,
+        item_index_ttl_seconds=600.0,
+        background_sync_interval_seconds=120.0,
+        health_slow_sync_grace_seconds=300.0,
+    )
+    adapter = BitwardenCLIAdapter(
+        config, FakeMasterProvider(master=gen_disposable("master")), clock=clock
+    )
+    value = gen_disposable("value")
+    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    assert adapter.fetch_field(
+        "fixture/item",
+        FieldSelector("password"),
+        arrival_monotonic=clock.monotonic(),
+        timeout_seconds=60.0,
+        max_value_bytes=65536,
+    ) == value
+    _calls(calls)
+
+    # At t+90s (past the 60s default sync_health_max_age_seconds, before 120s bg sync),
+    # uncontended /health must NOT spawn a doomed 10s `bw sync` probe.
+    clock.advance(90.0)
+    assert adapter.check_health() == (True, "ready")
+    assert _calls(calls) == []
+
+    # At t+140s (mid-background-sync holding _op_lock from another thread),
+    # /health must return (True, "ready") instead of flipping to (False, "busy").
+    clock.advance(50.0)
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_bg_lock() -> None:
+        with adapter._op_lock:
+            held.set()
+            release.wait(timeout=5.0)
+
+    holder = threading.Thread(target=hold_bg_lock)
+    holder.start()
+    try:
+        assert held.wait(timeout=2.0)
+        assert adapter.check_health() == (True, "ready")
+    finally:
+        release.set()
+        holder.join(timeout=2.0)
+
+    # Even when fetch_sync_max_age_seconds == background_sync_interval_seconds (120s),
+    # an in-flight background sync at t=145s (< 120s + 60s sync budget) stays 200 ready.
+    config_tight = GarakConfig(
+        home_dir=short_home / "tight",
+        listeners=(ListenerAddress("127.0.0.1", 18110),),
+        allowed_peers=frozenset({"127.0.0.1"}),
+        bw_binary=str(binary),
+        vault_ca_cert=None,
+        vault_account="fixture@example.invalid",
+        fetch_sync_max_age_seconds=120.0,
+        background_sync_interval_seconds=120.0,
+    )
+    adapter_tight = BitwardenCLIAdapter(
+        config_tight, FakeMasterProvider(master=gen_disposable("master")), clock=clock
+    )
+    assert adapter_tight.fetch_field(
+        "fixture/item",
+        FieldSelector("password"),
+        arrival_monotonic=clock.monotonic(),
+        timeout_seconds=60.0,
+        max_value_bytes=65536,
+    ) == value
+    clock.advance(145.0)
+    held2 = threading.Event()
+    release2 = threading.Event()
+
+    def hold_tight_lock() -> None:
+        with adapter_tight._op_lock:
+            held2.set()
+            release2.wait(timeout=5.0)
+
+    holder2 = threading.Thread(target=hold_tight_lock)
+    holder2.start()
+    try:
+        assert held2.wait(timeout=2.0)
+        assert adapter_tight.check_health() == (True, "ready")
+    finally:
+        release2.set()
+        holder2.join(timeout=2.0)
+
+
+def test_background_sync_timeout_preserves_sync_ok_within_grace_and_contended_stale_caches(
+    short_home: Path,
+):
+    import threading
+    from garak.clock import FakeClock
+
+    clock = FakeClock(monotonic_start=2000.0)
+    binary, items, calls = _fake_bw(short_home.parent)
+    config = GarakConfig(
+        home_dir=short_home,
+        listeners=(ListenerAddress("127.0.0.1", 18110),),
+        allowed_peers=frozenset({"127.0.0.1"}),
+        bw_binary=str(binary),
+        vault_ca_cert=None,
+        vault_account="fixture@example.invalid",
+        fetch_sync_max_age_seconds=90.0,
+        item_index_ttl_seconds=600.0,
+        background_sync_interval_seconds=60.0,
+        health_slow_sync_grace_seconds=300.0,
+    )
+    adapter = BitwardenCLIAdapter(
+        config, FakeMasterProvider(master=gen_disposable("master")), clock=clock
+    )
+    value = gen_disposable("value")
+    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    assert adapter.fetch_field(
+        "fixture/item",
+        FieldSelector("password"),
+        arrival_monotonic=clock.monotonic(),
+        timeout_seconds=60.0,
+        max_value_bytes=65536,
+    ) == value
+    _calls(calls)
+
+    # Lock contention on _background_sync_once returns True so the warmer loop retries shortly.
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_lock() -> None:
+        with adapter._op_lock:
+            held.set()
+            release.wait(timeout=5.0)
+
+    t = threading.Thread(target=hold_lock)
+    t.start()
+    try:
+        assert held.wait(timeout=2.0)
+        orig_acquire = adapter._op_lock.acquire
+        adapter._op_lock = type(
+            "_NonBlockingView",
+            (),
+            {"acquire": lambda self, timeout=None: orig_acquire(blocking=False)},
+        )()
+        assert adapter._background_sync_once() is True
+    finally:
+        adapter._op_lock = t._target  # restored below
+        release.set()
+        t.join(timeout=2.0)
+    adapter._op_lock = threading.Lock()
+
+    # Slow background sync times out (`bw_timeout`): failure is counted, but _sync_ok stays True.
+    clock.advance(40.0)
+    orig_sync = adapter._sync_locked
+
+    def timed_out_sync(_deadline: float) -> None:
+        raise VaultUnavailableError("bw_timeout")
+
+    adapter._sync_locked = timed_out_sync
+    assert adapter._background_sync_once() is False
+    assert adapter.background_sync_failures == 1
+    assert adapter._sync_ok is True
+
+    # Foreground read within fetch_sync_max_age_seconds (40s < 90s) still skips sync!
+    adapter._sync_locked = orig_sync
+    assert adapter.fetch_field(
+        "fixture/item",
+        FieldSelector("password"),
+        arrival_monotonic=clock.monotonic(),
+        timeout_seconds=60.0,
+        max_value_bytes=65536,
+    ) == value
+    assert _calls(calls) == ["get"]
+
+    # Advance past _effective_sync_health_max_age (120s = 60s + 60s) to t=200s (< 300s grace).
+    clock.advance(160.0)
+    adapter._sync_locked = timed_out_sync
+
+    # Contended check_health() at t=200s reports (True, "ready_stale_sync") instead of busy,
+    # and caches that result within health_cache_ttl_seconds (5s).
+    held2 = threading.Event()
+    release2 = threading.Event()
+
+    def hold_lock2() -> None:
+        with adapter._op_lock:
+            held2.set()
+            release2.wait(timeout=5.0)
+
+    t2 = threading.Thread(target=hold_lock2)
+    t2.start()
+    try:
+        assert held2.wait(timeout=2.0)
+        assert adapter.check_health() == (True, "ready_stale_sync")
+    finally:
+        release2.set()
+        t2.join(timeout=2.0)
+
+    probe_calls = {"n": 0}
+    def counting_timeout(_deadline: float) -> None:
+        probe_calls["n"] += 1
+        raise VaultUnavailableError("bw_timeout")
+
+    adapter._sync_locked = counting_timeout
+    clock.advance(2.0)  # within 5s health_cache_ttl_seconds -> served from cache!
+    assert adapter.check_health() == (True, "ready_stale_sync")
+    assert probe_calls["n"] == 0
+
+    clock.advance(10.0)  # cache expired, still within 300s grace -> probes and returns ready_stale_sync
+    assert adapter.check_health() == (True, "ready_stale_sync")
+    assert probe_calls["n"] == 1
+
+    # Past 300s grace -> fails closed with (False, "vault_unavailable")!
+    clock.advance(120.0)
+    assert adapter.check_health() == (False, "vault_unavailable")

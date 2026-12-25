@@ -186,19 +186,18 @@ def test_rename_edits_only_the_name_over_stdin_and_invalidates_index(short_home:
     )
     assert result == {"item_id": fx.ID_APPLE_N3, "old_name": "apple.com", "new_name": "apple.com (n3)"}
     assert adapter._index is None  # dropped before anything else could resolve through it
-    assert _argv(calls) == [SYNC, LIST_ITEMS, _get_item(fx.ID_APPLE_N3), ENCODE, _edit_item(fx.ID_APPLE_N3), SYNC]
+    assert _argv(calls) == [SYNC, LIST_ITEMS, _get_item(fx.ID_APPLE_N3), _edit_item(fx.ID_APPLE_N3), SYNC]
 
     logged = _calls(calls)
     edit_call = next(c for c in logged if c["argv"][:2] == ["edit", "item"])
     assert edit_call["argv"] == _edit_item(fx.ID_APPLE_N3)
     # The log stores each call's stdin base64-wrapped; the edit's stdin is
-    # itself the `bw encode` output, hence the second decode.
+    # itself the base64-encoded UTF-8 JSON payload, hence the second decode.
     encoded = base64.b64decode(edit_call["stdin"]).decode()
     sent = json.loads(base64.b64decode(encoded))
     source = next(item for item in original if item["id"] == fx.ID_APPLE_N3)
     assert sent == {**source, "name": "apple.com (n3)"}  # full item, name only changed
-    encode_call = next(c for c in logged if c["argv"] == ENCODE)
-    assert base64.b64decode(encode_call["stdin"]) == json.dumps(sent, separators=(",", ":"), ensure_ascii=False).encode()
+    assert base64.b64decode(encoded) == json.dumps(sent, separators=(",", ":"), ensure_ascii=False).encode()
     # The encoded (secret-bearing) item never travels in argv.
     assert all(encoded[:24] not in " ".join(c["argv"]) for c in logged)
     assert all(base64.b64encode(fx.PW_APPLE_N3.encode()).decode()[:20] not in " ".join(c["argv"]) for c in logged)
@@ -252,7 +251,7 @@ def test_rename_recovers_when_post_edit_sync_loses_the_session(short_home: Path)
     assert argv.count(_edit_item(fx.ID_APPLE_N3)) == 1  # the retry recognised the committed rename
     assert argv.count(UNLOCK) == 2  # status + unlock recovery
     assert argv[-3:] == [UNLOCK, SYNC, LIST_ITEMS]
-    assert argv[7:10] == [SYNC, STATUS, UNLOCK]  # failed sync, then recovery
+    assert argv[6:9] == [SYNC, STATUS, UNLOCK]  # failed sync, then recovery
     renamed = next(item for item in json.loads(state.read_text())["items"] if item["id"] == fx.ID_APPLE_N3)
     assert renamed["name"] == "apple.com (n3)" and renamed["login"]["password"] == fx.PW_APPLE_N3
 
