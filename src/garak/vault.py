@@ -22,6 +22,7 @@ from garak.errors import (
     AmbiguousMatchError,
     ItemNotFoundError,
     MasterUnavailableError,
+    RequestCancelledError,
     TargetNameExistsError,
     UnsupportedValueError,
     VaultError,
@@ -466,7 +467,14 @@ class VaultAdapter(Protocol):
         match_username: str | None = None,
         item_id: str | None = None,
     ) -> str: ...
-    def create_item(self, item: dict[str, Any], *, timeout_seconds: float) -> None: ...
+    def create_item(
+        self,
+        item: dict[str, Any],
+        *,
+        timeout_seconds: float,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None: ...
     def rename_item(
         self,
         *,
@@ -475,6 +483,8 @@ class VaultAdapter(Protocol):
         timeout_seconds: float,
         match_username: str | None = None,
         item_id: str | None = None,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, str]: ...
     def list_items(
         self,
@@ -512,8 +522,27 @@ def _is_session_invalidated_output(stderr_bytes: bytes, stdout_bytes: bytes) -> 
     return any(m in combined for m in markers)
 
 
+def _is_missing_folder_output(stderr_bytes: bytes, stdout_bytes: bytes) -> bool:
+    """Whether ``bw create item`` failed pre-commit because ``folderId`` is absent upstream."""
+    combined = (stderr_bytes + b"\n" + stdout_bytes).lower()
+    markers = (
+        b"folder does not exist",
+        b"folder not found",
+        b"invalid folder",
+    )
+    return any(m in combined for m in markers)
+
+
 class _StaleIndex(Exception):
     """Internal: cached name->UUID index did not resolve cleanly; rebuild it."""
+
+
+class _UncertainMutationVaultLocked(Exception):
+    """Internal: bw mutation spawned and after_bw repaired profile damage; never replay."""
+
+    def __init__(self, cause: VaultLockedError) -> None:
+        self.cause = cause
+        super().__init__(cause.reason)
 
 
 class BitwardenCLIAdapter:
@@ -548,6 +577,7 @@ class BitwardenCLIAdapter:
         self._last_sync_started_at: float | None = None
         self._last_sync_completed_at: float | None = None
         self._sync_ok: bool = False
+        self._sync_timed_out: bool = False
         self._last_health_state: str = "locked"
         self._recovery_backoff_until: float = 0.0
         self._unlock_count: int = 0
@@ -559,6 +589,8 @@ class BitwardenCLIAdapter:
         self._index: dict[str, list[str]] | None = None
         self._index_built_at: float | None = None
         self._agent_folder_id: str | None = None
+        self._op_deadline: float | None = None
+        self._op_cancel_event: threading.Event | None = None
         self._bg_stop = threading.Event()
         self._bg_thread: threading.Thread | None = None
         self.background_sync_count: int = 0
@@ -647,6 +679,34 @@ class BitwardenCLIAdapter:
             self._profile_refused()
             raise VaultUnavailableError("profile_guard_failed") from exc
 
+    def _invalidate_vault_caches_locked(self) -> None:
+        self._index = None
+        self._index_built_at = None
+        self._agent_folder_id = None
+
+    def _invalidate_session_and_caches_locked(self) -> None:
+        self._session = None
+        self._sync_ok = False
+        self._sync_timed_out = False
+        self._invalidate_vault_caches_locked()
+
+    def _on_terminal_vault_locked(self, exc: VaultLockedError) -> None:
+        self._invalidate_session_and_caches_locked()
+        if exc.reason != "recovery_backoff":
+            self._last_health_state = exc.health_state
+
+    def _check_op_liveness_locked(self) -> float | None:
+        cancel_event = getattr(self, "_op_cancel_event", None)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("cancelled_before_write")
+        op_deadline = getattr(self, "_op_deadline", None)
+        if op_deadline is not None:
+            rem = op_deadline - self._clock.monotonic()
+            if rem <= 0:
+                raise VaultUnavailableError("read_timeout")
+            return rem
+        return None
+
     def _run_bw(
         self,
         args: list[str],
@@ -661,19 +721,28 @@ class BitwardenCLIAdapter:
         # sure the last-known-good copy holds the current authenticated
         # profile.  After any command: restore it when bw damaged data.json.
         self._guard_before_bw_locked(command)
+        rem = self._check_op_liveness_locked()
+        if rem is not None and rem < timeout:
+            timeout = rem
+        spawn_err: VaultError | None = None
         try:
             rc, stdout, stderr = self._spawn_bw(
                 args, timeout=timeout, session=session, master=master, input_bytes=input_bytes
             )
-        except VaultError:
-            self._profile_after_bw(command)
-            raise
+        except VaultError as exc:
+            spawn_err = exc
         if self._profile_after_bw(command):
             # bw damaged data.json (and the backup restored it, when one was
-            # usable): whatever session or state this call produced is gone,
-            # and the caller's single recovery (status, unlock, sync) retries
-            # against the repaired profile or reports the CLI's own answer.
-            raise VaultLockedError("session_invalidated")
+            # usable): clear sync freshness and caches, and give profile damage
+            # precedence over a child timeout/output error.
+            self._sync_ok = False
+            self._sync_timed_out = False
+            self._invalidate_vault_caches_locked()
+            if spawn_err is not None:
+                self._session = None
+            raise VaultLockedError("profile_repaired")
+        if spawn_err is not None:
+            raise spawn_err
         return int(rc), stdout, stderr
 
     def _profile_after_bw(self, command: str) -> bool:
@@ -694,6 +763,8 @@ class BitwardenCLIAdapter:
         refusal itself and keeps reporting it.
         """
         self._sync_ok = False
+        self._sync_timed_out = False
+        self._invalidate_vault_caches_locked()
         self._last_health_state = "vault_unavailable"
         self._invalidate_health_cache()
 
@@ -737,12 +808,21 @@ class BitwardenCLIAdapter:
             raise VaultUnavailableError("bw_timeout") from None
         return int(rc), stdout, stderr
 
-    def _acquire_op_lock_until(self, deadline: float) -> None:
+    def _acquire_op_lock_until(
+        self, deadline: float, *, cancel_event: threading.Event | None = None
+    ) -> None:
         """Acquire the in-process lock without crossing the request deadline."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("cancelled_before_write")
         remaining = self._step_timeout(deadline, float("inf"))
         wall_deadline = time.monotonic() + remaining
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RequestCancelledError("cancelled_before_write")
             if self._op_lock.acquire(blocking=False):
+                if cancel_event is not None and cancel_event.is_set():
+                    self._op_lock.release()
+                    raise RequestCancelledError("cancelled_before_write")
                 if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
                     self._op_lock.release()
                     raise VaultUnavailableError("read_timeout")
@@ -752,8 +832,14 @@ class BitwardenCLIAdapter:
             time.sleep(min(LOCK_WAIT_SECONDS, max(0.0, wall_deadline - time.monotonic())))
 
     def _acquire_profile_flock(
-        self, *, blocking: bool = True, deadline: float | None = None
+        self,
+        *,
+        blocking: bool = True,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> int:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("cancelled_before_write")
         flags = os.O_RDWR | os.O_CREAT
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
@@ -766,8 +852,13 @@ class BitwardenCLIAdapter:
                 remaining = self._step_timeout(deadline, float("inf"))
                 wall_deadline = time.monotonic() + remaining
                 while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RequestCancelledError("cancelled_before_write")
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        if cancel_event is not None and cancel_event.is_set():
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                            raise RequestCancelledError("cancelled_before_write")
                         if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
                             fcntl.flock(fd, fcntl.LOCK_UN)
                             raise VaultUnavailableError("read_timeout")
@@ -884,6 +975,8 @@ class BitwardenCLIAdapter:
     def _ensure_session_locked(self, deadline: float) -> str:
         now = self._clock.monotonic()
         if now < self._recovery_backoff_until:
+            self._sync_ok = False
+            self._sync_timed_out = False
             raise VaultLockedError("recovery_backoff")
 
         if self._session is not None:
@@ -901,13 +994,31 @@ class BitwardenCLIAdapter:
 
     def _sync_locked(self, deadline: float) -> None:
         sync_started = self._clock.monotonic()
-        rc, stdout, stderr = self._run_bw(
-            ["sync", "--nointeraction"],
-            timeout=self._step_timeout(deadline, BW_SYNC_TIMEOUT),
-            session=self._session,
-        )
+        self._invalidate_vault_caches_locked()
+        try:
+            rc, stdout, stderr = self._run_bw(
+                ["sync", "--nointeraction"],
+                timeout=self._step_timeout(deadline, BW_SYNC_TIMEOUT),
+                session=self._session,
+            )
+        except (VaultLowDiskError, RequestCancelledError):
+            raise
+        except VaultUnavailableError as exc:
+            if exc.reason in ("bw_timeout", "read_timeout"):
+                self._sync_timed_out = True
+            else:
+                self._sync_ok = False
+                self._sync_timed_out = False
+            raise
+        except VaultError:
+            self._sync_ok = False
+            self._sync_timed_out = False
+            raise
+        finally:
+            self._invalidate_vault_caches_locked()
         if rc != 0:
             self._sync_ok = False
+            self._sync_timed_out = False
             if _is_session_invalidated_output(stderr, stdout):
                 raise VaultLockedError("session_invalidated")
             self._last_health_state = "vault_unavailable"
@@ -915,13 +1026,11 @@ class BitwardenCLIAdapter:
         self._last_sync_started_at = sync_started
         self._last_sync_completed_at = self._clock.monotonic()
         self._sync_ok = True
+        self._sync_timed_out = False
         self._last_health_state = "ready"
 
     def _recover_once_locked(self, deadline: float) -> None:
-        self._session = None
-        self._index = None
-        self._agent_folder_id = None
-        self._sync_ok = False
+        self._invalidate_session_and_caches_locked()
         try:
             self._check_status_locked(deadline)
             self._unlock_locked(deadline)
@@ -938,18 +1047,25 @@ class BitwardenCLIAdapter:
 
     def _index_usable(self) -> bool:
         ttl = self._config.item_index_ttl_seconds
-        return (
-            ttl > 0
-            and self._index is not None
-            and self._index_built_at is not None
-            and (self._clock.monotonic() - self._index_built_at) < ttl
-        )
+        if (
+            ttl <= 0
+            or not self._sync_ok
+            or self._index is None
+            or self._index_built_at is None
+            or (self._clock.monotonic() - self._index_built_at) >= ttl
+        ):
+            return False
+        if (
+            self._last_sync_completed_at is not None
+            and self._index_built_at < self._last_sync_completed_at
+        ):
+            return False
+        return True
 
-    def _list_summaries_locked(self, deadline: float) -> list[ItemSummary]:
-        """Return value-free metadata for every live item and refresh the name index.
+    def _list_items_locked(self, deadline: float) -> tuple[list[ItemSummary], list[str]]:
+        """List value-free live item summaries plus every live item name (even without an ID).
 
-        Deleted (trashed) items are excluded.  Only identifiers, names, types,
-        and usernames are retained; the raw records are dropped immediately.
+        Deleted (trashed) items are excluded.  Raw records are dropped promptly.
         """
         rc, stdout, stderr = self._run_bw(
             ["list", "items", "--nointeraction"],
@@ -967,6 +1083,20 @@ class BitwardenCLIAdapter:
         if not isinstance(raw_items, list):
             raise VaultUnavailableError("list_items_invalid_shape")
 
+        live_names: list[str] = []
+        idless_names: list[str] = []
+        for entry in raw_items:
+            if (
+                not isinstance(entry, dict)
+                or entry.get("deletedDate")
+                or not isinstance(entry.get("name"), str)
+            ):
+                continue
+            live_names.append(entry["name"])
+            raw_id = entry.get("id")
+            if not isinstance(raw_id, str) or not raw_id:
+                idless_names.append(entry["name"])
+
         summaries = summarize_live_items(raw_items)
         del raw_items
         del stdout
@@ -975,9 +1105,19 @@ class BitwardenCLIAdapter:
             by_name: dict[str, list[str]] = {}
             for summary in summaries:
                 by_name.setdefault(summary.name, []).append(summary.item_id)
+            for missing_id_name in idless_names:
+                by_name.setdefault(missing_id_name, []).append("")
             self._index = by_name
             self._index_built_at = self._clock.monotonic()
+        return summaries, live_names
+
+    def _list_summaries_locked(self, deadline: float) -> list[ItemSummary]:
+        summaries, _live_names = self._list_items_locked(deadline)
         return summaries
+
+    def _list_live_names_locked(self, deadline: float) -> list[str]:
+        _summaries, live_names = self._list_items_locked(deadline)
+        return live_names
 
     def _get_item_by_id_locked(self, item_id: str, deadline: float) -> dict[str, Any]:
         """Fetch one full item by id; the caller drops it as soon as possible."""
@@ -1037,7 +1177,7 @@ class BitwardenCLIAdapter:
         if use_index and match_username is None and self._index_usable():
             assert self._index is not None
             ids = self._index.get(name, [])
-            if len(ids) != 1:
+            if len(ids) != 1 or not ids[0]:
                 raise _StaleIndex()
             rc, item_stdout, item_stderr = self._run_bw(
                 ["get", "item", ids[0], "--nointeraction"],
@@ -1098,44 +1238,30 @@ class BitwardenCLIAdapter:
             self._health_cached_result = None
             self._health_cached_at = None
 
-    def _effective_sync_health_max_age(self) -> float:
-        """Maximum sync age considered fresh for /health without spawning a probe.
-
-        At least as wide as ``fetch_sync_max_age_seconds`` and, when the
-        background warmer is enabled, one full warmer interval plus its bounded
-        sync duration so /health neither spawns doomed 10 s sync probes between
-        background syncs nor flips to 503 busy while a normal background sync
-        is in flight.
-        """
-        max_age = float(self._config.sync_health_max_age_seconds)
-        fetch_max_age = float(self._config.fetch_sync_max_age_seconds)
-        if fetch_max_age > max_age:
-            max_age = fetch_max_age
-        bg_interval = float(self._config.background_sync_interval_seconds)
-        if bg_interval > 0:
-            bg_window = bg_interval + min(
-                BW_SYNC_TIMEOUT, float(self._config.read_timeout_seconds)
-            )
-            if bg_window > max_age:
-                max_age = bg_window
-        return max_age
+    def _warmer_running(self) -> bool:
+        thread = self._bg_thread
+        return (
+            float(self._config.background_sync_interval_seconds) > 0
+            and not self._bg_stop.is_set()
+            and thread is not None
+            and thread.is_alive()
+        )
 
     def _sync_fresh_for_health(self, now: float) -> bool:
-        """Whether the last successful sync is young enough to answer /health from without probing.
+        """Whether the last successful sync is young enough to answer /health ``ready`` without probing.
 
-        Never while the disk floor is refusing profile writes or after the
-        guard refused the profile itself (both clear the sync): a recent sync
-        says nothing about whether the broker can still operate, so in that
-        state the floor or the guard is probed again, which is also how the
-        state recovers by itself once space is freed or the profile is put
-        right.
+        Strictly honors ``sync_health_max_age_seconds`` and never answers
+        ``ready`` while low-disk, after a profile-guard refusal, or after a
+        sync timeout degraded freshness.
         """
         return (
             self._last_health_state != "low_disk"
             and self._session is not None
             and self._sync_ok
+            and not getattr(self, "_sync_timed_out", False)
             and self._last_sync_completed_at is not None
-            and (now - self._last_sync_completed_at) < self._effective_sync_health_max_age()
+            and (now - self._last_sync_completed_at)
+            < float(self._config.sync_health_max_age_seconds)
         )
 
     def _sync_within_slow_grace(self, now: float) -> bool:
@@ -1150,12 +1276,35 @@ class BitwardenCLIAdapter:
             and (now - self._last_sync_completed_at) < grace
         )
 
+    def _sync_covered_by_warmer_for_health(self, now: float) -> bool:
+        """Whether an active, non-degraded background warmer covers /health as ``ready_stale_sync``.
+
+        Avoids doomed 10 s health probes between background syncs ONLY when
+        ``garak-bg-sync`` is actually running, ``health_slow_sync_grace_seconds > 0``,
+        and the most recent sync succeeded without timing out.
+        """
+        if (
+            not self._warmer_running()
+            or getattr(self, "_sync_timed_out", False)
+            or not self._sync_within_slow_grace(now)
+        ):
+            return False
+        assert self._last_sync_completed_at is not None
+        warmer_window = max(
+            float(self._config.fetch_sync_max_age_seconds),
+            float(self._config.background_sync_interval_seconds)
+            + min(BW_SYNC_TIMEOUT, float(self._config.read_timeout_seconds)),
+        )
+        return (now - self._last_sync_completed_at) < warmer_window
+
     def _run_health_probe_locked(self) -> tuple[bool, str]:
         now = self._clock.monotonic()
         if now < self._recovery_backoff_until:
             return False, self._last_health_state
         if self._sync_fresh_for_health(now):
             return True, "ready"
+        if self._sync_covered_by_warmer_for_health(now):
+            return True, "ready_stale_sync"
 
         # Short health budget (<= 10s), never the full 105s fetch budget.
         deadline = now + self._config.health_check_timeout_seconds
@@ -1167,12 +1316,14 @@ class BitwardenCLIAdapter:
                 self._recover_once_locked(deadline)
                 self._sync_locked(deadline)
             return True, "ready"
+        except VaultLockedError as exc:
+            self._on_terminal_vault_locked(exc)
+            return False, exc.health_state
         except VaultError as exc:
-            if (
-                getattr(exc, "reason", "") in ("bw_timeout", "read_timeout")
-                and self._sync_within_slow_grace(self._clock.monotonic())
-            ):
-                return True, "ready_stale_sync"
+            if getattr(exc, "reason", "") in ("bw_timeout", "read_timeout"):
+                self._sync_timed_out = True
+                if self._sync_within_slow_grace(self._clock.monotonic()):
+                    return True, "ready_stale_sync"
             self._last_health_state = exc.health_state
             return False, exc.health_state
 
@@ -1294,29 +1445,34 @@ class BitwardenCLIAdapter:
         try:
             flock_fd = self._acquire_profile_flock(deadline=deadline)
             try:
-                self._ensure_session_locked(deadline)
                 try:
-                    skipped_sync = self._sync_for_read_locked(deadline, arrival_monotonic)
+                    self._ensure_session_locked(deadline)
                     try:
+                        skipped_sync = self._sync_for_read_locked(deadline, arrival_monotonic)
+                        try:
+                            return lookup()
+                        except _StaleIndex:
+                            retry = True
+                        except ItemNotFoundError:
+                            # Only retry when this answer came from reused state.
+                            retry = skipped_sync
+                            if not retry:
+                                raise
+                        if retry:
+                            self._index = None
+                            self._index_built_at = None
+                            if skipped_sync:
+                                self._sync_locked(deadline)
+                            return lookup()
+                        raise AssertionError("unreachable")
+                    except VaultLockedError:
+                        # Single serialized recovery under the same lock, then sync + lookup.
+                        self._recover_once_locked(deadline)
+                        self._sync_locked(deadline)
                         return lookup()
-                    except _StaleIndex:
-                        retry = True
-                    except ItemNotFoundError:
-                        # Only retry when this answer came from reused state.
-                        retry = skipped_sync
-                        if not retry:
-                            raise
-                    if retry:
-                        self._index = None
-                        if skipped_sync:
-                            self._sync_locked(deadline)
-                        return lookup()
-                    raise AssertionError("unreachable")
-                except VaultLockedError:
-                    # Single serialized recovery under the same lock, then sync + lookup.
-                    self._recover_once_locked(deadline)
-                    self._sync_locked(deadline)
-                    return lookup()
+                except VaultLockedError as exc:
+                    self._on_terminal_vault_locked(exc)
+                    raise
             finally:
                 self._invalidate_health_cache()
                 assert flock_fd is not None
@@ -1369,33 +1525,61 @@ class BitwardenCLIAdapter:
         item: dict[str, Any],
         *,
         timeout_seconds: float,
+        deadline: float | None = None,
         arrival_monotonic: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
-        now = self._clock.monotonic()
-        deadline = (now if arrival_monotonic is None else arrival_monotonic) + timeout_seconds
-        self._acquire_op_lock_until(deadline)
+        if deadline is not None:
+            effective_deadline = deadline
+        else:
+            now = self._clock.monotonic()
+            effective_deadline = (
+                now if arrival_monotonic is None else arrival_monotonic
+            ) + timeout_seconds
+        self._acquire_op_lock_until(effective_deadline, cancel_event=cancel_event)
         flock_fd: int | None = None
-        state: dict[str, bool] = {}
         try:
-            flock_fd = self._acquire_profile_flock(deadline=deadline)
+            flock_fd = self._acquire_profile_flock(
+                deadline=effective_deadline, cancel_event=cancel_event
+            )
+            self._op_deadline = effective_deadline
+            self._op_cancel_event = cancel_event
             try:
-                # Refuse a profile write below the disk floor at once before any
-                # read-only listing runs when sync reuse is active.
-                self._guard_before_bw_locked("create")
-                self._ensure_session_locked(deadline)
                 try:
-                    self._sync_before_create_locked(deadline, arrival_monotonic)
-                    self._create_item_locked(
-                        item, deadline=deadline, use_index=True, state=state
-                    )
-                except VaultLockedError:
-                    self._agent_folder_id = None
-                    self._recover_once_locked(deadline)
-                    self._sync_locked(deadline)
-                    self._create_item_locked(
-                        item, deadline=deadline, use_index=False, state=state
-                    )
+                    # Refuse a profile write below the disk floor at once before any
+                    # read-only listing runs when sync reuse is active.
+                    self._guard_before_bw_locked("create")
+                    self._check_op_liveness_locked()
+                    self._ensure_session_locked(effective_deadline)
+                    try:
+                        self._sync_before_create_locked(
+                            effective_deadline, arrival_monotonic
+                        )
+                        self._create_item_locked(
+                            item,
+                            deadline=effective_deadline,
+                            use_index=True,
+                            allow_folder_heal=True,
+                        )
+                    except VaultLockedError:
+                        self._agent_folder_id = None
+                        self._recover_once_locked(effective_deadline)
+                        self._sync_locked(effective_deadline)
+                        self._create_item_locked(
+                            item,
+                            deadline=effective_deadline,
+                            use_index=False,
+                            allow_folder_heal=False,
+                        )
+                except _UncertainMutationVaultLocked as uncertain:
+                    self._on_terminal_vault_locked(uncertain.cause)
+                    raise uncertain.cause from None
+                except VaultLockedError as exc:
+                    self._on_terminal_vault_locked(exc)
+                    raise
             finally:
+                self._op_deadline = None
+                self._op_cancel_event = None
                 self._invalidate_health_cache()
                 assert flock_fd is not None
                 self._release_profile_flock(flock_fd)
@@ -1412,19 +1596,23 @@ class BitwardenCLIAdapter:
             session=self._session,
         )
         if rc != 0:
+            self._agent_folder_id = None
             if _is_session_invalidated_output(err, out):
                 raise VaultLockedError("session_invalidated")
             raise VaultUnavailableError("create_operation_failed")
         try:
             folders = parse_bw_json(out, expected_start="[")
         except Exception as exc:
+            self._agent_folder_id = None
             raise VaultUnavailableError("invalid_folders") from exc
         if not isinstance(folders, list):
+            self._agent_folder_id = None
             raise VaultUnavailableError("invalid_folders")
         matches = [
             f for f in folders if isinstance(f, dict) and f.get("name") == "agent-created"
         ]
         if len(matches) > 1:
+            self._agent_folder_id = None
             raise VaultUnavailableError("ambiguous_folder")
         if matches:
             folder = matches[0]
@@ -1436,22 +1624,69 @@ class BitwardenCLIAdapter:
                 input_bytes=_encode_bw_payload({"name": "agent-created"}),
             )
             if rc != 0:
+                self._agent_folder_id = None
                 if _is_session_invalidated_output(folder_err, folder_out):
                     raise VaultLockedError("session_invalidated")
                 raise VaultUnavailableError("create_operation_failed")
             try:
                 folder = parse_bw_json(folder_out, expected_start="{")
             except Exception as exc:
+                self._agent_folder_id = None
                 raise VaultUnavailableError("invalid_folder") from exc
         if (
             not isinstance(folder, dict)
+            or folder.get("name") not in (None, "agent-created")
             or not isinstance(folder.get("id"), str)
             or not folder["id"]
         ):
+            self._agent_folder_id = None
             raise VaultUnavailableError("invalid_folder")
         folder_id = folder["id"]
         self._agent_folder_id = folder_id
         return folder_id, False
+
+    def _spawn_create_item_locked(
+        self,
+        item: dict[str, Any],
+        *,
+        folder_id: str,
+        deadline: float,
+    ) -> tuple[int, bytes, bytes]:
+        payload = dict(item, folderId=folder_id)
+        encoded = _encode_bw_payload(payload)
+        del payload
+        # Always drop the name->UUID index across and after bw create item so no
+        # caller can resolve through an unverified in-place entry.
+        self._index = None
+        self._index_built_at = None
+        try:
+            rc, create_out, create_err = self._run_bw(
+                ["create", "item", "--nointeraction"],
+                timeout=self._step_timeout(deadline, BW_EDIT_TIMEOUT),
+                session=self._session,
+                input_bytes=encoded,
+            )
+            return rc, create_out, create_err
+        except (VaultLowDiskError, RequestCancelledError):
+            self._agent_folder_id = None
+            raise
+        except VaultLockedError as exc:
+            # _run_bw raises VaultLockedError only when after_bw detected/repaired
+            # profile damage AFTER _spawn_bw ran; never replay bw create item.
+            self._invalidate_vault_caches_locked()
+            self._sync_ok = False
+            raise _UncertainMutationVaultLocked(exc) from None
+        except VaultUnavailableError as exc:
+            self._invalidate_vault_caches_locked()
+            if exc.reason != "read_timeout":
+                self._sync_ok = False
+            raise
+        except Exception:
+            self._invalidate_vault_caches_locked()
+            self._sync_ok = False
+            raise
+        finally:
+            del encoded
 
     def _create_item_locked(
         self,
@@ -1459,7 +1694,7 @@ class BitwardenCLIAdapter:
         *,
         deadline: float,
         use_index: bool,
-        state: dict[str, bool],
+        allow_folder_heal: bool,
     ) -> None:
         wanted = item["name"].strip().casefold()
         if use_index and self._index_usable():
@@ -1468,76 +1703,68 @@ class BitwardenCLIAdapter:
                 existing.strip().casefold() == wanted for existing in self._index
             )
         else:
-            summaries = self._list_summaries_locked(deadline)
+            live_names = self._list_live_names_locked(deadline)
             try:
                 has_duplicate = any(
-                    summary.name.strip().casefold() == wanted for summary in summaries
+                    existing.strip().casefold() == wanted for existing in live_names
                 )
             finally:
-                del summaries
+                del live_names
         if has_duplicate:
-            if state.get("attempted"):
-                return
             raise FileExistsError("duplicate_item")
 
         folder_id, used_cached_folder = self._resolve_agent_folder_id_locked(deadline)
-        payload = dict(item, folderId=folder_id)
-        encoded = _encode_bw_payload(payload)
-        del payload
+        rc, create_out, create_err = self._spawn_create_item_locked(
+            item, folder_id=folder_id, deadline=deadline
+        )
+        if rc == 0:
+            del create_out, create_err
+            return
 
-        prev_index = self._index
-        self._index = None
-        state["attempted"] = True
-        try:
-            rc, create_out, create_err = self._run_bw(
-                ["create", "item", "--nointeraction"],
-                timeout=self._step_timeout(deadline, BW_EDIT_TIMEOUT),
-                session=self._session,
-                input_bytes=encoded,
+        # Non-zero exit from bw create item: always drop the cached folder ID and index.
+        self._invalidate_vault_caches_locked()
+        if _is_session_invalidated_output(create_err, create_out):
+            del create_out, create_err
+            self._sync_ok = False
+            raise VaultLockedError("session_invalidated")
+
+        if (
+            allow_folder_heal
+            and used_cached_folder
+            and _is_missing_folder_output(create_err, create_out)
+        ):
+            del create_out, create_err
+            # Refresh upstream state and recheck both item-name and folder
+            # uniqueness before replaying against a recreated folder.
+            self._sync_locked(deadline)
+            live_names = self._list_live_names_locked(deadline)
+            try:
+                if any(existing.strip().casefold() == wanted for existing in live_names):
+                    raise FileExistsError("duplicate_item")
+            finally:
+                del live_names
+            healed_folder_id, _ = self._resolve_agent_folder_id_locked(deadline)
+            if healed_folder_id == folder_id:
+                self._invalidate_vault_caches_locked()
+                self._sync_ok = False
+                raise VaultUnavailableError("create_operation_failed")
+            rc, create_out, create_err = self._spawn_create_item_locked(
+                item, folder_id=healed_folder_id, deadline=deadline
             )
-            if (
-                rc != 0
-                and used_cached_folder
-                and not _is_session_invalidated_output(create_err, create_out)
-            ):
-                self._agent_folder_id = None
-                folder_id, _ = self._resolve_agent_folder_id_locked(deadline)
-                del encoded
-                payload = dict(item, folderId=folder_id)
-                encoded = _encode_bw_payload(payload)
-                del payload
-                rc, create_out, create_err = self._run_bw(
-                    ["create", "item", "--nointeraction"],
-                    timeout=self._step_timeout(deadline, BW_EDIT_TIMEOUT),
-                    session=self._session,
-                    input_bytes=encoded,
-                )
-        finally:
-            del encoded
-
-        if rc != 0:
-            state["attempted"] = False
+            if rc == 0:
+                del create_out, create_err
+                return
+            self._invalidate_vault_caches_locked()
+            self._sync_ok = False
             if _is_session_invalidated_output(create_err, create_out):
+                del create_out, create_err
                 raise VaultLockedError("session_invalidated")
-            self._agent_folder_id = None
+            del create_out, create_err
             raise VaultUnavailableError("create_operation_failed")
 
-        created_id: str | None = None
-        try:
-            created = parse_bw_json(create_out, expected_start="{")
-            if isinstance(created, dict):
-                raw_id = created.get("id")
-                if isinstance(raw_id, str) and raw_id:
-                    created_id = raw_id
-                self._release_item(created)
-        except Exception:
-            created_id = None
-        finally:
-            del create_out
-
-        if prev_index is not None and created_id is not None:
-            prev_index.setdefault(item["name"], []).append(created_id)
-            self._index = prev_index
+        del create_out, create_err
+        self._sync_ok = False
+        raise VaultUnavailableError("create_operation_failed")
 
     def rename_item(
         self,
@@ -1547,6 +1774,8 @@ class BitwardenCLIAdapter:
         timeout_seconds: float,
         match_username: str | None = None,
         item_id: str | None = None,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, str]:
         """Rename exactly one live item, changing nothing but its name.
 
@@ -1555,39 +1784,51 @@ class BitwardenCLIAdapter:
         name index is dropped before the post-edit sync so no later request
         can resolve through the stale mapping.
         """
-        deadline = self._clock.monotonic() + timeout_seconds
-        self._acquire_op_lock_until(deadline)
+        effective_deadline = (
+            (self._clock.monotonic() + timeout_seconds) if deadline is None else deadline
+        )
+        self._acquire_op_lock_until(effective_deadline, cancel_event=cancel_event)
         flock_fd: int | None = None
         state: dict[str, str] = {}
         try:
-            flock_fd = self._acquire_profile_flock(deadline=deadline)
+            flock_fd = self._acquire_profile_flock(
+                deadline=effective_deadline, cancel_event=cancel_event
+            )
+            self._op_deadline = effective_deadline
+            self._op_cancel_event = cancel_event
             try:
-                self._ensure_session_locked(deadline)
                 try:
-                    # ``bw edit`` rewrites the whole item.  Always sync first so
-                    # the edit can never overwrite a newer upstream change with
-                    # stale content.
-                    self._sync_locked(deadline)
-                    return self._rename_locked(
-                        deadline,
-                        name=name,
-                        new_name=new_name,
-                        match_username=match_username,
-                        item_id=item_id,
-                        state=state,
-                    )
-                except VaultLockedError:
-                    self._recover_once_locked(deadline)
-                    self._sync_locked(deadline)
-                    return self._rename_locked(
-                        deadline,
-                        name=name,
-                        new_name=new_name,
-                        match_username=match_username,
-                        item_id=item_id,
-                        state=state,
-                    )
+                    self._ensure_session_locked(effective_deadline)
+                    try:
+                        # ``bw edit`` rewrites the whole item.  Always sync first so
+                        # the edit can never overwrite a newer upstream change with
+                        # stale content.
+                        self._sync_locked(effective_deadline)
+                        return self._rename_locked(
+                            effective_deadline,
+                            name=name,
+                            new_name=new_name,
+                            match_username=match_username,
+                            item_id=item_id,
+                            state=state,
+                        )
+                    except VaultLockedError:
+                        self._recover_once_locked(effective_deadline)
+                        self._sync_locked(effective_deadline)
+                        return self._rename_locked(
+                            effective_deadline,
+                            name=name,
+                            new_name=new_name,
+                            match_username=match_username,
+                            item_id=item_id,
+                            state=state,
+                        )
+                except VaultLockedError as exc:
+                    self._on_terminal_vault_locked(exc)
+                    raise
             finally:
+                self._op_deadline = None
+                self._op_cancel_event = None
                 self._invalidate_health_cache()
                 assert flock_fd is not None
                 self._release_profile_flock(flock_fd)
@@ -1642,18 +1883,29 @@ class BitwardenCLIAdapter:
         # A mutation is about to be attempted: the name->UUID index must not
         # outlive it, whether the edit succeeds, fails, or the session drops.
         self._index = None
-        rc, edit_stdout, edit_stderr = self._run_bw(
-            ["edit", "item", target_id, "--nointeraction"],
-            timeout=self._step_timeout(deadline, BW_EDIT_TIMEOUT),
-            session=self._session,
-            input_bytes=encoded,
-        )
-        del encoded
+        self._index_built_at = None
+        try:
+            rc, edit_stdout, edit_stderr = self._run_bw(
+                ["edit", "item", target_id, "--nointeraction"],
+                timeout=self._step_timeout(deadline, BW_EDIT_TIMEOUT),
+                session=self._session,
+                input_bytes=encoded,
+            )
+        except VaultUnavailableError as exc:
+            if exc.reason != "read_timeout":
+                self._sync_ok = False
+            raise
+        finally:
+            del encoded
         if rc != 0:
             if _is_session_invalidated_output(edit_stderr, edit_stdout):
                 raise VaultLockedError("session_invalidated")
+            self._sync_ok = False
             raise VaultUnavailableError("edit_operation_failed")
         del edit_stdout
+        # Once the edit has committed upstream, do not abort post-edit sync as
+        # cancelled_before_write if the client disconnects afterwards.
+        self._op_cancel_event = None
         self._sync_locked(deadline)
         return {"item_id": target_id, "old_name": name, "new_name": new_name}
 
@@ -1671,14 +1923,18 @@ class BitwardenCLIAdapter:
         try:
             flock_fd = self._acquire_profile_flock(deadline=deadline)
             try:
-                self._ensure_session_locked(deadline)
                 try:
-                    self._sync_for_read_locked(deadline, arrival_monotonic)
-                    return self._catalog_locked(deadline, include_collections)
-                except VaultLockedError:
-                    self._recover_once_locked(deadline)
-                    self._sync_locked(deadline)
-                    return self._catalog_locked(deadline, include_collections)
+                    self._ensure_session_locked(deadline)
+                    try:
+                        self._sync_for_read_locked(deadline, arrival_monotonic)
+                        return self._catalog_locked(deadline, include_collections)
+                    except VaultLockedError:
+                        self._recover_once_locked(deadline)
+                        self._sync_locked(deadline)
+                        return self._catalog_locked(deadline, include_collections)
+                except VaultLockedError as exc:
+                    self._on_terminal_vault_locked(exc)
+                    raise
             finally:
                 self._invalidate_health_cache()
                 assert flock_fd is not None
@@ -1788,11 +2044,20 @@ class BitwardenCLIAdapter:
                 self._last_health_state = exc.health_state
                 self.background_sync_failures += 1
             except VaultUnavailableError as exc:
-                if exc.reason not in ("bw_timeout", "read_timeout"):
+                if exc.reason in ("bw_timeout", "read_timeout"):
+                    self._sync_timed_out = True
+                else:
                     self._sync_ok = False
+                    self._sync_timed_out = False
+                self.background_sync_failures += 1
+            except VaultLockedError:
+                self._sync_ok = False
+                self._sync_timed_out = False
+                self._invalidate_vault_caches_locked()
                 self.background_sync_failures += 1
             except Exception:
                 self._sync_ok = False
+                self._sync_timed_out = False
                 self.background_sync_failures += 1
             finally:
                 self._invalidate_health_cache()
@@ -1804,6 +2069,9 @@ class BitwardenCLIAdapter:
     def lock_on_shutdown(self) -> None:
         """Orderly stop: lock the private profile and discard BW_SESSION (never logout)."""
         self._bg_stop.set()
+        bg_thread = self._bg_thread
+        if bg_thread is not None and bg_thread is not threading.current_thread():
+            bg_thread.join(timeout=2.0)
         with self._op_lock:
             flock_fd = self._acquire_profile_flock()
             try:
@@ -1816,10 +2084,7 @@ class BitwardenCLIAdapter:
                 except VaultError:
                     pass
                 finally:
-                    self._session = None
-                    self._index = None
-                    self._agent_folder_id = None
-                    self._sync_ok = False
+                    self._invalidate_session_and_caches_locked()
                     self._last_health_state = "locked"
             finally:
                 self._release_profile_flock(flock_fd)
@@ -2231,15 +2496,27 @@ class FakeVaultAdapter:
         finally:
             self._op_lock.release()
 
-    def _acquire_until(self, deadline: float) -> None:
+    def _acquire_until(
+        self, deadline: float, *, cancel_event: threading.Event | None = None
+    ) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("cancelled_before_write")
         initial_remaining = deadline - self._clock.monotonic()
         if initial_remaining <= 0:
             raise VaultUnavailableError("read_timeout")
         wall_deadline = time.monotonic() + initial_remaining
         while not self._op_lock.acquire(blocking=False):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RequestCancelledError("cancelled_before_write")
             if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
                 raise VaultUnavailableError("read_timeout")
             time.sleep(min(LOCK_WAIT_SECONDS, max(0.0, wall_deadline - time.monotonic())))
+        if cancel_event is not None and cancel_event.is_set():
+            self._op_lock.release()
+            raise RequestCancelledError("cancelled_before_write")
+        if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
+            self._op_lock.release()
+            raise VaultUnavailableError("read_timeout")
 
     def rename_item(
         self,
@@ -2249,21 +2526,28 @@ class FakeVaultAdapter:
         timeout_seconds: float,
         match_username: str | None = None,
         item_id: str | None = None,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, str]:
-        deadline = self._clock.monotonic() + timeout_seconds
+        effective_deadline = (
+            (self._clock.monotonic() + timeout_seconds) if deadline is None else deadline
+        )
 
         def remaining() -> float:
-            rem = deadline - self._clock.monotonic()
+            if cancel_event is not None and cancel_event.is_set():
+                raise RequestCancelledError("cancelled_before_write")
+            rem = effective_deadline - self._clock.monotonic()
             if rem <= 0:
                 raise VaultUnavailableError("read_timeout")
             return rem
 
-        self._acquire_until(deadline)
+        self._acquire_until(effective_deadline, cancel_event=cancel_event)
         try:
             try:
-                self._ensure_session_locked(deadline)
+                self._ensure_session_locked(effective_deadline)
                 try:
                     self._sync_locked(remaining())
+                    remaining()
                     return self._rename_locked(
                         name=name,
                         new_name=new_name,
@@ -2271,8 +2555,9 @@ class FakeVaultAdapter:
                         item_id=item_id,
                     )
                 except VaultLockedError:
-                    self._recover_once_locked(deadline)
+                    self._recover_once_locked(effective_deadline)
                     self._sync_locked(remaining())
+                    remaining()
                     return self._rename_locked(
                         name=name,
                         new_name=new_name,

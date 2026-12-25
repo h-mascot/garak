@@ -26,6 +26,7 @@ from garak.errors import (
     AuditUnavailableError,
     ItemNotFoundError,
     KeyNotFoundError,
+    RequestCancelledError,
     StateUnavailableError,
     TargetNameExistsError,
     UnsupportedValueError,
@@ -233,6 +234,10 @@ def _validate_optional_text(
     trimmed = value.strip()
     if not trimmed:
         raise ValueError(f"invalid_{label}")
+    try:
+        trimmed.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"invalid_{label}") from exc
     if len(trimmed) > max_chars:
         raise ValueError(f"{label}_too_long")
     return trimmed
@@ -674,13 +679,23 @@ class GarakService:
         self.audit.close()
         self.keystore.close()
 
-    def _acquire_lock_until(self, lock: threading.Lock, deadline: float) -> None:
+    def _acquire_lock_until(
+        self,
+        lock: threading.Lock,
+        deadline: float,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         """Acquire a request-path lock without extending its deadline."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("cancelled_before_write")
         remaining = deadline - self.clock.monotonic()
         if remaining <= 0:
             raise VaultUnavailableError("read_timeout")
         wall_deadline = time.monotonic() + remaining
         while not lock.acquire(blocking=False):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RequestCancelledError("cancelled_before_write")
             if self.clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
                 raise VaultUnavailableError("read_timeout")
             time.sleep(
@@ -690,13 +705,22 @@ class GarakService:
                     max(0.0, deadline - self.clock.monotonic()),
                 )
             )
+        if cancel_event is not None and cancel_event.is_set():
+            lock.release()
+            raise RequestCancelledError("cancelled_before_write")
         if self.clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
             lock.release()
             raise VaultUnavailableError("read_timeout")
 
     @contextmanager
-    def _lock_until(self, lock: threading.Lock, deadline: float):
-        self._acquire_lock_until(lock, deadline)
+    def _lock_until(
+        self,
+        lock: threading.Lock,
+        deadline: float,
+        *,
+        cancel_event: threading.Event | None = None,
+    ):
+        self._acquire_lock_until(lock, deadline, cancel_event=cancel_event)
         try:
             yield
         finally:
@@ -1496,9 +1520,10 @@ class GarakService:
         rec = auth.record
         try:
             role = self.keystore.get_agent_role(rec.agent_id)
+            authorized = self.keystore.authorize_action(rec, "secret_create")
         except StateUnavailableError:
             return finish(503, "unavailable")
-        if not self.keystore.authorize_action(rec, "secret_create"):
+        if not authorized:
             return finish(403, "forbidden")
         try:
             if not content_type or content_type.split(";", 1)[0].strip().lower() != "application/json" or not raw_body or len(raw_body) > self.config.max_body_bytes:
@@ -1506,9 +1531,13 @@ class GarakService:
             data = json.loads(raw_body.decode("utf-8"), object_pairs_hook=_no_duplicate_keys_hook, parse_constant=_reject_json_constant)
             if not isinstance(data, dict) or set(data) - {"name", "type", "username", "password", "uri", "notes"}:
                 raise ValueError()
+            for field_val in data.values():
+                if not isinstance(field_val, str):
+                    raise ValueError()
+                field_val.encode("utf-8")
             candidate = data.get("name")
             kind = data.get("type")
-            if not isinstance(candidate, str) or not candidate.strip() or _has_control_chars(candidate) or len(candidate.encode()) > self.config.max_item_name_bytes:
+            if not isinstance(candidate, str) or not candidate.strip() or _has_control_chars(candidate) or len(candidate.encode("utf-8")) > self.config.max_item_name_bytes:
                 raise ValueError()
             if kind == "login":
                 if set(data) - {"name", "type", "username", "password", "uri"} or not isinstance(data.get("password"), str) or not data["password"] or any(not isinstance(data[k], str) for k in ("username", "uri") if k in data):
@@ -1541,7 +1570,11 @@ class GarakService:
         except AuditUnavailableError:
             return finish(503, "unavailable")
         try:
-            self._acquire_lock_until(self._release_lock, deadline)
+            self._acquire_lock_until(
+                self._release_lock, deadline, cancel_event=cancel_event
+            )
+        except RequestCancelledError:
+            return finish(499, "cancelled_before_write")
         except VaultUnavailableError:
             return finish(503, "read_timeout")
         try:
@@ -1552,13 +1585,28 @@ class GarakService:
                     return finish(403, "forbidden")
                 if cancel_event is not None and cancel_event.is_set():
                     return finish(499, "cancelled_before_write")
-                with self._lock_until(self._worker_lock, deadline):
+                with self._lock_until(
+                    self._worker_lock, deadline, cancel_event=cancel_event
+                ):
                     if cancel_event is not None and cancel_event.is_set():
                         return finish(499, "cancelled_before_write")
                     remaining = deadline - self.clock.monotonic()
                     if remaining <= 0:
                         raise VaultUnavailableError("read_timeout")
-                    self.vault.create_item(item, timeout_seconds=remaining)
+                    vault_clock = getattr(self.vault, "_clock", None)
+                    vault_deadline = (
+                        deadline
+                        if vault_clock is None or vault_clock is self.clock
+                        else None
+                    )
+                    self.vault.create_item(
+                        item,
+                        timeout_seconds=remaining,
+                        deadline=vault_deadline,
+                        cancel_event=cancel_event,
+                    )
+        except RequestCancelledError:
+            return finish(499, "cancelled_before_write")
         except FileExistsError:
             return finish(409, "conflict")
         except VaultError as exc:
@@ -2345,7 +2393,7 @@ class GarakService:
                 result, outcome = "ok", "renamed"
             elif status == 404:
                 result, outcome = "not_found", "denied"
-            elif status < 500:
+            elif status < 500 and status != 499:
                 result, outcome = "denied", "denied"
             else:
                 result, outcome = "error", "error"
@@ -2419,9 +2467,10 @@ class GarakService:
         # RBAC precedes input parsing, like the create endpoint.
         try:
             role = self.keystore.get_agent_role(rec.agent_id)
+            authorized = self.keystore.authorize_action(rec, "secret_rename")
         except StateUnavailableError:
             return finish(503, "state_unavailable")
-        if not self.keystore.authorize_action(rec, "secret_rename"):
+        if not authorized:
             self._record_verified_denial(rec, peer_ip=peer_ip, request_id=request_id)
             return finish(403, "role_denied")
 
@@ -2450,6 +2499,8 @@ class GarakService:
             return finish(429, "rate_limited", retry_after=retry_after)
         if not self._accepting:
             return finish(503, "shutting_down")
+        if cancel_event is not None and cancel_event.is_set():
+            return finish(499, "cancelled_before_write")
         if not self.audit.is_healthy and not self.audit.probe_and_recover():
             return finish(503, "audit_unavailable")
 
@@ -2479,7 +2530,11 @@ class GarakService:
             return finish(503, "unavailable")
 
         try:
-            self._acquire_lock_until(self._release_lock, deadline)
+            self._acquire_lock_until(
+                self._release_lock, deadline, cancel_event=cancel_event
+            )
+        except RequestCancelledError:
+            return finish(499, "cancelled_before_write")
         except VaultUnavailableError:
             return finish(503, "read_timeout")
         with self._held_lock(self._release_lock):
@@ -2488,12 +2543,17 @@ class GarakService:
             try:
                 current = self.keystore.get_key(rec.key_id)
                 role = self.keystore.get_agent_role(rec.agent_id)
+                authorized = (
+                    current is not None
+                    and not current.is_revoked
+                    and self.keystore.authorize_action(current, "secret_rename")
+                )
             except StateUnavailableError:
                 return finish(503, "state_unavailable")
             if current is None or current.is_revoked:
                 self._record_verified_denial(rec, peer_ip=peer_ip, request_id=request_id)
                 return finish(401, "key_revoked", public_code="unauthorized")
-            if not self.keystore.authorize_action(current, "secret_rename"):
+            if not authorized:
                 self._record_verified_denial(rec, peer_ip=peer_ip, request_id=request_id)
                 return finish(403, "role_denied")
             if not (
@@ -2505,14 +2565,31 @@ class GarakService:
             if cancel_event is not None and cancel_event.is_set():
                 return finish(499, "cancelled_before_write")
             try:
-                with self._lock_until(self._worker_lock, deadline):
+                with self._lock_until(
+                    self._worker_lock, deadline, cancel_event=cancel_event
+                ):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return finish(499, "cancelled_before_write")
+                    remaining = deadline - self.clock.monotonic()
+                    if remaining <= 0:
+                        return finish(503, "read_timeout")
+                    vault_clock = getattr(self.vault, "_clock", None)
+                    vault_deadline = (
+                        deadline
+                        if vault_clock is None or vault_clock is self.clock
+                        else None
+                    )
                     result = self.vault.rename_item(
                         name=name,
                         new_name=new_name,
                         match_username=request.match_username,
                         item_id=request.item_id,
-                        timeout_seconds=deadline - self.clock.monotonic(),
+                        timeout_seconds=remaining,
+                        deadline=vault_deadline,
+                        cancel_event=cancel_event,
                     )
+            except RequestCancelledError:
+                return finish(499, "cancelled_before_write")
             except ItemNotFoundError as exc:
                 return finish(404, exc.reason, public_code="not_found")
             except AmbiguousMatchError as exc:
@@ -2520,7 +2597,8 @@ class GarakService:
             except (TargetNameExistsError, FileExistsError):
                 return finish(409, "target_name_exists")
             except VaultError as exc:
-                return finish(503, exc.health_state)
+                reason = "read_timeout" if exc.reason == "read_timeout" else exc.health_state
+                return finish(503, reason)
         assert result is not None
         renamed_item_id = result["item_id"]
         return finish(200, "ok")

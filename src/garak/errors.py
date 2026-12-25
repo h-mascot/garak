@@ -155,3 +155,11 @@ class UnsupportedValueError(GarakError):
     def __init__(self, reason: str = "unsupported_value") -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class RequestCancelledError(GarakError):
+    """The caller disconnected or cancelled before a vault mutation began."""
+
+    def __init__(self, reason: str = "cancelled_before_write") -> None:
+        super().__init__(reason)
+        self.reason = reason
