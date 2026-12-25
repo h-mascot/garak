@@ -170,8 +170,13 @@ def atomic_write_private_file(
         except OSError:
             pass
         raise
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     try:
-        dir_fd = os.open(str(path.parent), os.O_RDONLY)
+        dir_fd = os.open(str(path.parent), dir_flags)
     except OSError as exc:
         if replaced:
             raise AtomicWritePostReplaceError("post_replace_dir_open_failed") from exc

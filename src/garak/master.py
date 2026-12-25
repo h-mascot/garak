@@ -61,9 +61,10 @@ def _communicate_bounded(
             except OSError:
                 pass
         try:
-            # Reaping is cleanup, not a fresh grace period.  Do not spend
-            # another second after the caller's absolute deadline has fired.
-            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            # Reaping is cleanup, not a fresh grace period.  Allow a brief
+            # bounded reap after SIGKILL so the kernel finishes collecting the
+            # child before returning, without spending a full extra second.
+            process.wait(timeout=max(0.05, deadline - time.monotonic()))
         except (OSError, subprocess.TimeoutExpired):
             pass
 

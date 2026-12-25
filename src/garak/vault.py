@@ -530,7 +530,13 @@ def parse_bw_json(
     constants or float overflows, and any extra leading/trailing JSON document
     (including JSON scalars such as ``null``, booleans, numbers, or strings).
     """
-    text = raw.decode("utf-8", errors=decode_errors)
+    text: str | None = None
+    try:
+        text = raw.decode("utf-8", errors=decode_errors)
+    except UnicodeDecodeError:
+        text = None
+    if text is None:
+        raise ValueError("bw_json_invalid_utf8") from None
     decoder = json.JSONDecoder(
         object_pairs_hook=_no_duplicate_json_keys,
         parse_constant=_reject_nonfinite_json_constant,
@@ -548,19 +554,21 @@ def parse_bw_json(
             raise ValueError("bw_json_malformed")
         if _starts_with_json_value_token(stripped):
             lead = len(line) - len(stripped)
+            decode_failed = False
             try:
                 candidate, candidate_end = decoder.raw_decode(text, offset + lead)
             except json.JSONDecodeError:
+                decode_failed = True
+            if decode_failed:
                 if _FORBIDDEN_LINE_CHAR_RE.search(line) is not None:
                     raise ValueError("bw_json_invalid_whitespace_or_control") from None
                 raise ValueError("bw_json_malformed") from None
-            else:
-                if stripped.startswith(expected_start):
-                    found_value = candidate
-                    found_end = candidate_end
-                    found = True
-                    break
-                raise ValueError("bw_json_ambiguous_multi_document")
+            if stripped.startswith(expected_start):
+                found_value = candidate
+                found_end = candidate_end
+                found = True
+                break
+            raise ValueError("bw_json_ambiguous_multi_document")
         elif _FORBIDDEN_LINE_CHAR_RE.search(line) is not None:
             raise ValueError("bw_json_invalid_whitespace_or_control")
         offset += len(line)
@@ -621,16 +629,28 @@ def _parse_strict_json_object(raw: bytes) -> dict[str, Any]:
     multi-object streams, non-object JSON values, non-finite constants or
     overflow floats, and duplicate keys at any nesting depth.
     """
-    text = raw.decode("utf-8", errors="strict")
+    text: str | None = None
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        text = None
+    if text is None:
+        raise ValueError("bw_json_invalid_utf8") from None
     trimmed = text.strip(_JSON_WHITESPACE)
     if not trimmed.startswith("{") or not trimmed.endswith("}"):
         raise ValueError("bw_not_single_json_object")
-    doc = json.loads(
-        text,
-        object_pairs_hook=_no_duplicate_json_keys,
-        parse_constant=_reject_nonfinite_json_constant,
-        parse_float=_parse_finite_json_float,
-    )
+    doc_failed = False
+    try:
+        doc = json.loads(
+            text,
+            object_pairs_hook=_no_duplicate_json_keys,
+            parse_constant=_reject_nonfinite_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
+    except json.JSONDecodeError:
+        doc_failed = True
+    if doc_failed:
+        raise ValueError("bw_json_malformed") from None
     if not isinstance(doc, dict):
         raise ValueError("bw_not_json_object")
     return doc
@@ -1155,9 +1175,21 @@ class BitwardenCLIAdapter:
     ) -> None:
         path = self._config.pending_mutations_path
         bounded_requests = requests[-MAX_LEDGER_REQUEST_RECORDS:]
+        try:
+            validated_reservations = self._validate_ledger_entries(
+                reservations, is_reservation=True
+            )
+            validated_requests = self._validate_ledger_entries(
+                bounded_requests, is_reservation=False
+            )
+        except (ValueError, TypeError):
+            raise VaultUnavailableError("pending_mutation_ledger_failed") from None
         payload = (
             json.dumps(
-                {"reservations": reservations, "requests": bounded_requests},
+                {
+                    "reservations": validated_reservations,
+                    "requests": validated_requests,
+                },
                 separators=(",", ":"),
                 ensure_ascii=False,
                 allow_nan=False,
@@ -1190,7 +1222,12 @@ class BitwardenCLIAdapter:
                 self._state_dir_sync_needed = False
                 return
             validate_private_dir(self._config.state_dir, root=self._config.home_dir)
-            dir_fd = os.open(str(self._config.state_dir), os.O_RDONLY)
+            dir_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            dir_fd = os.open(str(self._config.state_dir), dir_flags)
             try:
                 os.fsync(dir_fd)
             finally:
@@ -2165,8 +2202,8 @@ class BitwardenCLIAdapter:
             raw_items = parse_bw_json(
                 stdout, expected_start="[", decode_errors="strict"
             )
-        except Exception as exc:
-            raise VaultUnavailableError("list_items_invalid_json") from exc
+        except Exception:
+            raise VaultUnavailableError("list_items_invalid_json") from None
         finally:
             del stdout
         if not isinstance(raw_items, list):
@@ -2288,9 +2325,9 @@ class BitwardenCLIAdapter:
                 item = parse_bw_json(
                     item_stdout, expected_start="{", decode_errors="strict"
                 )
-            except Exception as exc:
+            except Exception:
                 self._invalidate_vault_caches_locked()
-                raise VaultUnavailableError("get_item_invalid_json") from exc
+                raise VaultUnavailableError("get_item_invalid_json") from None
             finally:
                 del item_stdout
             if not isinstance(item, dict):
@@ -2363,9 +2400,9 @@ class BitwardenCLIAdapter:
                 item = parse_bw_json(
                     item_stdout, expected_start="{", decode_errors="strict"
                 )
-            except Exception as exc:
+            except Exception:
                 self._invalidate_vault_caches_locked()
-                raise VaultUnavailableError("get_item_invalid_json") from exc
+                raise VaultUnavailableError("get_item_invalid_json") from None
             finally:
                 del item_stdout
             if not isinstance(item, dict):
@@ -2822,7 +2859,10 @@ class BitwardenCLIAdapter:
             if isinstance(request_id, str) and request_id
             else f"req_{secrets.token_hex(12)}"
         )
-        wanted = item["name"].strip().casefold()
+        raw_name = item.get("name")
+        wanted = raw_name.strip().casefold() if isinstance(raw_name, str) else ""
+        if not wanted:
+            raise ValueError("invalid_name")
         if deadline is not None:
             effective_deadline = deadline
         else:
@@ -2992,7 +3032,10 @@ class BitwardenCLIAdapter:
     def _prepare_create_item_locked(
         self, item: dict[str, Any], *, deadline: float
     ) -> str | None:
-        wanted = item["name"].strip().casefold()
+        raw_name = item.get("name")
+        wanted = raw_name.strip().casefold() if isinstance(raw_name, str) else ""
+        if not wanted:
+            raise ValueError("invalid_name")
         _summaries, collision_names, _idless_names, _malformed_names = (
             self._list_items_locked(deadline, strict_reconcile=True)
         )
@@ -3030,8 +3073,10 @@ class BitwardenCLIAdapter:
             raise VaultUnavailableError("create_operation_failed")
         try:
             folders = parse_bw_json(out, expected_start="[", decode_errors="strict")
-        except Exception as exc:
-            raise VaultUnavailableError("invalid_folders") from exc
+        except Exception:
+            raise VaultUnavailableError("invalid_folders") from None
+        finally:
+            del out
         if not isinstance(folders, list):
             raise VaultUnavailableError("invalid_folders")
         matches = [
@@ -3351,6 +3396,9 @@ class BitwardenCLIAdapter:
             if isinstance(request_id, str) and request_id
             else f"req_{secrets.token_hex(12)}"
         )
+        wanted = new_name.strip().casefold() if isinstance(new_name, str) else ""
+        if not wanted:
+            raise ValueError("invalid_name")
         effective_deadline = (
             (self._clock.monotonic() + timeout_seconds) if deadline is None else deadline
         )
@@ -3481,6 +3529,9 @@ class BitwardenCLIAdapter:
         pinned_state: dict[str, Any],
         request_id: str,
     ) -> str:
+        wanted = new_name.strip().casefold() if isinstance(new_name, str) else ""
+        if not wanted:
+            raise ValueError("invalid_name")
         if item_id is not None and not _is_strict_uuid(item_id):
             raise VaultMalformedResponseError()
         summaries, _collision_names, idless_names, malformed_names = (
@@ -3518,7 +3569,6 @@ class BitwardenCLIAdapter:
             if not _is_strict_uuid(target_id):
                 raise VaultMalformedResponseError()
 
-            wanted = new_name.strip().casefold()
             if (
                 any(
                     summary.item_id.lower() != target_id.lower()
@@ -3726,8 +3776,10 @@ class BitwardenCLIAdapter:
             raise VaultUnavailableError(f"list_{kind}_failed")
         try:
             raw = parse_bw_json(stdout, expected_start="[", decode_errors="strict")
-        except Exception as exc:
-            raise VaultUnavailableError(f"list_{kind}_invalid_json") from exc
+        except Exception:
+            raise VaultUnavailableError(f"list_{kind}_invalid_json") from None
+        finally:
+            del stdout
         if not isinstance(raw, list):
             raise VaultUnavailableError(f"list_{kind}_invalid_shape")
         names: dict[str, str] = {}

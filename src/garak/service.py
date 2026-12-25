@@ -378,6 +378,8 @@ def parse_and_validate_rename_body(
     new_name = _validate_item_name(
         payload["new_name"], max_item_name_bytes=max_item_name_bytes
     )
+    if not new_name.strip():
+        raise ValueError("invalid_new_name")
     match_username, item_id = _validate_item_selector(
         payload, max_match_username_chars=max_match_username_chars
     )

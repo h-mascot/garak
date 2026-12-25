@@ -6800,3 +6800,393 @@ else:
     finally:
         harness.service.vault = harness.vault
         harness.service.config = orig_cfg
+
+
+def test_worf_h1_whitespace_new_name_rejected_and_ledger_validated_before_write(harness):
+    """Worf audit [H-1]:
+    - HTTP POST /v1/secrets/rename rejects whitespace-only new_name with 400 bad_request
+      and never touches bw or pending_mutations.json.
+    - BitwardenCLIAdapter guards empty/whitespace-only names in create_item, rename_item,
+      and _prepare_and_edit_rename_locked before any bw or ledger operation.
+    - _save_mutation_ledger_locked validates entries via _validate_ledger_entries BEFORE
+      writing pending_mutations.json so Garak can never write a ledger it refuses to reload.
+    """
+    from dataclasses import replace
+    from garak.errors import VaultUnavailableError
+    from garak.service import parse_and_validate_rename_body
+    from garak.vault import BitwardenCLIAdapter
+
+    for ws_name in ('   ', '\u00a0', '\u2003'):
+        with pytest.raises(ValueError, match='^invalid_new_name$'):
+            parse_and_validate_rename_body(
+                'application/json',
+                json.dumps({'name': 'src', 'new_name': ws_name}).encode('utf-8'),
+                max_body_bytes=4096,
+                max_item_name_bytes=256,
+            )
+
+    root = harness.home_dir.parent
+    script = root / 'bw-worf-h1'
+    state = root / 'worf-h1-state.json'
+    calls = root / 'worf-h1-calls.jsonl'
+    folder_uuid = 'aaaa1111-1111-4111-8111-000000002001'
+    src_uuid = '11111111-1111-4111-8111-000000002002'
+    state.write_text(json.dumps({
+        'folders': [{'id': folder_uuid, 'name': 'agent-created'}],
+        'items': [
+            {'id': src_uuid, 'type': 1, 'name': 'src', 'login': {'username': 'u1', 'password': 'pw-1'}},
+        ],
+        'seq': 1,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-worf-h1')
+elif a[0] == 'sync':
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st[a[1]]))
+elif a[0] == 'get':
+    matches = [x for x in st['items'] if x.get('id') == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['object'] = 'item'
+    obj['id'] = f"22222222-2222-4222-8222-{{st['seq']:012x}}"
+    st['items'].append(obj)
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None, min_free_disk_bytes=0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        # 1) HTTP rename with whitespace-only new_name -> 400 bad_request, 0 bw calls, no ledger corruption.
+        for ws_name in ('   ', '\u00a0'):
+            st, _, body = harness.http_request(
+                'POST',
+                '/v1/secrets/rename',
+                body=json.dumps({'name': 'src', 'new_name': ws_name}).encode('utf-8'),
+                headers=headers,
+            )
+            assert st == 400
+            assert body['error']['code'] == 'bad_request'
+        assert not calls.exists() or calls.read_text() == ''
+        assert not cfg.pending_mutations_path.exists()
+
+        # 2) Direct adapter guards on create_item, rename_item, and _prepare_and_edit_rename_locked.
+        with pytest.raises(ValueError, match='^invalid_name$'):
+            adapter.create_item({'name': '   ', 'type': 1}, timeout_seconds=5.0)
+        with pytest.raises(ValueError, match='^invalid_name$'):
+            adapter.rename_item(name='src', new_name='   ', timeout_seconds=5.0)
+        with pytest.raises(ValueError, match='^invalid_name$'):
+            adapter._prepare_and_edit_rename_locked(
+                harness.clock.monotonic() + 5.0,
+                name='src',
+                new_name='\u00a0',
+                match_username=None,
+                item_id=src_uuid,
+                pinned_state={'target_id': src_uuid, 'edit_spawned': False, 'edit_committed': False},
+                request_id='req_ws_guard',
+            )
+        assert not calls.exists() or calls.read_text() == ''
+        assert not cfg.pending_mutations_path.exists()
+
+        # 3) Ledger pre-write validation refuses to persist invalid entries and preserves existing ledger.
+        valid_req = adapter._make_ledger_entry(
+            kind='item',
+            key='healthy-item',
+            request_id='req_valid_1',
+            phase='item_created',
+            status='committed',
+            target_id=src_uuid,
+        )
+        adapter._save_mutation_ledger_locked([], [valid_req])
+        before_bytes = cfg.pending_mutations_path.read_bytes()
+
+        bad_reservation = adapter._make_ledger_entry(
+            kind='rename',
+            key='',
+            request_id='req_bad_res',
+            phase='edit_spawned',
+            status='unresolved',
+            target_id=src_uuid,
+        )
+        with pytest.raises(VaultUnavailableError) as exc_info:
+            adapter._save_mutation_ledger_locked([bad_reservation], [valid_req])
+        assert exc_info.value.reason == 'pending_mutation_ledger_failed'
+        assert cfg.pending_mutations_path.read_bytes() == before_bytes
+
+        bad_request = adapter._make_ledger_entry(
+            kind='item',
+            key='',
+            request_id='req_bad_req',
+            phase='pre_spawn',
+            status='aborted',
+        )
+        with pytest.raises(VaultUnavailableError) as exc_info2:
+            adapter._save_mutation_ledger_locked([], [bad_request])
+        assert exc_info2.value.reason == 'pending_mutation_ledger_failed'
+        assert cfg.pending_mutations_path.read_bytes() == before_bytes
+
+        # Existing valid ledger reloads cleanly and unrelated create succeeds.
+        loaded_res, loaded_reqs = adapter._load_mutation_ledger_locked(create_dirs=False)
+        assert loaded_res == []
+        assert len(loaded_reqs) == 1
+        st_ok, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'unrelated-new-secret', 'type': 'login', 'password': 'pw-ok'}).encode('utf-8'),
+            headers=headers,
+        )
+        assert st_ok == 201
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_worf_m1_invalid_utf8_bw_stdout_does_not_leak_secrets_on_exception_chain(harness):
+    """Worf audit [M-1]:
+    - Strict UTF-8 decode failures in parse_bw_json and _parse_strict_json_object raise
+      ValueError('bw_json_invalid_utf8') from None without retaining raw stdout bytes.
+    - All strict parse VaultUnavailableError sites raise from None so exc.__cause__ is None
+      and zero plaintext secret bytes survive anywhere on the exception or its cause/context chain.
+    """
+    from dataclasses import replace
+    from garak.errors import VaultUnavailableError
+    from garak.vault import (
+        BitwardenCLIAdapter,
+        FieldSelector,
+        _parse_strict_json_object,
+        parse_bw_json,
+    )
+
+    secret_str = 'SUPER-SECRET-M1-SENTINEL-98765'
+    secret_bytes = secret_str.encode('ascii')
+    item_uuid = '11111111-1111-4111-8111-000000003001'
+    bad_obj_stdout = (
+        json.dumps({'id': item_uuid, 'type': 1, 'name': 'm1-item', 'login': {'password': secret_str}})
+        .encode('utf-8')
+        + b'\xff\n'
+    )
+    bad_list_stdout = (
+        json.dumps([{'id': item_uuid, 'type': 1, 'name': 'm1-item', 'login': {'password': secret_str}}])
+        .encode('utf-8')
+        + b'\xff\n'
+    )
+
+    def _assert_no_secret_on_exc_chain(exc: BaseException) -> None:
+        assert exc.__cause__ is None
+        seen: set[int] = set()
+        stack: list[object] = [exc]
+        while stack:
+            cur = stack.pop()
+            if cur is None or id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            if isinstance(cur, bytes):
+                assert secret_bytes not in cur
+            elif isinstance(cur, str):
+                assert secret_str not in cur
+            elif isinstance(cur, BaseException):
+                assert secret_str not in repr(cur)
+                assert secret_str not in str(cur)
+                stack.extend(cur.args)
+                stack.append(cur.__cause__)
+                stack.append(cur.__context__)
+                stack.extend(vars(cur).values())
+            elif isinstance(cur, (list, tuple, set)):
+                stack.extend(cur)
+            elif isinstance(cur, dict):
+                stack.extend(cur.keys())
+                stack.extend(cur.values())
+
+    with pytest.raises(ValueError, match='^bw_json_invalid_utf8$') as p_exc:
+        parse_bw_json(bad_obj_stdout, expected_start='{', decode_errors='strict')
+    _assert_no_secret_on_exc_chain(p_exc.value)
+    assert p_exc.value.__context__ is None
+
+    with pytest.raises(ValueError, match='^bw_json_invalid_utf8$') as s_exc:
+        _parse_strict_json_object(bad_obj_stdout)
+    _assert_no_secret_on_exc_chain(s_exc.value)
+    assert s_exc.value.__context__ is None
+
+    root = harness.home_dir.parent
+    script = root / 'bw-worf-m1'
+    mode_path = root / 'worf-m1-mode.txt'
+    mode_path.write_text('bad_get_item')
+    script.write_text(f'''#!/usr/bin/env python3
+import json, sys
+mode = open({str(mode_path)!r}).read().strip()
+a = sys.argv[1:]
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-worf-m1')
+elif a[0] == 'sync':
+    print('Synced')
+elif a[0] == 'list' and a[1] == 'items':
+    if mode == 'bad_list_items':
+        sys.stdout.buffer.write({bad_list_stdout!r})
+        sys.stdout.buffer.flush()
+    else:
+        print(json.dumps([{{'id': {item_uuid!r}, 'type': 1, 'name': 'm1-item'}}]))
+elif a[0] == 'list' and a[1] in ('folders', 'collections'):
+    if mode == 'bad_list_folders':
+        sys.stdout.buffer.write({bad_list_stdout!r})
+        sys.stdout.buffer.flush()
+    else:
+        print('[]')
+elif a[0] == 'get' and a[1] == 'item':
+    sys.stdout.buffer.write({bad_obj_stdout!r})
+    sys.stdout.buffer.flush()
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(
+        harness.config,
+        bw_binary=str(script),
+        vault_ca_cert=None,
+        min_free_disk_bytes=0,
+        item_index_ttl_seconds=60.0,
+    )
+    cfg.home_dir.chmod(0o700)
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    deadline = harness.clock.monotonic() + 10.0
+
+    # Ensure unlocked session once.
+    adapter._ensure_session_locked(deadline)
+
+    # 1) _list_items_locked (bw list items invalid UTF-8)
+    mode_path.write_text('bad_list_items')
+    with pytest.raises(VaultUnavailableError) as e_list:
+        adapter._list_items_locked(deadline)
+    assert e_list.value.reason == 'list_items_invalid_json'
+    _assert_no_secret_on_exc_chain(e_list.value)
+
+    # 2) _get_item_by_id_locked (bw get item invalid UTF-8)
+    mode_path.write_text('bad_get_item')
+    with pytest.raises(VaultUnavailableError) as e_get:
+        adapter._get_item_by_id_locked(item_uuid, deadline)
+    assert e_get.value.reason == 'get_item_invalid_json'
+    _assert_no_secret_on_exc_chain(e_get.value)
+
+    # 3) _lookup_field_locked indexed fast path (bw get item invalid UTF-8)
+    adapter._index = {'m1-item': [item_uuid]}
+    adapter._index_built_at = harness.clock.monotonic()
+    with pytest.raises(VaultUnavailableError) as e_lookup:
+        adapter._lookup_field_locked(
+            'm1-item',
+            FieldSelector(kind='password', name=None),
+            deadline=deadline,
+            max_value_bytes=4096,
+            use_index=True,
+        )
+    assert e_lookup.value.reason == 'get_item_invalid_json'
+    _assert_no_secret_on_exc_chain(e_lookup.value)
+
+    # 4) _find_agent_folder_id_locked (bw list folders invalid UTF-8)
+    mode_path.write_text('bad_list_folders')
+    with pytest.raises(VaultUnavailableError) as e_folder:
+        adapter._find_agent_folder_id_locked(deadline)
+    assert e_folder.value.reason == 'invalid_folders'
+    _assert_no_secret_on_exc_chain(e_folder.value)
+
+    # 5) _list_names_locked (bw list folders/collections invalid UTF-8)
+    with pytest.raises(VaultUnavailableError) as e_names:
+        adapter._list_names_locked(deadline, 'folders')
+    assert e_names.value.reason == 'list_folders_invalid_json'
+    _assert_no_secret_on_exc_chain(e_names.value)
+
+
+def test_worf_l1_parent_dir_fsync_uses_o_directory_and_o_nofollow(short_home, monkeypatch):
+    """Worf audit [L-1]: parent dir fsync opens use O_DIRECTORY | O_NOFOLLOW."""
+    from garak.security import atomic_write_private_file, ensure_private_dir
+    from garak.vault import BitwardenCLIAdapter
+
+    expected_flags = (
+        os.O_RDONLY
+        | getattr(os, 'O_DIRECTORY', 0)
+        | getattr(os, 'O_NOFOLLOW', 0)
+    )
+    opened: list[tuple[str, int]] = []
+    real_open = os.open
+
+    def spy_open(path, flags, *args, **kwargs):
+        opened.append((str(path), flags))
+        return real_open(path, flags, *args, **kwargs)
+
+    cfg = GarakConfig(home_dir=short_home, allowed_peers=frozenset({'127.0.0.1'}))
+    ensure_private_dir(cfg.home_dir)
+    ensure_private_dir(cfg.state_dir, root=cfg.home_dir)
+    target = cfg.state_dir / 'l1-test.json'
+
+    monkeypatch.setattr(os, 'open', spy_open)
+    atomic_write_private_file(target, b'{}\n', root=cfg.home_dir)
+    parent_opens = [flags for p, flags in opened if p == str(cfg.state_dir)]
+    assert parent_opens == [expected_flags]
+
+    opened.clear()
+    adapter = BitwardenCLIAdapter(cfg, master_provider=None, clock=FakeClock())
+    adapter._state_dir_sync_needed = True
+    adapter._sync_state_dir_if_needed_locked(strict=True)
+    sync_opens = [flags for p, flags in opened if p == str(cfg.state_dir)]
+    assert sync_opens == [expected_flags]
+    assert adapter._state_dir_sync_needed is False
+
+
+def test_worf_l2_communicate_bounded_reap_uses_brief_floor(monkeypatch):
+    """Worf audit [L-2]: post-SIGKILL reaping uses a brief bounded floor (>= 0.05s)."""
+    import subprocess
+    import time
+    from garak.master import _communicate_bounded
+
+    proc = subprocess.Popen(
+        ['python3', '-c', 'import time; time.sleep(10)'],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        close_fds=True,
+    )
+    wait_timeouts: list[float | None] = []
+    real_wait = proc.wait
+
+    def spy_wait(timeout=None):
+        wait_timeouts.append(timeout)
+        return real_wait(timeout=timeout)
+
+    monkeypatch.setattr(proc, 'wait', spy_wait)
+    with pytest.raises(subprocess.TimeoutExpired):
+        _communicate_bounded(
+            proc,
+            deadline=time.monotonic() + 0.02,
+            max_stdout_bytes=1024,
+            max_stderr_bytes=1024,
+        )
+    assert wait_timeouts and wait_timeouts[0] is not None
+    assert wait_timeouts[0] >= 0.05
