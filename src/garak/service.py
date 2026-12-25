@@ -1648,6 +1648,7 @@ class GarakService:
                 "create_malformed_response",
                 "pending_mutation_unreconciled",
                 "pending_mutation_ledger_failed",
+                "pending_mutation_ledger_full",
             )
             reason = exc.reason if exc.reason in preserved_reasons else exc.health_state
             extra_err: dict[str, Any] = {}
@@ -2654,16 +2655,30 @@ class GarakService:
                 return finish(409, "target_name_exists")
             except VaultError as exc:
                 mutation_phase = getattr(exc, "mutation_phase", None)
-                if mutation_phase == "edit_committed_refresh_failed":
+                if mutation_phase in (
+                    "edit_committed_refresh_failed",
+                    "edit_committed_ledger_failed",
+                    "edit_committed",
+                ):
                     return finish(
                         503,
-                        "edit_committed_refresh_failed",
+                        mutation_phase,
                         extra_fields={
-                            "mutation_phase": "edit_committed_refresh_failed",
+                            "mutation_phase": mutation_phase,
                             "vault_reason": exc.reason,
                         },
                     )
-                reason = "read_timeout" if exc.reason == "read_timeout" else exc.health_state
+                rename_preserved_reasons = (
+                    "read_timeout",
+                    "pending_mutation_unreconciled",
+                    "pending_mutation_ledger_failed",
+                    "pending_mutation_ledger_full",
+                )
+                reason = (
+                    exc.reason
+                    if exc.reason in rename_preserved_reasons
+                    else exc.health_state
+                )
                 extra_rename = (
                     {"mutation_phase": mutation_phase}
                     if isinstance(mutation_phase, str) and mutation_phase

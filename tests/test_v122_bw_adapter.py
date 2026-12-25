@@ -889,3 +889,217 @@ else:
     assert sum(json.loads(ln)[0] == "edit" for ln in calls.read_text().splitlines()) == 1
 
 
+def test_round5_blocker2_rename_checks_unresolved_item_reservations_across_restart_and_recovery(
+    short_home: Path,
+):
+    """Round 5 BLOCKER 2:
+    - Both name-based and explicit `item_id` renames (including pre-edit recovery passes) check
+      the normalized destination name against unresolved `"item"` reservations under the profile lock.
+    - Across adapter restart while pending: abort with `VaultUnavailableError("pending_mutation_unreconciled")`
+      and perform ZERO edits.
+    - Once revealed by sync: reconcile the reservation and fail with `TargetNameExistsError("target_name_exists")`
+      and ZERO edits.
+    """
+    from garak.errors import VaultLockedError, VaultUnavailableError
+
+    root = short_home.parent
+    state = root / "r5-b2-vault.json"
+    calls = root / "r5-b2-calls.jsonl"
+    binary = root / "fake-bw-r5-b2"
+    config = GarakConfig(
+        home_dir=short_home,
+        listeners=(ListenerAddress("127.0.0.1", 18110),),
+        allowed_peers=frozenset({"127.0.0.1"}),
+        bw_binary=str(binary),
+        vault_url="https://127.0.0.1:8443",
+        vault_account="fixture@example.invalid",
+        min_free_disk_bytes=0,
+    )
+    id_name_src = fx.uuid(991)
+    id_explicit_src = fx.uuid(992)
+    id_folder = fx.uuid(993)
+    state.write_text(
+        json.dumps(
+            {
+                "remote_items": [
+                    {
+                        "id": id_name_src,
+                        "type": 1,
+                        "name": "src-by-name",
+                        "login": {"username": "alice", "password": "pw-1"},
+                    },
+                    {
+                        "id": id_explicit_src,
+                        "type": 1,
+                        "name": "src-by-id",
+                        "login": {"username": "bob", "password": "pw-2"},
+                    },
+                ],
+                "remote_folders": [{"id": id_folder, "name": "agent-created"}],
+                "pending_remote_items": [],
+                "reveal_pending_on_sync": False,
+                "local_items": [],
+                "local_folders": [],
+                "create_delayed": True,
+                "lock_first_get": False,
+                "seq": 1,
+            }
+        )
+    )
+    binary.write_text(
+        f'''#!/usr/bin/env python3
+import base64, copy, json, sys
+state_path = {str(state)!r}
+calls_path = {str(calls)!r}
+st = json.load(open(state_path, encoding="utf-8"))
+a = sys.argv[1:]
+stdin = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+with open(calls_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(a) + "\\n")
+if a[0] == "status":
+    print(json.dumps({{"serverUrl": {config.vault_url!r}, "userEmail": {config.vault_account!r}, "status": "locked"}}))
+elif a[0] == "unlock":
+    print("sess-r5-b2")
+elif a[0] == "sync":
+    if st.get("reveal_pending_on_sync") and st.get("pending_remote_items"):
+        st["remote_items"].extend(st["pending_remote_items"])
+        st["pending_remote_items"] = []
+    st["local_items"] = copy.deepcopy(st["remote_items"])
+    st["local_folders"] = copy.deepcopy(st["remote_folders"])
+    json.dump(st, open(state_path, "w"))
+    print("Syncing complete.")
+elif a[0] == "list":
+    print(json.dumps(st["local_" + a[1]]))
+elif a[0] == "get":
+    if st.get("lock_first_get"):
+        st["lock_first_get"] = False
+        json.dump(st, open(state_path, "w"))
+        print("Vault is locked.", file=sys.stderr)
+        sys.exit(1)
+    matches = [it for it in st["local_items"] if it.get("id") == a[2]]
+    if not matches:
+        print("Not found.", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == "create" and a[1] == "item":
+    obj = json.loads(base64.b64decode(stdin))
+    st["seq"] += 1
+    obj["id"] = f"99999999-aaaa-4bbb-8ccc-{{st['seq']:012x}}"
+    if st.get("create_delayed"):
+        st["create_delayed"] = False
+        st["pending_remote_items"].append(copy.deepcopy(obj))
+        json.dump(st, open(state_path, "w"))
+        print("HTTP 502 Bad Gateway; invalid session key", file=sys.stderr)
+        sys.exit(1)
+    st["remote_items"].append(copy.deepcopy(obj))
+    st["local_items"].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, "w"))
+    print(json.dumps(obj))
+elif a[0] == "edit":
+    obj = json.loads(base64.b64decode(stdin))
+    obj["id"] = a[2]
+    st["remote_items"] = [obj if it.get("id") == a[2] else it for it in st["remote_items"]]
+    json.dump(st, open(state_path, "w"))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''',
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+    master = FakeMasterProvider(master="fixture-master")
+    adapter = BitwardenCLIAdapter(config, master)
+
+    # Create an uncertain pending reservation for "pending-dest" (delayed visibility on sync).
+    with pytest.raises(VaultLockedError):
+        adapter.create_item(
+            {"name": "pending-dest", "type": 1, "login": {"password": "pw-dest"}},
+            timeout_seconds=20.0,
+        )
+
+    # Restart adapter while "pending-dest" is still unrevealed.
+    restarted = BitwardenCLIAdapter(config, master)
+    calls.write_text("")
+
+    # 1. Name-based rename into normalized destination fails closed with 0 edits.
+    with pytest.raises(VaultUnavailableError) as exc_name:
+        restarted.rename_item(
+            name="src-by-name",
+            new_name="  PENDING-DEST  ",
+            timeout_seconds=20.0,
+        )
+    assert exc_name.value.reason == "pending_mutation_unreconciled"
+
+    # 2. Explicit `item_id` rename into normalized destination fails closed with 0 edits.
+    with pytest.raises(VaultUnavailableError) as exc_id:
+        restarted.rename_item(
+            name="src-by-id",
+            new_name="PENDING-DEST",
+            item_id=id_explicit_src,
+            timeout_seconds=20.0,
+        )
+    assert exc_id.value.reason == "pending_mutation_unreconciled"
+    assert not any(json.loads(ln)[0] == "edit" for ln in calls.read_text().splitlines())
+
+    # 3. Pre-edit recovery pass (both name-based and explicit `item_id`): when `bw get item` loses
+    #    session on pass 1 and an unresolved reservation exists on pass 2, aborts with 0 edits!
+    real_get = restarted._get_item_by_id_locked
+
+    def inject_reservation_on_locked_get(target_id: str, deadline: float):
+        try:
+            return real_get(target_id, deadline)
+        except Exception:
+            restarted._record_spawn_reservation_locked(
+                kind="item",
+                key="recovery-dest",
+                request_id="req_pre_edit_recovery",
+                phase="item_spawned",
+            )
+            raise
+
+    restarted._get_item_by_id_locked = inject_reservation_on_locked_get
+    try:
+        for kw in (
+            {"name": "src-by-name", "new_name": "  RECOVERY-DEST "},
+            {"name": "src-by-id", "new_name": "RECOVERY-DEST", "item_id": id_explicit_src},
+        ):
+            st = json.loads(state.read_text())
+            st["lock_first_get"] = True
+            state.write_text(json.dumps(st))
+            restarted._resolve_reservation_locked(kind="item", key="recovery-dest")
+            calls.write_text("")
+            with pytest.raises(VaultUnavailableError) as exc_rec:
+                restarted.rename_item(timeout_seconds=20.0, **kw)
+            assert exc_rec.value.reason == "pending_mutation_unreconciled"
+            assert not any(json.loads(ln)[0] == "edit" for ln in calls.read_text().splitlines())
+    finally:
+        restarted._get_item_by_id_locked = real_get
+        restarted._resolve_reservation_locked(kind="item", key="recovery-dest")
+
+    # 4. Reveal "pending-dest" on sync across another adapter restart -> reconciles reservation
+    #    and raises TargetNameExistsError with 0 edits for both name-based and explicit `item_id`!
+    st = json.loads(state.read_text())
+    st["reveal_pending_on_sync"] = True
+    state.write_text(json.dumps(st))
+    restarted_after_reveal = BitwardenCLIAdapter(config, master)
+    calls.write_text("")
+
+    with pytest.raises(TargetNameExistsError) as exc_conf_name:
+        restarted_after_reveal.rename_item(
+            name="src-by-name",
+            new_name="  PENDING-DEST  ",
+            timeout_seconds=20.0,
+        )
+    assert exc_conf_name.value.reason == "target_name_exists"
+
+    with pytest.raises(TargetNameExistsError) as exc_conf_id:
+        restarted_after_reveal.rename_item(
+            name="src-by-id",
+            new_name="PENDING-DEST",
+            item_id=id_explicit_src,
+            timeout_seconds=20.0,
+        )
+    assert exc_conf_id.value.reason == "target_name_exists"
+    assert not any(json.loads(ln)[0] == "edit" for ln in calls.read_text().splitlines())
+    ledger_doc = json.loads(config.pending_mutations_path.read_text("utf-8"))
+    assert ledger_doc["reservations"] == []

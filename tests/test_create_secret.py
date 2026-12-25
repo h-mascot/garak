@@ -2309,3 +2309,813 @@ elif a[0] == 'edit' and a[1] == 'item':
     finally:
         harness.service.vault = harness.vault
         harness.service.config = orig_cfg
+
+
+def test_round5_blocker1_edit_committed_ledger_failure_invalidates_freshness_and_preserves_commit_audit(
+    harness,
+):
+    """Round 5 BLOCKER 1:
+    - Immediately after `bw edit item` confirms success, clear `_sync_ok` / sync freshness and
+      invalidate read caches BEFORE calling any fallible ledger save (`edit_committed`).
+    - Injecting `pending_mutation_ledger_failed` only at `edit_committed` write preserves the known
+      commit in the failure audit (`edit_committed_ledger_failed`), and a subsequent fetch for the
+      old name performs a fresh `bw sync` and NEVER releases the renamed secret under its old name.
+    """
+    from dataclasses import replace
+    from garak.errors import VaultUnavailableError
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r5-b1'
+    state = root / 'r5-b1-state.json'
+    calls = root / 'r5-b1-calls.jsonl'
+    item_uuid = '11111111-2222-4333-8444-000000000501'
+    renamed_secret = 'RENAMED-SECRET-NEVER-RELEASE-UNDER-OLD-NAME-501'
+    state.write_text(json.dumps({
+        'remote_items': [
+            {
+                'id': item_uuid,
+                'type': 1,
+                'name': 'old-secret-name',
+                'login': {'username': 'alice', 'password': renamed_secret},
+            }
+        ],
+        'local_items': [],
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, copy, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r5-b1')
+elif a[0] == 'sync':
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    json.dump(st, open(state_path, 'w'))
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st['local_items']))
+elif a[0] == 'get':
+    matches = [x for x in st['local_items'] if x.get('id') == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == 'edit' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = a[2]
+    # Commit ONLY to remote_items; local_items remains stale ("old-secret-name") until a fresh sync runs!
+    st['remote_items'] = [obj if it['id'] == a[2] else it for it in st['remote_items']]
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(
+        harness.config,
+        bw_binary=str(script),
+        vault_ca_cert=None,
+        fetch_sync_max_age_seconds=300.0,
+        item_index_ttl_seconds=600.0,
+        sync_health_max_age_seconds=300.0,
+        min_free_disk_bytes=0,
+    )
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        # 1. Warm sync freshness and name->UUID index by fetching old-secret-name.
+        st_warm, _, b_warm = harness.http_request(
+            'POST',
+            '/v1/secrets/fetch',
+            body=json.dumps({'name': 'old-secret-name'}).encode(),
+            headers=headers,
+        )
+        assert st_warm == 200 and b_warm['value'] == renamed_secret
+        assert adapter._sync_ok is True
+        assert adapter._index is not None and adapter._index.get('old-secret-name') == [item_uuid]
+
+        # 2. Inject `pending_mutation_ledger_failed` ONLY at `edit_committed` ledger write!
+        real_record_phase = adapter._record_request_phase_locked
+
+        def fail_only_edit_committed(*, kind, key, request_id, phase, status):
+            if phase == 'edit_committed':
+                raise VaultUnavailableError('pending_mutation_ledger_failed')
+            return real_record_phase(
+                kind=kind, key=key, request_id=request_id, phase=phase, status=status
+            )
+
+        adapter._record_request_phase_locked = fail_only_edit_committed
+        calls.write_text('')
+        try:
+            st_ren, _, b_ren = harness.http_request(
+                'POST',
+                '/v1/secrets/rename',
+                body=json.dumps({'name': 'old-secret-name', 'new_name': 'new-secret-name'}).encode(),
+                headers=headers,
+            )
+        finally:
+            adapter._record_request_phase_locked = real_record_phase
+
+        assert st_ren == 503 and b_ren['error']['code'] == 'unavailable'
+        ren_cmds = [json.loads(x) for x in calls.read_text().splitlines()]
+        assert sum(cmd[:2] == ['edit', 'item'] for cmd in ren_cmds) == 1
+        # Sync freshness and read caches were cleared BEFORE the fallible edit_committed ledger save!
+        assert adapter._sync_ok is False
+        assert adapter._index is None
+        # Local snapshot in fake bw is STILL stale ("old-secret-name") because post-edit sync did not run.
+        assert json.loads(state.read_text())['local_items'][0]['name'] == 'old-secret-name'
+        assert json.loads(state.read_text())['remote_items'][0]['name'] == 'new-secret-name'
+
+        # Failure audit preserves the known commit!
+        ren_audit = [
+            r for r in harness.read_all_audit_records()
+            if r.get('request_id') == b_ren['request_id']
+        ][-1]
+        assert ren_audit['http_status'] == 503
+        assert ren_audit['reason'] == 'edit_committed_ledger_failed'
+        assert ren_audit['mutation_phase'] == 'edit_committed_ledger_failed'
+        assert ren_audit['vault_reason'] == 'pending_mutation_ledger_failed'
+
+        # 3. Subsequent fetch for `old-secret-name` MUST run a fresh `bw sync` and NEVER release the secret!
+        calls.write_text('')
+        st_old, _, b_old = harness.http_request(
+            'POST',
+            '/v1/secrets/fetch',
+            body=json.dumps({'name': 'old-secret-name'}).encode(),
+            headers=headers,
+        )
+        fetch_cmds = [json.loads(x) for x in calls.read_text().splitlines()]
+        assert fetch_cmds[0] == ['sync', '--nointeraction']
+        assert st_old == 404 and b_old['error']['code'] == 'not_found'
+        assert renamed_secret not in json.dumps(b_old)
+
+        # Explicit item_id fetch under old name is also rejected (404 not_found).
+        st_old_id, _, b_old_id = harness.http_request(
+            'POST',
+            '/v1/secrets/fetch',
+            body=json.dumps({'name': 'old-secret-name', 'item_id': item_uuid}).encode(),
+            headers=headers,
+        )
+        assert st_old_id == 404 and b_old_id['error']['code'] == 'not_found'
+        assert renamed_secret not in json.dumps(b_old_id)
+
+        # Fetching under `new-secret-name` succeeds cleanly.
+        st_new, _, b_new = harness.http_request(
+            'POST',
+            '/v1/secrets/fetch',
+            body=json.dumps({'name': 'new-secret-name'}).encode(),
+            headers=headers,
+        )
+        assert st_new == 200 and b_new['value'] == renamed_secret
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round5_blocker2_service_rename_blocks_unresolved_item_reservations_across_restart(
+    harness,
+):
+    """Round 5 BLOCKER 2 (service integration):
+    - HTTP `/v1/secrets/rename` (both name-based and explicit `item_id`) across adapter restart
+      aborts with HTTP 503 (`pending_mutation_unreconciled`) and 0 edits while an unresolved `"item"`
+      reservation exists for the normalized destination name, then returns HTTP 409 `target_name_exists`
+      once revealed.
+    """
+    from dataclasses import replace
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r5-b2-svc'
+    state = root / 'r5-b2-svc-state.json'
+    calls = root / 'r5-b2-svc-calls.jsonl'
+    id_a = '22222222-3333-4444-8555-000000000601'
+    id_b = '22222222-3333-4444-8555-000000000602'
+    state.write_text(json.dumps({
+        'remote_items': [
+            {'id': id_a, 'type': 1, 'name': 'svc-src-a', 'login': {'password': 'pw-a'}},
+            {'id': id_b, 'type': 1, 'name': 'svc-src-b', 'login': {'password': 'pw-b'}},
+        ],
+        'remote_folders': [{'id': '33333333-4444-4555-8666-000000000001', 'name': 'agent-created'}],
+        'pending_remote_items': [],
+        'reveal_pending_on_sync': False,
+        'local_items': [],
+        'local_folders': [],
+        'delayed_create': True,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, copy, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r5-b2-svc')
+elif a[0] == 'sync':
+    if st.get('reveal_pending_on_sync') and st.get('pending_remote_items'):
+        st['remote_items'].extend(st['pending_remote_items'])
+        st['pending_remote_items'] = []
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    st['local_folders'] = copy.deepcopy(st['remote_folders'])
+    json.dump(st, open(state_path, 'w'))
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st['local_' + a[1]]))
+elif a[0] == 'get':
+    matches = [x for x in st['local_items'] if x.get('id') == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = '44444444-5555-4666-8777-000000000699'
+    if st.get('delayed_create'):
+        st['delayed_create'] = False
+        st['pending_remote_items'].append(copy.deepcopy(obj))
+        json.dump(st, open(state_path, 'w'))
+        sys.stderr.write('HTTP 502; invalid session key\\n')
+        sys.exit(1)
+    st['remote_items'].append(copy.deepcopy(obj))
+    st['local_items'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'edit':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = a[2]
+    st['remote_items'] = [obj if it['id'] == a[2] else it for it in st['remote_items']]
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None, min_free_disk_bytes=0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        st_c, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'reserved-dest', 'type': 'login', 'password': 'pw'}).encode(),
+            headers=headers,
+        )
+        assert st_c == 503
+
+        # Restart adapter while `reserved-dest` remains unrevealed.
+        restarted = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted
+        calls.write_text('')
+
+        for payload in (
+            {'name': 'svc-src-a', 'new_name': '  RESERVED-DEST  '},
+            {'name': 'svc-src-b', 'new_name': 'RESERVED-DEST', 'item_id': id_b},
+        ):
+            code, _, body = harness.http_request(
+                'POST',
+                '/v1/secrets/rename',
+                body=json.dumps(payload).encode(),
+                headers=headers,
+            )
+            assert code == 503 and body['error']['code'] == 'unavailable'
+            rec = [r for r in harness.read_all_audit_records() if r.get('request_id') == body['request_id']][-1]
+            assert rec['reason'] == 'pending_mutation_unreconciled'
+        assert not any(json.loads(x)[0] == 'edit' for x in calls.read_text().splitlines())
+
+        # Reveal `reserved-dest` on sync -> both name-based and explicit `item_id` return 409 target_name_exists with 0 edits.
+        st = json.loads(state.read_text())
+        st['reveal_pending_on_sync'] = True
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        for payload in (
+            {'name': 'svc-src-a', 'new_name': '  RESERVED-DEST  '},
+            {'name': 'svc-src-b', 'new_name': 'RESERVED-DEST', 'item_id': id_b},
+        ):
+            code, _, body = harness.http_request(
+                'POST',
+                '/v1/secrets/rename',
+                body=json.dumps(payload).encode(),
+                headers=headers,
+            )
+            assert code == 409 and body['error']['code'] == 'target_name_exists'
+        assert not any(json.loads(x)[0] == 'edit' for x in calls.read_text().splitlines())
+        assert json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations'] == []
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round5_important1_post_hook_cancel_and_deadline_recheck_before_popen(
+    harness,
+):
+    """Round 5 IMPORTANT 1:
+    - Recheck cancellation and remaining deadline budget immediately AFTER the pre-spawn ledger hook
+      returns, right before `Popen`.
+    - When cancelled or expired inside/after the hook (folder create, item create before/after folder
+      create, rename edit), run `on_never_spawned()` cleanup (clearing the just-added unresolved
+      reservation while preserving `cancelled_after_folder_create` / `aborted_after_folder_create`
+      when applicable) and do NOT spawn `bw`.
+    - When the hook consumes part of the budget without expiring, clamp the child's timeout to the
+      true post-hook remaining deadline.
+    """
+    import threading
+    from dataclasses import replace
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r5-i1'
+    state = root / 'r5-i1-state.json'
+    calls = root / 'r5-i1-calls.jsonl'
+    rename_id = '55555555-6666-4777-8888-000000000701'
+    folder_id = '66666666-7777-4888-8999-000000000701'
+    state.write_text(json.dumps({
+        'folders': [],
+        'items': [{'id': rename_id, 'type': 1, 'name': 'hook-rename-src', 'login': {'password': 'pw'}}],
+        'seq': 1,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r5-i1')
+elif a[0] == 'sync':
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st[a[1]]))
+elif a[0] == 'get':
+    print(json.dumps([x for x in st['items'] if x['id'] == a[2]][0]))
+elif a[0] == 'create' and a[1] == 'folder':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['id'] = f"66666666-7777-4888-8999-{{st['seq']:012x}}"
+    st['folders'].append(obj)
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['id'] = f"77777777-8888-4999-8aaa-{{st['seq']:012x}}"
+    st['items'].append(obj)
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'edit':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = a[2]
+    st['items'] = [obj if it['id'] == a[2] else it for it in st['items']]
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None, min_free_disk_bytes=0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+
+        real_record_res = adapter._record_spawn_reservation_locked
+        real_record_phase = adapter._record_request_phase_locked
+
+        # --- 1. Folder create hook (`folder_spawned`): cancel & deadline expiry ---
+        for mode in ('cancel', 'expire'):
+            st = json.loads(state.read_text())
+            st['folders'] = []
+            state.write_text(json.dumps(st))
+            cancel_ev = threading.Event()
+
+            def trip_in_folder_hook(*, kind, key, request_id, phase, _mode=mode, _ev=cancel_ev):
+                real_record_res(kind=kind, key=key, request_id=request_id, phase=phase)
+                if kind == 'folder' and phase == 'folder_spawned':
+                    if _mode == 'cancel':
+                        _ev.set()
+                    else:
+                        harness.clock.advance(200.0)
+
+            adapter._record_spawn_reservation_locked = trip_in_folder_hook
+            calls.write_text('')
+            try:
+                resp = harness.service.handle_create(
+                    peer_ip='127.0.0.1',
+                    auth_header='Bearer ' + writer,
+                    content_type='application/json',
+                    raw_body=json.dumps({'name': f'folder-hook-{mode}', 'type': 'login', 'password': 'pw'}).encode(),
+                    cancel_event=cancel_ev,
+                )
+            finally:
+                adapter._record_spawn_reservation_locked = real_record_res
+
+            assert resp.status == 503
+            logged = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+            assert sum(c == ['create', 'folder'] for c in logged) == 0
+            assert sum(c == ['create', 'item'] for c in logged) == 0
+            ledger = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+            assert ledger['reservations'] == []
+            audit_rec = [r for r in harness.read_all_audit_records() if r.get('request_id') == resp.body['request_id']][-1]
+            if mode == 'cancel':
+                assert audit_rec['http_status'] == 499 and audit_rec['reason'] == 'cancelled_before_write'
+            else:
+                assert audit_rec['http_status'] == 503 and audit_rec['reason'] == 'read_timeout'
+                assert audit_rec.get('mutation_phase') != 'folder_spawned'
+
+        # --- 2. Item create hook (`item_spawned`) AFTER `folder_created=True`: cancel & deadline expiry ---
+        for mode in ('cancel', 'expire'):
+            st = json.loads(state.read_text())
+            st['folders'] = []
+            state.write_text(json.dumps(st))
+            cancel_ev = threading.Event()
+
+            def trip_in_item_hook_after_folder(*, kind, key, request_id, phase, _mode=mode, _ev=cancel_ev):
+                real_record_res(kind=kind, key=key, request_id=request_id, phase=phase)
+                if kind == 'item' and phase == 'item_spawned':
+                    if _mode == 'cancel':
+                        _ev.set()
+                    else:
+                        harness.clock.advance(200.0)
+
+            adapter._record_spawn_reservation_locked = trip_in_item_hook_after_folder
+            calls.write_text('')
+            try:
+                resp = harness.service.handle_create(
+                    peer_ip='127.0.0.1',
+                    auth_header='Bearer ' + writer,
+                    content_type='application/json',
+                    raw_body=json.dumps({'name': f'after-folder-hook-{mode}', 'type': 'login', 'password': 'pw'}).encode(),
+                    cancel_event=cancel_ev,
+                )
+            finally:
+                adapter._record_spawn_reservation_locked = real_record_res
+
+            assert resp.status == 503
+            logged = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+            assert sum(c == ['create', 'folder'] for c in logged) == 1
+            assert sum(c == ['create', 'item'] for c in logged) == 0
+            ledger = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+            assert ledger['reservations'] == []
+            req_entry = next(r for r in ledger['requests'] if r['request_id'] == resp.body['request_id'])
+            audit_rec = [r for r in harness.read_all_audit_records() if r.get('request_id') == resp.body['request_id']][-1]
+            if mode == 'cancel':
+                assert audit_rec['http_status'] == 499
+                assert audit_rec['reason'] == 'cancelled_after_folder_create'
+                assert audit_rec['mutation_phase'] == 'cancelled_after_folder_create'
+                assert req_entry['phase'] == 'cancelled_after_folder_create' and req_entry['status'] == 'aborted'
+            else:
+                assert audit_rec['http_status'] == 503
+                assert audit_rec['reason'] == 'read_timeout'
+                assert audit_rec['mutation_phase'] == 'aborted_after_folder_create'
+                assert req_entry['phase'] == 'aborted_after_folder_create' and req_entry['status'] == 'aborted'
+
+        # --- 3. Item create hook (`item_spawned`) when folder ALREADY exists (`folder_created=False`): cancel & expiry ---
+        st = json.loads(state.read_text())
+        st['folders'] = [{'id': folder_id, 'name': 'agent-created'}]
+        state.write_text(json.dumps(st))
+        for mode in ('cancel', 'expire'):
+            cancel_ev = threading.Event()
+
+            def trip_in_item_hook(*, kind, key, request_id, phase, _mode=mode, _ev=cancel_ev):
+                real_record_res(kind=kind, key=key, request_id=request_id, phase=phase)
+                if kind == 'item' and phase == 'item_spawned':
+                    if _mode == 'cancel':
+                        _ev.set()
+                    else:
+                        harness.clock.advance(200.0)
+
+            adapter._record_spawn_reservation_locked = trip_in_item_hook
+            calls.write_text('')
+            try:
+                resp = harness.service.handle_create(
+                    peer_ip='127.0.0.1',
+                    auth_header='Bearer ' + writer,
+                    content_type='application/json',
+                    raw_body=json.dumps({'name': f'item-only-hook-{mode}', 'type': 'login', 'password': 'pw'}).encode(),
+                    cancel_event=cancel_ev,
+                )
+            finally:
+                adapter._record_spawn_reservation_locked = real_record_res
+
+            assert resp.status == 503
+            logged = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+            assert sum(c == ['create', 'item'] for c in logged) == 0
+            ledger = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+            assert ledger['reservations'] == []
+            audit_rec = [r for r in harness.read_all_audit_records() if r.get('request_id') == resp.body['request_id']][-1]
+            if mode == 'cancel':
+                assert audit_rec['http_status'] == 499 and audit_rec['reason'] == 'cancelled_before_write'
+            else:
+                assert audit_rec['http_status'] == 503 and audit_rec['reason'] == 'read_timeout'
+                assert audit_rec.get('mutation_phase') != 'item_spawned'
+
+        # --- 4. Rename edit hook (`edit_spawned`): cancel & deadline expiry ---
+        for mode in ('cancel', 'expire'):
+            cancel_ev = threading.Event()
+
+            def trip_in_edit_hook(*, kind, key, request_id, phase, status, _mode=mode, _ev=cancel_ev):
+                real_record_phase(kind=kind, key=key, request_id=request_id, phase=phase, status=status)
+                if kind == 'rename' and phase == 'edit_spawned':
+                    if _mode == 'cancel':
+                        _ev.set()
+                    else:
+                        harness.clock.advance(200.0)
+
+            adapter._record_request_phase_locked = trip_in_edit_hook
+            calls.write_text('')
+            try:
+                resp = harness.service.handle_rename(
+                    peer_ip='127.0.0.1',
+                    auth_header='Bearer ' + writer,
+                    content_type='application/json',
+                    raw_body=json.dumps({'name': 'hook-rename-src', 'new_name': f'hook-rename-dst-{mode}'}).encode(),
+                    cancel_event=cancel_ev,
+                )
+            finally:
+                adapter._record_request_phase_locked = real_record_phase
+
+            assert resp.status == 503
+            logged = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+            assert sum(c == ['edit', 'item'] for c in logged) == 0
+            ledger = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+            req_entry = next(r for r in ledger['requests'] if r['request_id'] == resp.body['request_id'])
+            audit_rec = [r for r in harness.read_all_audit_records() if r.get('request_id') == resp.body['request_id']][-1]
+            if mode == 'cancel':
+                assert audit_rec['http_status'] == 499 and audit_rec['reason'] == 'cancelled_before_write'
+                assert req_entry['phase'] == 'cancelled_before_write' and req_entry['status'] == 'aborted'
+            else:
+                assert audit_rec['http_status'] == 503 and audit_rec['reason'] == 'read_timeout'
+                assert 'mutation_phase' not in audit_rec
+                assert req_entry['phase'] == 'pre_spawn' and req_entry['status'] == 'aborted'
+
+        # --- 5. Remaining deadline budget is recomputed after hook right before Popen ---
+        observed_spawn_timeouts: list[float] = []
+        real_spawn_bw = adapter._spawn_bw
+
+        def observe_timeout(args, **kw):
+            if args[:2] == ['create', 'item']:
+                observed_spawn_timeouts.append(kw['timeout'])
+            return real_spawn_bw(args, **kw)
+
+        def consume_budget_in_item_hook(*, kind, key, request_id, phase):
+            real_record_res(kind=kind, key=key, request_id=request_id, phase=phase)
+            if kind == 'item' and phase == 'item_spawned':
+                harness.clock.advance(0.35)
+
+        adapter._spawn_bw = observe_timeout
+        adapter._record_spawn_reservation_locked = consume_budget_in_item_hook
+        try:
+            adapter.create_item(
+                {'name': 'budget-clamped-item', 'type': 1, 'login': {'password': 'pw'}},
+                timeout_seconds=0.50,
+                deadline=harness.clock.monotonic() + 0.50,
+            )
+        finally:
+            adapter._spawn_bw = real_spawn_bw
+            adapter._record_spawn_reservation_locked = real_record_res
+        assert len(observed_spawn_timeouts) == 1
+        assert observed_spawn_timeouts[0] == pytest.approx(0.15, abs=1e-6)
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round5_important2_ledger_serialized_byte_size_guard_and_reconciliation_headroom(
+    harness,
+):
+    """Round 5 IMPORTANT 2:
+    - Guard `pending_mutations.json` UTF-8 serialized byte size BEFORE atomic replacement.
+    - New reservations fail closed (`VaultUnavailableError("pending_mutation_ledger_full")`) BEFORE
+      spawning `bw` when crossing `MAX_LEDGER_RESERVATION_BYTES` (`MAX_LEDGER_BYTES - 64 KiB`),
+      leaving the existing ledger completely intact, readable, and evicting ZERO unresolved entries.
+    - Existing unresolved reservations still reconcile cleanly within the 64 KiB headroom.
+    """
+    from dataclasses import replace
+    from garak.security import atomic_write_private_file, ensure_private_dir
+    from garak.vault import (
+        BitwardenCLIAdapter,
+        MAX_LEDGER_BYTES,
+        MAX_LEDGER_REQUEST_RECORDS,
+        MAX_LEDGER_RESERVATION_BYTES,
+    )
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r5-i2'
+    state = root / 'r5-i2-state.json'
+    calls = root / 'r5-i2-calls.jsonl'
+    folder_id = '88888888-9999-4aaa-8bbb-000000000801'
+    state.write_text(json.dumps({
+        'folders': [{'id': folder_id, 'name': 'agent-created'}],
+        'items': [],
+        'seq': 1,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r5-i2')
+elif a[0] == 'sync':
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st[a[1]]))
+elif a[0] == 'create' and a[1] == 'folder':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['id'] = f"88888888-9999-4aaa-8bbb-{{st['seq']:012x}}"
+    st['folders'].append(obj)
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['id'] = f"99999999-aaaa-4bbb-8ccc-{{st['seq']:012x}}"
+    st['items'].append(obj)
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None, min_free_disk_bytes=0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        assert MAX_LEDGER_RESERVATION_BYTES == MAX_LEDGER_BYTES - 64 * 1024
+
+        # Build a valid mode-0600 ledger with distinct unresolved item names right below MAX_LEDGER_RESERVATION_BYTES.
+        scope = adapter._vault_scope()
+        ts = adapter._ledger_utc_iso()
+        reservations: list[dict[str, str]] = []
+        idx = 0
+        while True:
+            candidate = {
+                'vault_scope': scope,
+                'kind': 'item',
+                'key': f'pending-distinct-secret-{idx:05d}-' + ('x' * 80),
+                'request_id': f'req_seed_{idx:05d}',
+                'phase': 'item_spawned',
+                'status': 'unresolved',
+                'updated_at': ts,
+            }
+            trial_res = reservations + [candidate]
+            trial_req = trial_res[-MAX_LEDGER_REQUEST_RECORDS:]
+            trial_bytes = (
+                json.dumps(
+                    {'reservations': trial_res, 'requests': trial_req},
+                    separators=(',', ':'),
+                    ensure_ascii=False,
+                ).encode('utf-8')
+                + b'\n'
+            )
+            if len(trial_bytes) > MAX_LEDGER_RESERVATION_BYTES:
+                break
+            reservations.append(candidate)
+            idx += 1
+
+        seeded_requests = [dict(r) for r in reservations[-MAX_LEDGER_REQUEST_RECORDS:]]
+        seeded_payload = (
+            json.dumps(
+                {'reservations': reservations, 'requests': seeded_requests},
+                separators=(',', ':'),
+                ensure_ascii=False,
+            ).encode('utf-8')
+            + b'\n'
+        )
+        assert MAX_LEDGER_RESERVATION_BYTES - 400 < len(seeded_payload) <= MAX_LEDGER_RESERVATION_BYTES
+        ensure_private_dir(cfg.home_dir)
+        ensure_private_dir(cfg.state_dir, root=cfg.home_dir)
+        atomic_write_private_file(cfg.pending_mutations_path, seeded_payload, root=cfg.home_dir)
+        initial_count = len(reservations)
+        first_reserved_name = reservations[0]['key']
+        last_reserved_name = reservations[-1]['key']
+
+        # 1. Attempting a brand-new item create crosses MAX_LEDGER_RESERVATION_BYTES and fails closed BEFORE spawning bw!
+        calls.write_text('')
+        st_full, _, b_full = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({
+                'name': 'overflow-distinct-item-' + ('y' * 80),
+                'type': 'login',
+                'password': 'pw',
+            }).encode(),
+            headers=headers,
+        )
+        assert st_full == 503 and b_full['error']['code'] == 'unavailable'
+        assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+        audit_full = [r for r in harness.read_all_audit_records() if r.get('request_id') == b_full['request_id']][-1]
+        assert audit_full['reason'] == 'pending_mutation_ledger_full'
+        # Ledger on disk is untouched byte-for-byte (zero eviction, readable).
+        assert cfg.pending_mutations_path.read_bytes() == seeded_payload
+
+        # 2. Same fail-closed check before spawning `bw create folder` when folder is absent!
+        st = json.loads(state.read_text())
+        st['folders'] = []
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        st_ffull, _, b_ffull = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({
+                'name': 'overflow-folder-trigger-' + ('z' * 80),
+                'type': 'login',
+                'password': 'pw',
+            }).encode(),
+            headers=headers,
+        )
+        assert st_ffull == 503 and b_ffull['error']['code'] == 'unavailable'
+        assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+        assert cfg.pending_mutations_path.read_bytes() == seeded_payload
+
+        # 3. Reveal an existing unresolved reservation (`last_reserved_name`) -> reconciles cleanly
+        #    within the 64 KiB headroom without evicting any other unresolved entry!
+        st = json.loads(state.read_text())
+        st['folders'] = [{'id': folder_id, 'name': 'agent-created'}]
+        st['items'] = [
+            {
+                'id': '99999999-aaaa-4bbb-8ccc-000000000001',
+                'type': 1,
+                'name': last_reserved_name,
+                'login': {'password': 'pw'},
+            }
+        ]
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+
+        st_rec, _, b_rec = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': last_reserved_name, 'type': 'login', 'password': 'pw'}).encode(),
+            headers=headers,
+        )
+        assert st_rec == 409 and b_rec['error']['code'] == 'conflict'
+        assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+
+        reconciled_doc = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        assert len(reconciled_doc['reservations']) == initial_count - 1
+        remaining_keys = {r['key'] for r in reconciled_doc['reservations']}
+        assert last_reserved_name not in remaining_keys
+        assert first_reserved_name in remaining_keys
+        last_req = next(r for r in reconciled_doc['requests'] if r['request_id'] == reservations[-1]['request_id'])
+        assert last_req['phase'] == 'item_reconciled' and last_req['status'] == 'reconciled'
+
+        # 4. Now that one reservation reconciled and freed space below MAX_LEDGER_RESERVATION_BYTES,
+        #    a new short-named item fits and creates cleanly (201)!
+        st_fit, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'fits-now', 'type': 'login', 'password': 'pw'}).encode(),
+            headers=headers,
+        )
+        assert st_fit == 201
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
