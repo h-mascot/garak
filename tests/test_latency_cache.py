@@ -89,7 +89,7 @@ def _get(adapter: BitwardenCLIAdapter, name: str) -> str:
 def test_default_config_keeps_sync_and_list_on_every_fetch(short_home: Path):
     adapter, items, calls = _setup(short_home)
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
     assert _get(adapter, "fixture/item") == value
     assert _calls(calls) == ["status", "unlock", "sync", "list", "get"]
     assert _get(adapter, "fixture/item") == value
@@ -101,7 +101,7 @@ def test_enabled_reuses_recent_sync_and_index(short_home: Path):
         short_home, fetch_sync_max_age_seconds=60.0, item_index_ttl_seconds=600.0
     )
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
     assert _get(adapter, "fixture/item") == value
     assert _calls(calls) == ["status", "unlock", "sync", "list", "get"]
     assert _get(adapter, "fixture/item") == value
@@ -113,12 +113,12 @@ def test_enabled_new_item_triggers_sync_and_rebuild(short_home: Path):
         short_home, fetch_sync_max_age_seconds=60.0, item_index_ttl_seconds=600.0
     )
     first, second = gen_disposable("first"), gen_disposable("second")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": first}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": first}}])
     _get(adapter, "fixture/item")
     _calls(calls)
     _set(items, [
-        {"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": first}},
-        {"id": "fixture-b", "type": 1, "name": "fixture/new", "login": {"password": second}},
+        {"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": first}},
+        {"id": "11111111-1111-4111-8111-00000000000b", "type": 1, "name": "fixture/new", "login": {"password": second}},
     ])
     assert _get(adapter, "fixture/new") == second
     assert _calls(calls) == ["sync", "list", "get"]
@@ -129,16 +129,16 @@ def test_enabled_rename_and_trash_never_return_stale_identity(short_home: Path):
         short_home, fetch_sync_max_age_seconds=60.0, item_index_ttl_seconds=600.0
     )
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
     _get(adapter, "fixture/item")
     _calls(calls)
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/renamed", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/renamed", "login": {"password": value}}])
     with pytest.raises(ItemNotFoundError):
         _get(adapter, "fixture/item")
     assert _calls(calls) == ["get", "sync", "list"]
     assert _get(adapter, "fixture/renamed") == value
     _calls(calls)
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/renamed", "deletedDate": "fixture-deleted", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/renamed", "deletedDate": "fixture-deleted", "login": {"password": value}}])
     with pytest.raises(ItemNotFoundError):
         _get(adapter, "fixture/renamed")
 
@@ -148,7 +148,7 @@ def test_enabled_sync_age_expiry_forces_sync(short_home: Path):
         short_home, fetch_sync_max_age_seconds=60.0, item_index_ttl_seconds=600.0
     )
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
     _get(adapter, "fixture/item")
     _calls(calls)
     # Sync expiry triggers _sync_locked(), which also invalidates any pre-sync _index.
@@ -166,7 +166,7 @@ def test_enabled_failed_sync_still_denies(short_home: Path):
         short_home, fetch_sync_max_age_seconds=60.0, item_index_ttl_seconds=600.0
     )
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
     _get(adapter, "fixture/item")
     adapter._sync_ok = False
     _calls(calls)
@@ -190,7 +190,7 @@ def test_background_sync_keeps_sync_fresh_and_stops_on_shutdown(short_home: Path
         background_sync_interval_seconds=15.0,
     )
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
     adapter.start_background_sync()
     assert adapter.background_sync_count == 0
     assert _get(adapter, "fixture/item") == value
@@ -219,7 +219,7 @@ def test_health_slow_sync_reports_stale_ready_within_grace(short_home: Path):
         health_slow_sync_grace_seconds=300.0,
     )
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
     _get(adapter, "fixture/item")
     adapter._last_sync_completed_at -= 120.0
     original = adapter._sync_locked
@@ -238,7 +238,7 @@ def test_health_slow_sync_reports_stale_ready_within_grace(short_home: Path):
 def test_health_real_sync_failure_still_fails(short_home: Path):
     adapter, items, _calls_path = _setup(short_home, health_slow_sync_grace_seconds=300.0)
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
     _get(adapter, "fixture/item")
     adapter._last_sync_completed_at -= 120.0
 
@@ -252,7 +252,7 @@ def test_health_real_sync_failure_still_fails(short_home: Path):
 def test_health_grace_default_off(short_home: Path):
     adapter, items, _calls_path = _setup(short_home)
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
     _get(adapter, "fixture/item")
     adapter._last_sync_completed_at -= 120.0
     adapter._sync_locked = lambda _deadline: (_ for _ in ()).throw(VaultUnavailableError("bw_timeout"))
@@ -287,7 +287,7 @@ def test_health_stays_ready_during_and_between_background_syncs_with_enterprise_
     adapter.start_background_sync()
     try:
         value = gen_disposable("value")
-        _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+        _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
         assert adapter.fetch_field(
             "fixture/item",
             FieldSelector("password"),
@@ -402,7 +402,7 @@ def test_background_sync_timeout_preserves_sync_ok_within_grace_and_contended_st
         config, FakeMasterProvider(master=gen_disposable("master")), clock=clock
     )
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
     assert adapter.fetch_field(
         "fixture/item",
         FieldSelector("password"),
@@ -560,7 +560,7 @@ def test_important3_honest_sync_health_max_age_no_warmer_zero_grace_and_terminal
     clock = FakeClock(monotonic_start=5000.0)
     binary, items, calls = _fake_bw(short_home.parent)
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
 
     # 1. Explicit sync_health_max_age_seconds=15.0 with no running warmer and grace=300:
     # past 15s, check_health() MUST probe (and if server is dead, fail closed immediately!).
@@ -709,7 +709,7 @@ def test_round2_i3_nonsync_lock_stopped_warmer_and_singleflight_probe_generation
     clock = FakeClock(monotonic_start=9000.0)
     binary, items, _calls_path = _fake_bw(short_home.parent)
     value = gen_disposable("value")
-    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+    _set(items, [{"id": "11111111-1111-4111-8111-00000000000a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
 
     # 1. Non-sync lock holder (ordinary list holding _op_lock, age 90s, health_age 60s, grace 300s, no warmer):
     cfg = GarakConfig(

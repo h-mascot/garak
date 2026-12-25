@@ -16,7 +16,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Protocol
 
@@ -110,10 +110,41 @@ _LEDGER_ACTIVE_RESERVATION_STATUSES = frozenset({"unresolved", "committed"})
 _STRICT_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
+_ISO_DELETED_DATE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}"
+    r"(?:[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})?)?\Z"
+)
 
 
 def _is_strict_uuid(value: Any) -> bool:
     return isinstance(value, str) and _STRICT_UUID_RE.fullmatch(value) is not None
+
+
+def _classify_deleted_date(value: Any) -> Literal["live", "trashed", "malformed"]:
+    """Classify a Bitwarden ``deletedDate`` field strictly.
+
+    Only ``None`` (live) or a valid ISO-8601 date/timestamp string (trashed)
+    is accepted.  Any other value (e.g. ``"false"``, ``False``, empty string,
+    non-string, unparseable string, or invalid calendar date) is ``"malformed"``.
+    """
+    if value is None:
+        return "live"
+    if not isinstance(value, str) or _ISO_DELETED_DATE_RE.fullmatch(value) is None:
+        return "malformed"
+    normalized = value
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    if "." in normalized:
+        head, tail = normalized.split(".", 1)
+        frac_end = 0
+        while frac_end < len(tail) and tail[frac_end].isdigit():
+            frac_end += 1
+        normalized = f"{head}.{tail[:min(frac_end, 6)]}{tail[frac_end:]}"
+    try:
+        datetime.fromisoformat(normalized)
+    except ValueError:
+        return "malformed"
+    return "trashed"
 
 
 class _LedgerPostReplaceError(VaultUnavailableError):
@@ -273,7 +304,10 @@ def summarize_live_items(entries: list[Any]) -> list[ItemSummary]:
     """Summarize every non-deleted entry, dropping raw records from scope."""
     summaries: list[ItemSummary] = []
     for entry in entries:
-        if not isinstance(entry, dict) or entry.get("deletedDate"):
+        if (
+            not isinstance(entry, dict)
+            or _classify_deleted_date(entry.get("deletedDate")) != "live"
+        ):
             continue
         summary = summarize_item(entry)
         if summary is not None:
@@ -287,12 +321,25 @@ def idless_live_names(entries: list[Any]) -> list[str]:
     for entry in entries:
         if (
             not isinstance(entry, dict)
-            or entry.get("deletedDate")
+            or _classify_deleted_date(entry.get("deletedDate")) != "live"
             or not isinstance(entry.get("name"), str)
         ):
             continue
         raw_id = entry.get("id")
         if not isinstance(raw_id, str) or not raw_id.strip():
+            names.append(entry["name"])
+    return names
+
+
+def malformed_deleted_date_names(entries: list[Any]) -> list[str]:
+    """Names of entries carrying a malformed ``deletedDate`` value."""
+    names: list[str] = []
+    for entry in entries:
+        if (
+            isinstance(entry, dict)
+            and _classify_deleted_date(entry.get("deletedDate")) == "malformed"
+            and isinstance(entry.get("name"), str)
+        ):
             names.append(entry["name"])
     return names
 
@@ -431,31 +478,72 @@ def parse_env_notes(notes: str, field: str) -> str | None:
 def parse_bw_json(
     raw: bytes, *, expected_start: str, decode_errors: str = "replace"
 ) -> Any:
-    """Parse JSON from bw CLI stdout using raw_decode at line-start candidates only.
+    """Parse one unambiguous JSON value from bw CLI stdout.
 
     Skips leading warning lines (including warnings containing braces/brackets),
-    accepts trailing whitespace/noise after the decoded JSON value, and bounds
-    decode attempts to prevent quadratic rescanning on non-JSON payloads.
+    accepts trailing non-JSON text lines after the decoded JSON value, rejects
+    duplicate object keys, non-finite JSON constants, and ambiguous
+    multi-document JSON streams, and bounds decode attempts to prevent
+    quadratic rescanning on non-JSON payloads.
     """
     text = raw.decode("utf-8", errors=decode_errors)
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(
+        object_pairs_hook=_no_duplicate_json_keys,
+        parse_constant=_reject_nonfinite_json_constant,
+    )
     offset = 0
     attempts = 0
+    found = False
+    found_value: Any = None
+    found_end = 0
     for line in text.splitlines(keepends=True):
         stripped = line.lstrip()
-        if stripped.startswith(expected_start):
+        if stripped and stripped[0] in ("{", "["):
             attempts += 1
             if attempts > MAX_JSON_DECODE_ATTEMPTS:
                 break
             lead = len(line) - len(stripped)
             try:
-                value, _end = decoder.raw_decode(text, offset + lead)
-                return value
+                candidate, candidate_end = decoder.raw_decode(text, offset + lead)
             except json.JSONDecodeError:
                 pass
+            else:
+                if stripped.startswith(expected_start):
+                    found_value = candidate
+                    found_end = candidate_end
+                    found = True
+                    break
+                raise ValueError("bw_json_ambiguous_multi_document")
         offset += len(line)
 
-    raise ValueError("bw_json_not_found")
+    if not found:
+        raise ValueError("bw_json_not_found")
+
+    rest = text[found_end:]
+    if rest.strip():
+        first_nl = rest.find("\n")
+        same_line_tail = (rest if first_nl == -1 else rest[:first_nl]).strip()
+        if same_line_tail:
+            raise ValueError("bw_json_ambiguous_multi_document")
+        tail = rest[first_nl + 1 :]
+        tail_offset = 0
+        tail_attempts = 0
+        for tail_line in tail.splitlines(keepends=True):
+            tail_stripped = tail_line.lstrip()
+            if tail_stripped and tail_stripped[0] in ("{", "["):
+                tail_attempts += 1
+                if tail_attempts > MAX_JSON_DECODE_ATTEMPTS:
+                    raise ValueError("bw_json_ambiguous_multi_document")
+                tail_lead = len(tail_line) - len(tail_stripped)
+                try:
+                    decoder.raw_decode(tail, tail_offset + tail_lead)
+                except json.JSONDecodeError:
+                    pass
+                else:
+                    raise ValueError("bw_json_ambiguous_multi_document")
+            tail_offset += len(tail_line)
+
+    return found_value
 
 
 def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -469,6 +557,26 @@ def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _reject_nonfinite_json_constant(_token: str) -> Any:
     raise ValueError("non_finite_json_constant")
+
+
+def _parse_strict_json_object(raw: bytes) -> dict[str, Any]:
+    """Decode raw bytes as strict UTF-8 and parse ONE unambiguous JSON object.
+
+    Rejects invalid UTF-8 bytes, leading warnings, trailing garbage,
+    multi-object streams, non-object JSON values, non-finite constants, and
+    duplicate keys at any nesting depth.
+    """
+    text = raw.decode("utf-8", errors="strict").strip()
+    if not text.startswith("{") or not text.endswith("}"):
+        raise ValueError("bw_not_single_json_object")
+    doc = json.loads(
+        text,
+        object_pairs_hook=_no_duplicate_json_keys,
+        parse_constant=_reject_nonfinite_json_constant,
+    )
+    if not isinstance(doc, dict):
+        raise ValueError("bw_not_json_object")
+    return doc
 
 
 def _parse_strict_bw_create_object(
@@ -487,16 +595,7 @@ def _parse_strict_bw_create_object(
     present.  Clears the parsed dict before returning so echoed fields do not
     linger in memory.
     """
-    text = raw.decode("utf-8", errors="strict").strip()
-    if not text.startswith("{") or not text.endswith("}"):
-        raise ValueError("bw_create_not_single_json_object")
-    doc = json.loads(
-        text,
-        object_pairs_hook=_no_duplicate_json_keys,
-        parse_constant=_reject_nonfinite_json_constant,
-    )
-    if not isinstance(doc, dict):
-        raise ValueError("bw_create_not_object")
+    doc = _parse_strict_json_object(raw)
     try:
         if expected_object is not None and "object" in doc:
             if doc["object"] != expected_object:
@@ -1375,16 +1474,20 @@ class BitwardenCLIAdapter:
 
     def _reconcile_live_items_locked(
         self,
-        live_norm_names: set[str],
         *,
-        live_norm_name_by_uuid: dict[str, str] | None = None,
-        trashed_uuids: set[str] | None = None,
+        live_norm_name_by_uuid: dict[str, str],
+        trashed_uuids: set[str],
         strict: bool = False,
     ) -> None:
         self._flush_never_launched_cleanups_locked(strict=strict)
-        live_by_uuid = live_norm_name_by_uuid or {}
-        trashed = trashed_uuids or set()
-        if not live_norm_names and not live_by_uuid and not trashed:
+        live_by_uuid = {
+            k.lower(): v
+            for k, v in live_norm_name_by_uuid.items()
+            if _is_strict_uuid(k) and isinstance(v, str) and v
+        }
+        trashed = {u.lower() for u in trashed_uuids if _is_strict_uuid(u)}
+        verified_live_norm_names = set(live_by_uuid.values())
+        if not live_by_uuid and not trashed:
             return
         try:
             reservations, requests = self._load_mutation_ledger_locked(create_dirs=False)
@@ -1411,7 +1514,7 @@ class BitwardenCLIAdapter:
                         if entry["status"] == "unresolved":
                             reconciled_item_req_ids.add(entry["request_id"])
                         continue
-                elif entry["key"] in live_norm_names:
+                elif entry["key"] in verified_live_norm_names:
                     if entry["status"] == "unresolved":
                         reconciled_item_req_ids.add(entry["request_id"])
                     continue
@@ -1463,7 +1566,11 @@ class BitwardenCLIAdapter:
         scope = self._vault_scope()
         matched_req_ids: set[str] = set()
         remaining: list[dict[str, str]] = []
-        obs_lower = observed_folder_id.lower() if observed_folder_id is not None else None
+        obs_lower = (
+            observed_folder_id.lower() if _is_strict_uuid(observed_folder_id) else None
+        )
+        if obs_lower is None:
+            return
         for entry in reservations:
             if (
                 entry["vault_scope"] == scope
@@ -1472,11 +1579,11 @@ class BitwardenCLIAdapter:
             ):
                 target_id = entry.get("target_id")
                 if target_id is not None:
-                    if obs_lower is not None and obs_lower == target_id.lower():
+                    if obs_lower == target_id.lower():
                         if entry["status"] == "unresolved":
                             matched_req_ids.add(entry["request_id"])
                         continue
-                elif observed_folder_id is not None:
+                else:
                     if entry["status"] == "unresolved":
                         matched_req_ids.add(entry["request_id"])
                     continue
@@ -1945,10 +2052,14 @@ class BitwardenCLIAdapter:
 
     def _list_items_locked(
         self, deadline: float, *, strict_reconcile: bool = False
-    ) -> tuple[list[ItemSummary], list[str], list[str]]:
-        """List value-free live item summaries, all live names, and ID-less live names.
+    ) -> tuple[list[ItemSummary], list[str], list[str], list[str]]:
+        """List value-free live item summaries, collision names, ID-less live names,
+        and malformed live/ambiguous-deletion names.
 
-        Deleted (trashed) items are excluded.  Raw records are dropped promptly.
+        Confirmed trashed items (valid ISO-8601 ``deletedDate``) are excluded.
+        Malformed rows (invalid ``deletedDate`` or non-UUID ``id``) never enter
+        the usable index and never retire reservations, while remaining
+        collision blockers.  Raw records are dropped promptly.
         """
         rc, stdout, stderr = self._run_bw(
             ["list", "items", "--nointeraction"],
@@ -1960,63 +2071,107 @@ class BitwardenCLIAdapter:
                 raise VaultLockedError("session_invalidated")
             raise VaultUnavailableError("list_items_failed")
         try:
-            raw_items = parse_bw_json(stdout, expected_start="[")
+            raw_items = parse_bw_json(
+                stdout, expected_start="[", decode_errors="strict"
+            )
         except Exception as exc:
             raise VaultUnavailableError("list_items_invalid_json") from exc
+        finally:
+            del stdout
         if not isinstance(raw_items, list):
             raise VaultUnavailableError("list_items_invalid_shape")
 
-        live_names: list[str] = []
+        summaries: list[ItemSummary] = []
+        collision_names: list[str] = []
+        idless_names: list[str] = []
+        malformed_names: list[str] = []
         live_norm_name_by_uuid: dict[str, str] = {}
         trashed_uuids: set[str] = set()
+        malformed_uuids: set[str] = set()
         for entry in raw_items:
             if not isinstance(entry, dict):
                 continue
             raw_id = entry.get("id")
             valid_uuid = raw_id.lower() if _is_strict_uuid(raw_id) else None
-            if entry.get("deletedDate"):
+            del_state = _classify_deleted_date(entry.get("deletedDate"))
+            if del_state == "trashed":
                 if valid_uuid is not None:
                     trashed_uuids.add(valid_uuid)
                 continue
             raw_name = entry.get("name")
-            if not isinstance(raw_name, str):
+            if del_state == "malformed":
+                if valid_uuid is not None:
+                    malformed_uuids.add(valid_uuid)
+                if isinstance(raw_name, str):
+                    collision_names.append(raw_name)
+                    malformed_names.append(raw_name)
                 continue
-            live_names.append(raw_name)
+            if not isinstance(raw_name, str):
+                if valid_uuid is not None:
+                    malformed_uuids.add(valid_uuid)
+                continue
+            collision_names.append(raw_name)
             if valid_uuid is not None:
-                live_norm_name_by_uuid[valid_uuid] = raw_name.strip().casefold()
+                summary = summarize_item(entry)
+                if summary is not None:
+                    summaries.append(summary)
+                norm_name = raw_name.strip().casefold()
+                prev_norm = live_norm_name_by_uuid.get(valid_uuid)
+                if prev_norm is not None and prev_norm != norm_name:
+                    malformed_uuids.add(valid_uuid)
+                else:
+                    live_norm_name_by_uuid[valid_uuid] = norm_name
+            elif not isinstance(raw_id, str) or not raw_id.strip():
+                idless_names.append(raw_name)
+            else:
+                malformed_names.append(raw_name)
 
-        idless_names = idless_live_names(raw_items)
-        summaries = summarize_live_items(raw_items)
+        conflicting_uuids = malformed_uuids | (
+            set(live_norm_name_by_uuid) & trashed_uuids
+        )
+        for bad_uuid in conflicting_uuids:
+            live_norm_name_by_uuid.pop(bad_uuid, None)
+            trashed_uuids.discard(bad_uuid)
+
         del raw_items
-        del stdout
 
         if self._config.item_index_ttl_seconds > 0:
             by_name: dict[str, list[str]] = {}
             for summary in summaries:
-                by_name.setdefault(summary.name, []).append(summary.item_id)
+                if _is_strict_uuid(summary.item_id):
+                    by_name.setdefault(summary.name, []).append(summary.item_id)
+                else:
+                    by_name.setdefault(summary.name, []).append("")
             for missing_id_name in idless_names:
                 by_name.setdefault(missing_id_name, []).append("")
+            for bad_name in malformed_names:
+                by_name.setdefault(bad_name, []).append("")
             self._index = by_name
             self._index_built_at = self._clock.monotonic()
         if strict_reconcile or (self._sync_ok and self._synced_since_last_mutation):
             self._reconcile_live_items_locked(
-                {existing.strip().casefold() for existing in live_names},
                 live_norm_name_by_uuid=live_norm_name_by_uuid,
                 trashed_uuids=trashed_uuids,
                 strict=strict_reconcile,
             )
-        return summaries, live_names, idless_names
+        return summaries, collision_names, idless_names, malformed_names
 
     def _list_summaries_locked(self, deadline: float) -> list[ItemSummary]:
-        summaries, _live_names, _idless_names = self._list_items_locked(deadline)
+        summaries, _collision_names, _idless_names, _malformed_names = (
+            self._list_items_locked(deadline)
+        )
         return summaries
 
     def _list_live_names_locked(self, deadline: float) -> list[str]:
-        _summaries, live_names, _idless_names = self._list_items_locked(deadline)
-        return live_names
+        _summaries, collision_names, _idless_names, _malformed_names = (
+            self._list_items_locked(deadline)
+        )
+        return collision_names
 
     def _get_item_by_id_locked(self, item_id: str, deadline: float) -> dict[str, Any]:
         """Fetch one full item by id; the caller drops it as soon as possible."""
+        if not _is_strict_uuid(item_id):
+            raise VaultMalformedResponseError()
         rc, item_stdout, item_stderr = self._run_bw(
             ["get", "item", item_id, "--nointeraction"],
             timeout=self._step_timeout(deadline, BW_GET_TIMEOUT),
@@ -2028,10 +2183,21 @@ class BitwardenCLIAdapter:
             if b"not found" in (item_stderr + b"\n" + item_stdout).lower():
                 raise ItemNotFoundError("item_not_found")
             raise VaultUnavailableError("get_item_failed")
+        if getattr(self, "_strict_get_item", False):
+            try:
+                return _parse_strict_json_object(item_stdout)
+            except Exception:
+                raise VaultMalformedResponseError() from None
+            finally:
+                del item_stdout
         try:
-            item = parse_bw_json(item_stdout, expected_start="{")
+            item = parse_bw_json(
+                item_stdout, expected_start="{", decode_errors="strict"
+            )
         except Exception as exc:
             raise VaultUnavailableError("get_item_invalid_json") from exc
+        finally:
+            del item_stdout
         if not isinstance(item, dict):
             raise VaultUnavailableError("get_item_invalid_json")
         return item
@@ -2057,7 +2223,11 @@ class BitwardenCLIAdapter:
             # Explicit selector: the fetched item must carry the requested
             # (scope-checked) name, otherwise it is indistinguishable from absent.
             item = self._get_item_by_id_locked(item_id, deadline)
-            if item.get("name") != name or item.get("deletedDate"):
+            del_state = _classify_deleted_date(item.get("deletedDate"))
+            if del_state == "malformed":
+                self._release_item(item)
+                raise VaultMalformedResponseError()
+            if item.get("name") != name or del_state != "live":
                 self._release_item(item)
                 raise ItemNotFoundError("item_name_mismatch")
             try:
@@ -2075,6 +2245,8 @@ class BitwardenCLIAdapter:
             ids = self._index.get(name, [])
             if len(ids) != 1 or not ids[0]:
                 raise _StaleIndex()
+            if not _is_strict_uuid(ids[0]):
+                raise VaultMalformedResponseError()
             rc, item_stdout, item_stderr = self._run_bw(
                 ["get", "item", ids[0], "--nointeraction"],
                 timeout=self._step_timeout(deadline, BW_GET_TIMEOUT),
@@ -2085,14 +2257,17 @@ class BitwardenCLIAdapter:
                     raise VaultLockedError("session_invalidated")
                 raise _StaleIndex()
             try:
-                item = parse_bw_json(item_stdout, expected_start="{")
+                item = parse_bw_json(
+                    item_stdout, expected_start="{", decode_errors="strict"
+                )
             except Exception as exc:
                 raise VaultUnavailableError("get_item_invalid_json") from exc
-            del item_stdout
+            finally:
+                del item_stdout
             if (
                 not isinstance(item, dict)
                 or item.get("name") != name
-                or item.get("deletedDate")
+                or _classify_deleted_date(item.get("deletedDate")) != "live"
             ):
                 self._release_item(item)
                 raise _StaleIndex()
@@ -2106,8 +2281,12 @@ class BitwardenCLIAdapter:
             finally:
                 self._release_item(item)
 
-        summaries, _live_names, idless_names = self._list_items_locked(deadline)
+        summaries, _collision_names, idless_names, malformed_names = (
+            self._list_items_locked(deadline)
+        )
         try:
+            if name in malformed_names:
+                raise VaultMalformedResponseError()
             _check_no_idless_match(summaries, idless_names, name=name)
             target = select_named_item(
                 summaries, name=name, match_username=match_username
@@ -2116,9 +2295,16 @@ class BitwardenCLIAdapter:
         finally:
             del summaries
             del idless_names
+            del malformed_names
 
+        if not _is_strict_uuid(target_id):
+            raise VaultMalformedResponseError()
         item = self._get_item_by_id_locked(target_id, deadline)
-        if item.get("deletedDate"):
+        del_state = _classify_deleted_date(item.get("deletedDate"))
+        if del_state == "malformed":
+            self._release_item(item)
+            raise VaultMalformedResponseError()
+        if del_state != "live":
             self._release_item(item)
             raise ItemNotFoundError("item_not_found")
         try:
@@ -2674,15 +2860,17 @@ class BitwardenCLIAdapter:
         self, item: dict[str, Any], *, deadline: float
     ) -> str | None:
         wanted = item["name"].strip().casefold()
-        _summaries, live_names, _idless_names = self._list_items_locked(
-            deadline, strict_reconcile=True
+        _summaries, collision_names, _idless_names, _malformed_names = (
+            self._list_items_locked(deadline, strict_reconcile=True)
         )
-        del _summaries, _idless_names
+        del _summaries, _idless_names, _malformed_names
         try:
-            live_norm_names = {existing.strip().casefold() for existing in live_names}
+            collision_norm_names = {
+                existing.strip().casefold() for existing in collision_names
+            }
         finally:
-            del live_names
-        if wanted in live_norm_names:
+            del collision_names
+        if wanted in collision_norm_names:
             raise FileExistsError("duplicate_item")
         if self._has_blocking_name_reservation_locked(wanted):
             raise VaultUnavailableError("pending_mutation_unreconciled")
@@ -2708,7 +2896,7 @@ class BitwardenCLIAdapter:
                 raise VaultLockedError("session_invalidated")
             raise VaultUnavailableError("create_operation_failed")
         try:
-            folders = parse_bw_json(out, expected_start="[")
+            folders = parse_bw_json(out, expected_start="[", decode_errors="strict")
         except Exception as exc:
             raise VaultUnavailableError("invalid_folders") from exc
         if not isinstance(folders, list):
@@ -3153,12 +3341,14 @@ class BitwardenCLIAdapter:
     ) -> str:
         if item_id is not None and not _is_strict_uuid(item_id):
             raise VaultMalformedResponseError()
-        summaries, _live_names, idless_names = self._list_items_locked(
-            deadline, strict_reconcile=True
+        summaries, _collision_names, idless_names, malformed_names = (
+            self._list_items_locked(deadline, strict_reconcile=True)
         )
-        del _live_names
+        del _collision_names
         try:
             if item_id is None:
+                if name in malformed_names:
+                    raise VaultMalformedResponseError()
                 _check_no_idless_match(summaries, idless_names, name=name)
                 if any(
                     summary.name == name and not _is_strict_uuid(summary.item_id)
@@ -3187,11 +3377,20 @@ class BitwardenCLIAdapter:
                 raise VaultMalformedResponseError()
 
             wanted = new_name.strip().casefold()
-            if any(
-                summary.item_id.lower() != target_id.lower()
-                and summary.name.strip().casefold() == wanted
-                for summary in summaries
-            ) or any(existing.strip().casefold() == wanted for existing in idless_names):
+            if (
+                any(
+                    summary.item_id.lower() != target_id.lower()
+                    and summary.name.strip().casefold() == wanted
+                    for summary in summaries
+                )
+                or any(
+                    existing.strip().casefold() == wanted for existing in idless_names
+                )
+                or any(
+                    existing.strip().casefold() == wanted
+                    for existing in malformed_names
+                )
+            ):
                 raise TargetNameExistsError("target_name_exists")
             if self._has_blocking_name_reservation_locked(
                 wanted
@@ -3200,8 +3399,13 @@ class BitwardenCLIAdapter:
         finally:
             del summaries
             del idless_names
+            del malformed_names
 
-        item = self._get_item_by_id_locked(target_id, deadline)
+        self._strict_get_item = True
+        try:
+            item = self._get_item_by_id_locked(target_id, deadline)
+        finally:
+            self._strict_get_item = False
         fetched_id = item.get("id")
         if (
             not _is_strict_uuid(fetched_id)
@@ -3209,7 +3413,11 @@ class BitwardenCLIAdapter:
         ):
             self._release_item(item)
             raise VaultMalformedResponseError()
-        if item.get("name") != name or item.get("deletedDate"):
+        del_state = _classify_deleted_date(item.get("deletedDate"))
+        if del_state == "malformed":
+            self._release_item(item)
+            raise VaultMalformedResponseError()
+        if item.get("name") != name or del_state != "live":
             self._release_item(item)
             raise ItemNotFoundError(
                 "item_name_mismatch" if item_id is not None else "item_not_found"
@@ -3223,6 +3431,8 @@ class BitwardenCLIAdapter:
         item["name"] = new_name  # the only field this operation ever changes
         try:
             encoded = _encode_bw_payload(item)
+        except UnicodeError:
+            raise VaultMalformedResponseError() from None
         finally:
             self._release_item(item)
         # A mutation is about to be attempted: the name->UUID index must not
@@ -3371,7 +3581,7 @@ class BitwardenCLIAdapter:
                 raise VaultLockedError("session_invalidated")
             raise VaultUnavailableError(f"list_{kind}_failed")
         try:
-            raw = parse_bw_json(stdout, expected_start="[")
+            raw = parse_bw_json(stdout, expected_start="[", decode_errors="strict")
         except Exception as exc:
             raise VaultUnavailableError(f"list_{kind}_invalid_json") from exc
         if not isinstance(raw, list):
@@ -3730,9 +3940,15 @@ class FakeVaultAdapter:
             )
             if target_item is None:
                 raise ItemNotFoundError("item_not_found")
-            if target_item.get("name") != name or target_item.get("deletedDate"):
+            del_state = _classify_deleted_date(target_item.get("deletedDate"))
+            if del_state == "malformed":
+                raise VaultMalformedResponseError()
+            if target_item.get("name") != name or del_state != "live":
                 raise ItemNotFoundError("item_name_mismatch")
         else:
+            malformed_del_names = malformed_deleted_date_names(self._cached_items)
+            if name in malformed_del_names:
+                raise VaultMalformedResponseError()
             summaries = summarize_live_items(self._cached_items)
             idless_names = idless_live_names(self._cached_items)
             _check_no_idless_match(summaries, idless_names, name=name)
@@ -4041,7 +4257,10 @@ class FakeVaultAdapter:
             raise VaultMalformedResponseError()
         summaries = summarize_live_items(self._cached_items)
         idless_names = idless_live_names(self._cached_items)
+        malformed_del_names = malformed_deleted_date_names(self._cached_items)
         if item_id is None:
+            if name in malformed_del_names:
+                raise VaultMalformedResponseError()
             _check_no_idless_match(summaries, idless_names, name=name)
             if any(
                 summary.name == name and not _is_strict_uuid(summary.item_id)
@@ -4057,11 +4276,18 @@ class FakeVaultAdapter:
         else:
             target_id = item_id
         wanted = new_name.strip().casefold()
-        if any(
-            summary.item_id.lower() != target_id.lower()
-            and summary.name.strip().casefold() == wanted
-            for summary in summaries
-        ) or any(existing.strip().casefold() == wanted for existing in idless_names):
+        if (
+            any(
+                summary.item_id.lower() != target_id.lower()
+                and summary.name.strip().casefold() == wanted
+                for summary in summaries
+            )
+            or any(existing.strip().casefold() == wanted for existing in idless_names)
+            or any(
+                existing.strip().casefold() == wanted
+                for existing in malformed_del_names
+            )
+        ):
             raise TargetNameExistsError("target_name_exists")
         target_item = next(
             (it for it in self._cached_items if it.get("id") == target_id), None
@@ -4071,7 +4297,10 @@ class FakeVaultAdapter:
         fetched_id = target_item.get("id")
         if not _is_strict_uuid(fetched_id) or fetched_id.lower() != target_id.lower():
             raise VaultMalformedResponseError()
-        if target_item.get("name") != name or target_item.get("deletedDate"):
+        del_state = _classify_deleted_date(target_item.get("deletedDate"))
+        if del_state == "malformed":
+            raise VaultMalformedResponseError()
+        if target_item.get("name") != name or del_state != "live":
             raise ItemNotFoundError(
                 "item_name_mismatch" if item_id is not None else "item_not_found"
             )

@@ -350,7 +350,7 @@ def test_warm_enterprise_create_uses_fresh_sync_and_live_checks_without_encode(h
     script = root / 'bw-enterprise-create'
     state = root / 'enterprise-vault.json'
     calls = root / 'enterprise-calls.jsonl'
-    seed_items = [{'id': 'seed-1', 'type': 1, 'name': 'seed/login', 'login': {'password': 'seed-pw'}}]
+    seed_items = [{'id': '11111111-1111-4111-8111-000000000001', 'type': 1, 'name': 'seed/login', 'login': {'password': 'seed-pw'}}]
     seed_folders = [{'id': 'folder-orig', 'name': 'agent-created'}]
     state.write_text(json.dumps({
         'remote_items': list(seed_items),
@@ -529,7 +529,7 @@ def test_create_recovers_from_session_invalidation_and_detects_upstream_duplicat
     script = root / 'bw-recover-create'
     state = root / 'recover-vault.json'
     state.write_text(json.dumps({
-        'items': [{'id': 'seed-1', 'type': 1, 'name': 'seed/login', 'login': {'password': 'pw'}}],
+        'items': [{'id': '11111111-1111-4111-8111-000000000001', 'type': 1, 'name': 'seed/login', 'login': {'password': 'pw'}}],
         'folders': [{'id': 'folder-1', 'name': 'agent-created'}],
         'active_session': 'sess-0',
         'unlocks': 0,
@@ -764,7 +764,7 @@ def test_blocker1_b2_i1_never_replays_spawned_create_and_validates_returned_id(
     state = root / 'b2-r2-state.json'
     calls = root / 'b2-r2-calls.jsonl'
     state.write_text(json.dumps({
-        'remote_items': [{'id': 'seed-1', 'type': 1, 'name': 'seed', 'login': {'password': 'pw'}}],
+        'remote_items': [{'id': '11111111-1111-4111-8111-000000000001', 'type': 1, 'name': 'seed', 'login': {'password': 'pw'}}],
         'remote_folders': [{'id': 'folder-1', 'name': 'agent-created'}],
         'pending_remote_items': [],
         'reveal_pending_on_sync': False,
@@ -1084,8 +1084,8 @@ def test_blocker1_and_important2_separate_local_remote_collide_deletion_and_fold
     state = root / 'b1-r2-state.json'
     calls = root / 'b1-r2-calls.jsonl'
     initial_items = [
-        {'id': 'seed-1', 'type': 1, 'name': 'seed', 'login': {'password': 'pw-1'}},
-        {'id': 'del-1', 'type': 1, 'name': 'deleted-upstream', 'login': {'password': 'old-pw'}},
+        {'id': '11111111-1111-4111-8111-000000000001', 'type': 1, 'name': 'seed', 'login': {'password': 'pw-1'}},
+        {'id': '11111111-1111-4111-8111-000000000002', 'type': 1, 'name': 'deleted-upstream', 'login': {'password': 'old-pw'}},
         {'type': 1, 'name': 'Missing-ID-Item', 'login': {'password': 'pw-noid'}},
         {'id': '', 'type': 2, 'name': 'Empty-ID-Note', 'notes': 'K=V'},
         {'id': '', 'type': 1, 'name': 'Trashed-Empty-ID', 'deletedDate': '2026-01-01'},
@@ -1196,7 +1196,7 @@ elif a[0] == 'create' and a[1] == 'item':
         assert adapter._index is not None and 'deleted-upstream' in adapter._index
         harness.clock.advance(10.0)
         st = json.loads(state.read_text())
-        st['remote_items'] = [x for x in st['remote_items'] if x.get('id') != 'del-1']
+        st['remote_items'] = [x for x in st['remote_items'] if x.get('id') != '11111111-1111-4111-8111-000000000002']
         assert any(x.get('name') == 'deleted-upstream' for x in st['local_items'])
         state.write_text(json.dumps(st))
         calls.write_text('')
@@ -1278,7 +1278,7 @@ def test_blocker3_and_important2_profile_repair_precedence_and_never_replays_cre
     write_private(profile_dir / 'data.json', json.dumps(good_doc).encode('utf-8'))
 
     state.write_text(json.dumps({
-        'items': [{'id': 'seed-1', 'type': 1, 'name': 'seed', 'login': {'password': 'pw'}}],
+        'items': [{'id': '11111111-1111-4111-8111-000000000001', 'type': 1, 'name': 'seed', 'login': {'password': 'pw'}}],
         'folders': [{'id': 'folder-1', 'name': 'agent-created'}],
         'corrupt_on_create': False,
         'corrupt_on_create_folder': False,
@@ -4658,3 +4658,552 @@ else:
     finally:
         harness.service.vault = harness.vault
         harness.service.config = orig_cfg
+
+
+def test_round8_b1_malformed_listings_never_release_create_reservations(harness):
+    """Round 8 BLOCKER 1:
+    - Malformed `deletedDate` values (e.g. `"false"`, `False`, `0`, `""`, `"not-a-date"`,
+      `"2026-02-30"`) NEVER count as trashed and NEVER retire `committed` or `unresolved`
+      reservations, while still blocking duplicate name collisions.
+    - Name-only / ID-less / non-UUID rows NEVER clear an `unresolved` reservation (e.g. after
+      failed confirmation before replacement across restart), while still blocking duplicates;
+      a subsequent empty listing across restart still blocks with `pending_mutation_unreconciled`.
+    - Ambiguous multi-document JSON listings (and duplicate-key listings) are rejected strictly
+      BEFORE mutating the reservation ledger.
+    """
+    from dataclasses import replace
+    from garak.errors import VaultUnavailableError
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r8-b1'
+    state = root / 'r8-b1-state.json'
+    calls = root / 'r8-b1-calls.jsonl'
+    folder_uuid = 'aaaa1111-1111-4111-8111-000000000801'
+    state.write_text(json.dumps({
+        'folders': [{'id': folder_uuid, 'name': 'agent-created'}],
+        'list_raw': '[]',
+        'seq': 1,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r8-b1')
+elif a[0] == 'sync':
+    print('Synced')
+elif a[0] == 'list' and a[1] == 'folders':
+    print(json.dumps(st['folders']))
+elif a[0] == 'list' and a[1] == 'items':
+    sys.stdout.write(st['list_raw'])
+    sys.stdout.flush()
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['object'] = 'item'
+    obj['id'] = f"bbbb2222-2222-4222-8222-{{st['seq']:012x}}"
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None, min_free_disk_bytes=0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        def _set_list_raw(raw_text: str) -> None:
+            st_db = json.loads(state.read_text())
+            st_db['list_raw'] = raw_text
+            state.write_text(json.dumps(st_db))
+
+        # --- Part 1: Committed reservation + `"deletedDate":"false"` (and other malformed values) ---
+        calls.write_text('')
+        st_c1, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'r8-committed-item', 'type': 'login', 'password': 'pw-1'}).encode(),
+            headers=headers,
+        )
+        assert st_c1 == 201
+        ledger_after_c1 = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        assert len(ledger_after_c1['reservations']) == 1
+        created_uuid = ledger_after_c1['reservations'][0]['target_id']
+        assert ledger_after_c1['reservations'][0]['status'] == 'committed'
+
+        # Restart adapter and return UUID + name with malformed deletedDate values:
+        # must block duplicate create (409), spawn ZERO creates, and NEVER retire the committed guard!
+        for bad_deleted_date in ('false', False, True, 0, '', 'not-a-date', '2026-02-30'):
+            restarted = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+            harness.service.vault = restarted
+            _set_list_raw(json.dumps([
+                {'id': created_uuid, 'type': 1, 'name': 'r8-committed-item', 'deletedDate': bad_deleted_date}
+            ]) + '\n')
+            calls.write_text('')
+            st_dup, _, b_dup = harness.http_request(
+                'POST',
+                '/v1/secrets/create',
+                body=json.dumps({'name': 'r8-committed-item', 'type': 'login', 'password': 'pw-dup'}).encode(),
+                headers=headers,
+            )
+            assert st_dup == 409 and b_dup['error']['code'] == 'conflict'
+            assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+            ledger_now = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+            assert len(ledger_now['reservations']) == 1
+            assert ledger_now['reservations'][0]['target_id'] == created_uuid
+
+        # Also malformed deletedDate WITHOUT name: must NOT retire committed guard -> 503 pending_mutation_unreconciled!
+        restarted_noname = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted_noname
+        _set_list_raw(json.dumps([{'id': created_uuid, 'type': 1, 'deletedDate': 'false'}]) + '\n')
+        calls.write_text('')
+        st_nn, _, b_nn = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'r8-committed-item', 'type': 'login', 'password': 'pw-dup'}).encode(),
+            headers=headers,
+        )
+        assert st_nn == 503 and b_nn['error']['code'] == 'unavailable'
+        assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+        assert len(json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations']) == 1
+
+        # Restart with empty listing -> committed guard is STILL intact, blocking duplicate create!
+        restarted_empty = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted_empty
+        _set_list_raw('[]\n')
+        calls.write_text('')
+        st_emp, _, b_emp = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'r8-committed-item', 'type': 'login', 'password': 'pw-dup'}).encode(),
+            headers=headers,
+        )
+        assert st_emp == 503 and b_emp['error']['code'] == 'unavailable'
+        rec_emp = [r for r in harness.read_all_audit_records() if r.get('request_id') == b_emp['request_id']][-1]
+        assert rec_emp['reason'] == 'pending_mutation_unreconciled'
+        assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+
+        # --- Part 2: Ambiguous multi-document and duplicate-key listings never mutate ledger ---
+        trashed_row = json.dumps([
+            {'id': created_uuid, 'type': 1, 'name': 'r8-committed-item', 'deletedDate': '2026-01-01T00:00:00.000Z'}
+        ])
+        live_row = json.dumps([
+            {'id': created_uuid, 'type': 1, 'name': 'r8-committed-item', 'deletedDate': None}
+        ])
+        dup_key_row = (
+            f'[{{"id":"{created_uuid}","type":1,"name":"r8-committed-item",'
+            f'"deletedDate":null,"deletedDate":"2026-01-01T00:00:00.000Z"}}]\n'
+        )
+        for bad_listing in (
+            f'{trashed_row}\n{live_row}\n',
+            f'{trashed_row}{live_row}\n',
+            f'[]\n{live_row}\n',
+            f'{trashed_row}\n{{"extra":true}}\n',
+            dup_key_row,
+        ):
+            restarted_md = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+            harness.service.vault = restarted_md
+            _set_list_raw(bad_listing)
+            calls.write_text('')
+            st_md, _, _ = harness.http_request(
+                'POST',
+                '/v1/secrets/create',
+                body=json.dumps({'name': 'r8-committed-item', 'type': 'login', 'password': 'pw-dup'}).encode(),
+                headers=headers,
+            )
+            assert st_md == 503
+            assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+            assert len(json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations']) == 1
+
+        # Valid ISO-8601 trashed row with canonical UUID finally retires the committed reservation.
+        restarted_clean = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted_clean
+        _set_list_raw(trashed_row + '\n')
+        restarted_clean.list_items(arrival_monotonic=harness.clock.monotonic(), timeout_seconds=20.0)
+        assert json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations'] == []
+
+        # --- Part 3: Unresolved reservation after failed confirmation before replacement + name-only row across restart ---
+        adapter_unres = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = adapter_unres
+        _set_list_raw('[]\n')
+
+        def _fail_confirm_before_replace(**_kw):
+            raise VaultUnavailableError('pending_mutation_ledger_failed')
+
+        adapter_unres._confirm_reservation_locked = _fail_confirm_before_replace
+        calls.write_text('')
+        st_fail_conf, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'r8-unresolved-item', 'type': 'login', 'password': 'pw-u'}).encode(),
+            headers=headers,
+        )
+        assert st_fail_conf == 503
+        assert sum(json.loads(x)[:2] == ['create', 'item'] for x in calls.read_text().splitlines()) == 1
+        unres_ledger = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        assert len(unres_ledger['reservations']) == 1
+        assert unres_ledger['reservations'][0]['status'] == 'unresolved'
+        assert 'target_id' not in unres_ledger['reservations'][0]
+
+        # Restart and return a name-only row (and also empty-ID / non-UUID rows):
+        # retry reports 409 conflict (blocks duplicate) AND MUST NOT clear the unresolved reservation!
+        for malformed_row in (
+            {'name': 'r8-unresolved-item'},
+            {'id': '', 'name': 'r8-unresolved-item'},
+            {'id': 'not-a-uuid', 'name': 'r8-unresolved-item'},
+            {'id': 'cccc3333-3333-4333-8333-000000000803', 'name': 'r8-unresolved-item', 'deletedDate': 'false'},
+        ):
+            restarted_name_only = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+            harness.service.vault = restarted_name_only
+            _set_list_raw(json.dumps([malformed_row]) + '\n')
+            calls.write_text('')
+            st_no, _, b_no = harness.http_request(
+                'POST',
+                '/v1/secrets/create',
+                body=json.dumps({'name': 'r8-unresolved-item', 'type': 'login', 'password': 'pw-u2'}).encode(),
+                headers=headers,
+            )
+            assert st_no == 409 and b_no['error']['code'] == 'conflict'
+            assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+            ledger_still = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+            assert len(ledger_still['reservations']) == 1
+            assert ledger_still['reservations'][0]['status'] == 'unresolved'
+
+        # Restart AGAIN with an empty listing -> unresolved guard is STILL present, blocking second create!
+        restarted_empty_2 = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted_empty_2
+        _set_list_raw('[]\n')
+        calls.write_text('')
+        st_emp2, _, b_emp2 = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'r8-unresolved-item', 'type': 'login', 'password': 'pw-u3'}).encode(),
+            headers=headers,
+        )
+        assert st_emp2 == 503 and b_emp2['error']['code'] == 'unavailable'
+        rec_emp2 = [r for r in harness.read_all_audit_records() if r.get('request_id') == b_emp2['request_id']][-1]
+        assert rec_emp2['reason'] == 'pending_mutation_unreconciled'
+        assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round8_b2_rename_strict_utf8_and_unique_key_single_object_json(harness):
+    """Round 8 BLOCKER 2:
+    - On the rename full-item write path (`bw get item` before `bw edit item`), invalid UTF-8
+      bytes (e.g. `0xff` inside the fetched password), duplicate JSON keys (top-level or nested),
+      leading warnings, trailing garbage, or multi-object streams MUST raise
+      `VaultMalformedResponseError` immediately and spawn ZERO `bw edit` calls.
+    """
+    from dataclasses import replace
+    from garak.errors import VaultMalformedResponseError
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r8-b2'
+    raw_get_path = root / 'r8-b2-get.bin'
+    calls = root / 'r8-b2-calls.jsonl'
+    item_uuid = 'dddd4444-4444-4444-8444-000000000804'
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, json, sys
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r8-b2')
+elif a[0] == 'sync':
+    print('Synced')
+elif a[0] == 'list' and a[1] == 'items':
+    print(json.dumps([{{'id': {item_uuid!r}, 'type': 1, 'name': 'b2-target', 'login': {{'username': 'alice', 'password': 'pw'}}}}]))
+elif a[0] == 'get' and a[1] == 'item':
+    sys.stdout.buffer.write(open({str(raw_get_path)!r}, 'rb').read())
+    sys.stdout.buffer.flush()
+elif a[0] == 'edit' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None, min_free_disk_bytes=0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        valid_prefix = (
+            f'{{"id":"{item_uuid}","type":1,"name":"b2-target",'
+            f'"login":{{"username":"alice","password":"pw-'
+        ).encode('utf-8')
+        invalid_utf8_payload = valid_prefix + b'\xff-secret"}}\n'
+
+        dup_top_key_payload = (
+            f'{{"id":"{item_uuid}","type":1,"name":"b2-target","name":"b2-target",'
+            f'"login":{{"username":"alice","password":"pw"}}}}\n'
+        ).encode('utf-8')
+        dup_nested_key_payload = (
+            f'{{"id":"{item_uuid}","type":1,"name":"b2-target",'
+            f'"login":{{"username":"alice","password":"pw-real","password":"pw-shadow"}}}}\n'
+        ).encode('utf-8')
+        valid_obj = json.dumps({
+            'id': item_uuid,
+            'type': 1,
+            'name': 'b2-target',
+            'login': {'username': 'alice', 'password': 'pw-ok'},
+        }).encode('utf-8')
+        trailing_obj_payload = valid_obj + b'\n' + valid_obj + b'\n'
+        trailing_garbage_payload = valid_obj + b'\ntrailing warning\n'
+        leading_warning_payload = b'Warning: noisy prefix\n' + valid_obj + b'\n'
+        malformed_deleted_date_payload = json.dumps({
+            'id': item_uuid,
+            'type': 1,
+            'name': 'b2-target',
+            'deletedDate': False,
+            'login': {'username': 'alice', 'password': 'pw-ok'},
+        }).encode('utf-8')
+
+        for raw_payload in (
+            invalid_utf8_payload,
+            dup_top_key_payload,
+            dup_nested_key_payload,
+            trailing_obj_payload,
+            trailing_garbage_payload,
+            leading_warning_payload,
+            malformed_deleted_date_payload,
+        ):
+            raw_get_path.write_bytes(raw_payload)
+            calls.write_text('')
+            with pytest.raises(VaultMalformedResponseError):
+                adapter.rename_item(
+                    name='b2-target',
+                    new_name='b2-renamed',
+                    timeout_seconds=20.0,
+                )
+            logged = [json.loads(line) for line in calls.read_text().splitlines()]
+            assert not any(cmd[0] == 'edit' for cmd in logged)
+
+        # Also verify via HTTP `/v1/secrets/rename` for the 0xff payload: returns 503 and 0 edits.
+        raw_get_path.write_bytes(invalid_utf8_payload)
+        calls.write_text('')
+        st_http, _, b_http = harness.http_request(
+            'POST',
+            '/v1/secrets/rename',
+            body=json.dumps({'name': 'b2-target', 'new_name': 'b2-renamed'}).encode(),
+            headers=headers,
+        )
+        assert st_http == 503 and b_http['error']['code'] == 'unavailable'
+        assert not any(json.loads(line)[0] == 'edit' for line in calls.read_text().splitlines())
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round8_b3_strict_uuid_validated_before_index_and_on_all_fetch_paths(harness):
+    """Round 8 BLOCKER 3:
+    - Validate `_is_strict_uuid` BEFORE inserting into `self._index`; keep malformed
+      name matches as collision blockers (`""`), NEVER usable fetch entries.
+    - Extending B3: with 60s index TTL + sync reuse, supply a synthetic secret canary as
+      the listed ID -> rename raises `VaultMalformedResponseError` -> switch listing to empty
+      within index TTL -> same-name fetch MUST NOT pass the canary to `bw get item`.
+    - Enforce `_is_strict_uuid` right before `bw get item` argv on BOTH cached and cold get
+      paths (including direct `item_id`, warm index, and mixed valid+malformed collisions).
+    """
+    from dataclasses import replace
+    from garak.errors import ItemNotFoundError, VaultMalformedResponseError
+    from garak.vault import BitwardenCLIAdapter, FieldSelector
+    from tests.conftest import LeakScanner
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r8-b3'
+    state = root / 'r8-b3-state.json'
+    calls = root / 'r8-b3-calls.jsonl'
+    canary = 'SYNTHETIC-CANARY-SECRET-ID-R8-NEVER-IN-ARGV-918273'
+    good_uuid = 'eeee5555-5555-4555-8555-000000000805'
+    state.write_text(json.dumps({
+        'items': [
+            {'id': good_uuid, 'type': 1, 'name': 'good-item', 'login': {'password': 'pw-good'}},
+            {'id': canary, 'type': 1, 'name': 'malformed-item', 'login': {'password': 'pw-bad'}},
+        ]
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r8-b3')
+elif a[0] == 'sync':
+    print('Synced')
+elif a[0] == 'list' and a[1] == 'items':
+    print(json.dumps(st['items']))
+elif a[0] == 'get' and a[1] == 'item':
+    matches = [x for x in st['items'] if x.get('id') == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(
+        harness.config,
+        bw_binary=str(script),
+        vault_ca_cert=None,
+        fetch_sync_max_age_seconds=60.0,
+        item_index_ttl_seconds=60.0,
+        min_free_disk_bytes=0,
+    )
+    cfg.home_dir.chmod(0o700)
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+
+    # 1. Rename sees synthetic secret canary as listed ID -> raises VaultMalformedResponseError,
+    #    does NOT store canary in `_index`, keeps `""` collision blocker, and runs 0 `get`/`edit` calls.
+    calls.write_text('')
+    with pytest.raises(VaultMalformedResponseError):
+        adapter.rename_item(
+            name='malformed-item',
+            new_name='clean-dest',
+            timeout_seconds=20.0,
+        )
+    assert adapter._index is not None
+    assert adapter._index.get('good-item') == [good_uuid]
+    assert adapter._index.get('malformed-item') == ['']
+    assert canary not in json.dumps(adapter._index)
+    assert canary not in calls.read_text()
+    assert not any(json.loads(x)[0] in ('get', 'edit') for x in calls.read_text().splitlines())
+
+    # 2. While malformed listing is still present, fetch (within TTL) raises VaultMalformedResponseError
+    #    and spawns ZERO `bw get item` calls.
+    calls.write_text('')
+    with pytest.raises(VaultMalformedResponseError):
+        adapter.fetch_field(
+            'malformed-item',
+            FieldSelector('password'),
+            arrival_monotonic=harness.clock.monotonic(),
+            timeout_seconds=20.0,
+            max_value_bytes=65536,
+        )
+    assert canary not in calls.read_text()
+    assert not any(json.loads(x)[0] == 'get' for x in calls.read_text().splitlines())
+
+    # 3. Re-trigger rename so `_index` is warm again, then switch listing to empty `[]` within 60s TTL!
+    #    Same-name fetch MUST NOT pass the canary to `bw get item`.
+    with pytest.raises(VaultMalformedResponseError):
+        adapter.rename_item(
+            name='malformed-item',
+            new_name='clean-dest',
+            timeout_seconds=20.0,
+        )
+    assert adapter._index is not None and adapter._index.get('malformed-item') == ['']
+    state.write_text(json.dumps({'items': []}))
+    calls.write_text('')
+    with pytest.raises(ItemNotFoundError):
+        adapter.fetch_field(
+            'malformed-item',
+            FieldSelector('password'),
+            arrival_monotonic=harness.clock.monotonic(),
+            timeout_seconds=20.0,
+            max_value_bytes=65536,
+        )
+    assert canary not in calls.read_text()
+    assert not any(json.loads(x)[0] == 'get' for x in calls.read_text().splitlines())
+
+    # 4. Mixed valid UUID + canary under the same name: warm index keeps [good_uuid, ""] collision
+    #    blocker (never a usable single-entry cache hit); fetch raises VaultMalformedResponseError with 0 gets.
+    state.write_text(json.dumps({
+        'items': [
+            {'id': good_uuid, 'type': 1, 'name': 'mixed-canary', 'login': {'password': 'pw-good'}},
+            {'id': canary, 'type': 1, 'name': 'mixed-canary', 'login': {'password': 'pw-bad'}},
+        ]
+    }))
+    with pytest.raises(VaultMalformedResponseError):
+        adapter.rename_item(name='mixed-canary', new_name='clean-dest', timeout_seconds=20.0)
+    assert adapter._index is not None and adapter._index.get('mixed-canary') == [good_uuid, '']
+    calls.write_text('')
+    with pytest.raises(VaultMalformedResponseError):
+        adapter.fetch_field(
+            'mixed-canary',
+            FieldSelector('password'),
+            arrival_monotonic=harness.clock.monotonic(),
+            timeout_seconds=20.0,
+            max_value_bytes=65536,
+        )
+    assert canary not in calls.read_text()
+    assert not any(json.loads(x)[0] == 'get' for x in calls.read_text().splitlines())
+
+    # 5. Defense-in-depth on BOTH cached and cold get paths right before `bw get item` argv:
+    #    direct `item_id=canary` AND manually poisoned warm `_index` both raise
+    #    VaultMalformedResponseError with 0 `bw get item` calls.
+    calls.write_text('')
+    with pytest.raises(VaultMalformedResponseError):
+        adapter.fetch_field(
+            'good-item',
+            FieldSelector('password'),
+            arrival_monotonic=harness.clock.monotonic(),
+            timeout_seconds=20.0,
+            max_value_bytes=65536,
+            item_id=canary,
+        )
+    adapter._index = {'poisoned-item': [canary]}
+    adapter._index_built_at = harness.clock.monotonic()
+    with pytest.raises(VaultMalformedResponseError):
+        adapter.fetch_field(
+            'poisoned-item',
+            FieldSelector('password'),
+            arrival_monotonic=harness.clock.monotonic(),
+            timeout_seconds=20.0,
+            max_value_bytes=65536,
+        )
+    assert canary not in calls.read_text()
+    assert not any(json.loads(x)[0] == 'get' for x in calls.read_text().splitlines())
+
+    # Cold adapter (item_index_ttl_seconds=0) with malformed listing also rejects before `bw get item`.
+    cfg_cold = replace(cfg, item_index_ttl_seconds=0.0, fetch_sync_max_age_seconds=0.0)
+    cold_adapter = BitwardenCLIAdapter(cfg_cold, harness.master_provider, clock=harness.clock)
+    state.write_text(json.dumps({
+        'items': [{'id': canary, 'type': 1, 'name': 'cold-malformed', 'login': {'password': 'pw'}}]
+    }))
+    calls.write_text('')
+    with pytest.raises(VaultMalformedResponseError):
+        cold_adapter.fetch_field(
+            'cold-malformed',
+            FieldSelector('password'),
+            arrival_monotonic=harness.clock.monotonic(),
+            timeout_seconds=20.0,
+            max_value_bytes=65536,
+        )
+    assert canary not in calls.read_text()
+    assert not any(json.loads(x)[0] == 'get' for x in calls.read_text().splitlines())
+
+    scanner = LeakScanner(sentinels=[canary])
+    scanner.scan_tree(cfg.home_dir)
