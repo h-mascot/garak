@@ -101,7 +101,7 @@ MAX_LEDGER_REQUEST_RECORDS = 256
 _LEDGER_ENTRY_KEYS = frozenset(
     {"vault_scope", "kind", "key", "request_id", "phase", "status", "updated_at"}
 )
-_LEDGER_OPTIONAL_KEYS = frozenset({"target_id"})
+_LEDGER_OPTIONAL_KEYS = frozenset({"target_id", "source_key"})
 _LEDGER_ALL_KEYS = _LEDGER_ENTRY_KEYS | _LEDGER_OPTIONAL_KEYS
 _LEDGER_KINDS = frozenset({"item", "folder", "rename"})
 _LEDGER_STATUSES = frozenset(
@@ -524,11 +524,11 @@ def parse_bw_json(
     """Parse one unambiguous JSON value from bw CLI stdout.
 
     Skips explicitly non-JSON leading/trailing CLI warning lines, rejects
-    non-RFC-8259 whitespace or control bytes (such as ``0x1e`` or ``0x0b``),
-    duplicate object keys, non-finite JSON constants or float overflows, and
-    any extra leading/trailing JSON document (including JSON scalars such as
-    ``null``, booleans, numbers, or strings), and bounds decode attempts to
-    prevent quadratic rescanning on non-JSON payloads.
+    malformed or truncated JSON documents without scanning inside them for
+    nested arrays/objects, rejects non-RFC-8259 whitespace or control bytes
+    (such as ``0x1e`` or ``0x0b``), duplicate object keys, non-finite JSON
+    constants or float overflows, and any extra leading/trailing JSON document
+    (including JSON scalars such as ``null``, booleans, numbers, or strings).
     """
     text = raw.decode("utf-8", errors=decode_errors)
     decoder = json.JSONDecoder(
@@ -537,22 +537,23 @@ def parse_bw_json(
         parse_float=_parse_finite_json_float,
     )
     offset = 0
-    attempts = 0
     found = False
     found_value: Any = None
     found_end = 0
     for line in _iter_lf_lines(text):
         stripped = line.lstrip(_JSON_WHITESPACE)
+        if stripped and stripped[0] in ("}", "]", ","):
+            if _FORBIDDEN_LINE_CHAR_RE.search(line) is not None:
+                raise ValueError("bw_json_invalid_whitespace_or_control")
+            raise ValueError("bw_json_malformed")
         if _starts_with_json_value_token(stripped):
-            attempts += 1
-            if attempts > MAX_JSON_DECODE_ATTEMPTS:
-                break
             lead = len(line) - len(stripped)
             try:
                 candidate, candidate_end = decoder.raw_decode(text, offset + lead)
             except json.JSONDecodeError:
                 if _FORBIDDEN_LINE_CHAR_RE.search(line) is not None:
                     raise ValueError("bw_json_invalid_whitespace_or_control") from None
+                raise ValueError("bw_json_malformed") from None
             else:
                 if stripped.startswith(expected_start):
                     found_value = candidate
@@ -852,6 +853,7 @@ class BitwardenCLIAdapter:
     _accepts_request_id: bool = True
     _synced_since_last_mutation: bool = False
     _active_rename_dest_key: str | None = None
+    _active_rename_source_key: str | None = None
     _state_dir_sync_needed: bool = False
 
     def __init__(
@@ -888,6 +890,7 @@ class BitwardenCLIAdapter:
         self._on_before_spawn: Callable[[], None] | None = None
         self._op_spawn_entered: bool = False
         self._active_rename_dest_key = None
+        self._active_rename_source_key = None
         self._state_dir_sync_needed = False
         self._pending_never_launched_cleanups: dict[
             tuple[str, str, str, str], dict[str, str] | None
@@ -1045,6 +1048,11 @@ class BitwardenCLIAdapter:
             target_id = entry.get("target_id")
             if target_id is not None and not _is_strict_uuid(target_id):
                 raise ValueError("invalid_ledger_target_uuid")
+            source_key = entry.get("source_key")
+            if source_key is not None and (
+                entry["kind"] != "rename" or not is_reservation
+            ):
+                raise ValueError("invalid_ledger_source_key")
             if entry["kind"] == "rename":
                 if is_reservation:
                     if target_id is None:
@@ -1064,6 +1072,8 @@ class BitwardenCLIAdapter:
             }
             if target_id is not None:
                 clean["target_id"] = target_id
+            if source_key is not None:
+                clean["source_key"] = source_key
             validated.append(clean)
         return validated
 
@@ -1208,6 +1218,7 @@ class BitwardenCLIAdapter:
         phase: str,
         status: str,
         target_id: str | None = None,
+        source_key: str | None = None,
     ) -> dict[str, str]:
         if target_id is not None and not _is_strict_uuid(target_id):
             raise VaultMalformedResponseError()
@@ -1222,6 +1233,8 @@ class BitwardenCLIAdapter:
         }
         if target_id is not None:
             entry["target_id"] = target_id
+        if source_key is not None:
+            entry["source_key"] = source_key
         return entry
 
     @staticmethod
@@ -1422,6 +1435,7 @@ class BitwardenCLIAdapter:
         if kind == "rename" and not _is_strict_uuid(key):
             raise VaultMalformedResponseError()
         dest_key = self._active_rename_dest_key if kind == "rename" else None
+        source_key = self._active_rename_source_key if kind == "rename" else None
         scope = self._vault_scope()
         entry = self._make_ledger_entry(
             kind=kind,
@@ -1440,7 +1454,19 @@ class BitwardenCLIAdapter:
             )
         )
         for_new_reservation = False
-        if dest_key is not None:
+        if kind == "rename" and phase == "edit_reconciled":
+            target_lower = key.lower()
+            reservations = [
+                r
+                for r in reservations
+                if not (
+                    r["vault_scope"] == scope
+                    and r["kind"] == "rename"
+                    and r["request_id"] == request_id
+                    and r.get("target_id", "").lower() == target_lower
+                )
+            ]
+        elif dest_key is not None:
             if phase == "edit_spawned" and status == "unresolved":
                 res_entry = self._make_ledger_entry(
                     kind="rename",
@@ -1449,6 +1475,7 @@ class BitwardenCLIAdapter:
                     phase="edit_spawned",
                     status="unresolved",
                     target_id=key,
+                    source_key=source_key,
                 )
                 reservations = [
                     r
@@ -1480,6 +1507,7 @@ class BitwardenCLIAdapter:
                     phase="edit_committed",
                     status="committed",
                     target_id=key,
+                    source_key=source_key,
                 )
                 reservations = [
                     r
@@ -1583,12 +1611,17 @@ class BitwardenCLIAdapter:
                     continue
             elif kind == "rename" and target_id is not None:
                 tid = target_id.lower()
-                if live_by_uuid.get(tid) == entry["key"]:
+                observed_name = live_by_uuid.get(tid)
+                if observed_name == entry["key"]:
                     if entry["status"] == "unresolved":
                         reconciled_rename_req_ids.add(entry["request_id"])
                     continue
-                if entry["status"] == "committed" and tid in trashed:
-                    continue
+                if entry["status"] == "committed":
+                    if tid in trashed:
+                        continue
+                    source_key = entry.get("source_key")
+                    if observed_name is not None and observed_name != source_key:
+                        continue
             remaining.append(entry)
         if len(remaining) == len(reservations):
             return
@@ -2101,6 +2134,7 @@ class BitwardenCLIAdapter:
         if (
             ttl <= 0
             or not self._sync_ok
+            or not self._synced_since_last_mutation
             or self._index is None
             or self._index_built_at is None
             or (self._clock.monotonic() - self._index_built_at) >= ttl
@@ -2420,6 +2454,16 @@ class BitwardenCLIAdapter:
             and thread.is_alive()
         )
 
+    def _sync_live_probe_still_valid(self) -> bool:
+        """Whether vault state still reflects a healthy completed sync (ignoring max-age)."""
+        return (
+            self._last_health_state != "low_disk"
+            and self._session is not None
+            and self._sync_ok
+            and not getattr(self, "_sync_timed_out", False)
+            and self._last_sync_completed_at is not None
+        )
+
     def _sync_fresh_for_health(self, now: float) -> bool:
         """Whether the last successful sync is young enough to answer /health ``ready`` without probing.
 
@@ -2428,10 +2472,7 @@ class BitwardenCLIAdapter:
         sync timeout degraded freshness.
         """
         return (
-            self._last_health_state != "low_disk"
-            and self._session is not None
-            and self._sync_ok
-            and not getattr(self, "_sync_timed_out", False)
+            self._sync_live_probe_still_valid()
             and self._last_sync_completed_at is not None
             and (now - self._last_sync_completed_at)
             < float(self._config.sync_health_max_age_seconds)
@@ -2471,9 +2512,16 @@ class BitwardenCLIAdapter:
         return (now - self._last_sync_completed_at) < warmer_window
 
     def _health_positive_valid(
-        self, state: str, basis: str | None, now: float
+        self,
+        state: str,
+        basis: str | None,
+        now: float,
+        *,
+        from_inflight: bool = False,
     ) -> bool:
         if state == "ready":
+            if from_inflight and basis == "probed":
+                return self._sync_live_probe_still_valid()
             return self._sync_fresh_for_health(now)
         if state == "ready_stale_sync":
             if basis == "warmer":
@@ -2528,7 +2576,7 @@ class BitwardenCLIAdapter:
             except VaultLockedError:
                 self._recover_once_locked(effective_deadline)
                 self._sync_locked(effective_deadline)
-            return (True, "ready"), "fresh"
+            return (True, "ready"), "probed"
         except VaultLockedError as exc:
             self._on_terminal_vault_locked(exc)
             return (False, exc.health_state), None
@@ -2594,7 +2642,9 @@ class BitwardenCLIAdapter:
                     if not res_ok:
                         return res_ok, res_state
                     now = self._clock.monotonic()
-                    if self._health_positive_valid(res_state, inflight.basis, now):
+                    if self._health_positive_valid(
+                        res_state, inflight.basis, now, from_inflight=True
+                    ):
                         return res_ok, res_state
                     if self._last_health_state in (
                         "unauthenticated",
@@ -2754,6 +2804,7 @@ class BitwardenCLIAdapter:
             needs_sync
             and max_age > 0
             and self._sync_ok
+            and self._synced_since_last_mutation
             and self._last_sync_completed_at is not None
             and (self._clock.monotonic() - self._last_sync_completed_at) < max_age
         ):
@@ -3556,6 +3607,7 @@ class BitwardenCLIAdapter:
             )
 
         self._active_rename_dest_key = wanted
+        self._active_rename_source_key = name.strip().casefold() or None
         try:
             try:
                 rc, edit_stdout, edit_stderr = self._run_bw_mutation_locked(
@@ -3611,6 +3663,7 @@ class BitwardenCLIAdapter:
             return target_id
         finally:
             self._active_rename_dest_key = None
+            self._active_rename_source_key = None
 
     def list_items(
         self,
@@ -3740,6 +3793,7 @@ class BitwardenCLIAdapter:
             last = self._last_sync_completed_at
             if (
                 self._sync_ok
+                and self._synced_since_last_mutation
                 and last is not None
                 and (self._clock.monotonic() - last) < interval * 0.5
             ):
@@ -4118,14 +4172,18 @@ class FakeVaultAdapter:
                         and not self._session_invalidated
                         and self._sync_ok
                         and self._last_sync_completed_at is not None
-                        and (now - self._last_sync_completed_at)
-                        < self._sync_health_max_age
+                        and (
+                            inflight.basis == "probed"
+                            or (now - self._last_sync_completed_at)
+                            < self._sync_health_max_age
+                        )
                     ):
                         return res_ok, res_state
             return False, "vault_unavailable"
 
         assert my_flight is not None
         produced: tuple[bool, str] | None = None
+        produced_basis: str | None = None
         try:
             lock_wait = min(
                 HEALTH_LOCK_WAIT_SECONDS,
@@ -4143,6 +4201,7 @@ class FakeVaultAdapter:
                     and (now - self._last_sync_completed_at) < self._sync_health_max_age
                 ):
                     produced = (True, "ready")
+                    produced_basis = "fresh"
                 elif self._last_health_state in (
                     "unauthenticated",
                     "wrong_server",
@@ -4165,6 +4224,7 @@ class FakeVaultAdapter:
                         < self._sync_health_max_age
                     ):
                         produced = (True, "ready")
+                        produced_basis = "fresh"
                     else:
                         self.health_probe_count += 1
                         try:
@@ -4180,6 +4240,7 @@ class FakeVaultAdapter:
                                     timeout=health_deadline - self._clock.monotonic()
                                 )
                             produced = (True, "ready")
+                            produced_basis = "probed"
                         except VaultError as exc:
                             self._last_health_state = exc.health_state
                             produced = (False, exc.health_state)
@@ -4190,6 +4251,7 @@ class FakeVaultAdapter:
             with self._health_sf_lock:
                 if produced is not None:
                     my_flight.result = produced
+                    my_flight.basis = produced_basis
                     self._health_cached_result = produced
                     self._health_cached_at = self._clock.monotonic()
                 self._health_in_flight = None

@@ -274,7 +274,7 @@ def test_connection_cap_and_whole_request_slowloris_deadline():
 
 def test_parse_bw_json_trailing_noise_warnings_and_linear_non_json():
     parsed = parse_bw_json(
-        b"fixture warning {meta}\n{not-json\n"
+        b"fixture warning {meta}\n"
         b'  {"serverUrl":"https://127.0.0.1:8443","status":"locked"}\n'
         b"fixture trailing note\n",
         expected_start="{",
@@ -286,11 +286,22 @@ def test_parse_bw_json_trailing_noise_warnings_and_linear_non_json():
         expected_start="[",
     ) == [{"id": "fixture-id", "name": "fixture/item"}]
 
+    with pytest.raises(ValueError, match="bw_json_malformed"):
+        parse_bw_json(
+            b"fixture warning {meta}\n{not-json\n"
+            b'  {"serverUrl":"https://127.0.0.1:8443","status":"locked"}\n',
+            expected_start="{",
+        )
+
     huge_bad = (b"prefix {" * 100_000) + b"\n" + (b"{invalid\n" * 5_000)
     started = time.monotonic()
-    with pytest.raises(ValueError, match="bw_json_not_found"):
+    with pytest.raises(ValueError, match="bw_json_malformed"):
         parse_bw_json(huge_bad, expected_start="{")
     assert time.monotonic() - started < 0.5
+
+    huge_plain = (b"prefix {" * 100_000) + b"\n"
+    with pytest.raises(ValueError, match="bw_json_not_found"):
+        parse_bw_json(huge_plain, expected_start="{")
 
 
 @pytest.mark.parametrize("exc_cls", [KeyboardInterrupt, RuntimeError])

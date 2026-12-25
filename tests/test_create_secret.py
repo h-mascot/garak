@@ -461,7 +461,8 @@ else:
         ]
         assert 'item_id' not in create_records[-1]
 
-        # Immediate fetch reuses the fresh sync from create_item (list + get, 0 syncs).
+        # Immediate fetch after create runs a fresh post-create sync (never reusing
+        # pre-mutation sync even with fetch_sync_max_age_seconds > 0).
         calls.write_text('')
         st, _, got = harness.http_request(
             'POST',
@@ -474,7 +475,26 @@ else:
         )
         assert st == 200 and got['value'] == worf_secret
         recorded_fetch = [json.loads(line) for line in calls.read_text().splitlines()]
-        assert [c[:2] for c in recorded_fetch] == [['list', 'items'], ['get', 'item']]
+        assert [c[:2] for c in recorded_fetch] == [
+            ['sync', '--nointeraction'],
+            ['list', 'items'],
+            ['get', 'item'],
+        ]
+
+        # Subsequent fetch within fetch_sync_max_age_seconds reuses the post-create sync (0 syncs).
+        calls.write_text('')
+        st2, _, got2 = harness.http_request(
+            'POST',
+            '/v1/secrets/fetch',
+            body=json.dumps({
+                'name': 'Entity default-org machine credential - Worf',
+                'selector': {'kind': 'custom', 'name': 'MACHINE_TOKEN'},
+            }).encode(),
+            headers=headers,
+        )
+        assert st2 == 200 and got2['value'] == worf_secret
+        recorded_fetch_2 = [json.loads(line) for line in calls.read_text().splitlines()]
+        assert [c[:2] for c in recorded_fetch_2] == [['get', 'item']]
 
         # Duplicate detection syncs and checks live items cleanly without spawning create item.
         calls.write_text('')
@@ -3944,14 +3964,17 @@ else:
         assert sum(c == ['create', 'folder'] for c in first_cmds) == 1
         assert sum(c == ['create', 'item'] for c in first_cmds) == 1
 
-        # Even if an un-synced warm fetch runs before restart, guards MUST NOT be pruned before a post-create sync!
-        st_warm_fetch, _, b_warm_fetch = harness.http_request(
+        # Immediate fetch after create runs a fresh post-create sync (cannot reuse
+        # pre-mutation sync), reflects remote state (404 while unrevealed), and MUST NOT
+        # prune either durable guard before the created UUIDs appear upstream!
+        assert adapter._synced_since_last_mutation is False
+        st_warm_fetch, _, _ = harness.http_request(
             'POST',
             '/v1/secrets/fetch',
             body=json.dumps({'name': 'r7-b1-audit-secret'}).encode(),
             headers=headers,
         )
-        assert st_warm_fetch == 200 and b_warm_fetch['value'] == secret_pw
+        assert st_warm_fetch == 404
         ledger_before_restart = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
         assert len(ledger_before_restart['reservations']) == 2
 
@@ -6029,3 +6052,422 @@ else:
             assert json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations'] == []
     finally:
         adapter._get_item_by_id_locked = orig_get
+
+
+def test_round10_b1_malformed_truncated_json_with_embedded_empty_array_rejected(harness):
+    """Round 10 BLOCKER 1:
+    - Truncated/malformed JSON containing an embedded `[]` (or `{}`) on a subsequent line
+      MUST be rejected by `parse_bw_json()` instead of scanning inside the broken document
+      and returning `[]`.
+    - Duplicate detection during `create_item` MUST fail closed (HTTP 503, 0 `bw create`
+      calls) on such corrupt CLI output rather than treating it as an empty listing.
+    """
+    from dataclasses import replace
+    from garak.vault import BitwardenCLIAdapter, parse_bw_json
+
+    malformed_listings = (
+        b'[{"id":"11111111-1111-4111-8111-000000001001","name":"existing","fields":\n[]\n',
+        b'[\n  {\n    "id": "11111111-1111-4111-8111-000000001001",\n    "name": "existing",\n    "fields":\n[]\n',
+        b'[\n[]\n',
+        b'[{"id":"11111111-1111-4111-8111-000000001001","bad": tru\n[]\n',
+        b'}\n[]\n',
+        b']\n[]\n',
+        b',\n[]\n',
+    )
+    for raw in malformed_listings:
+        with pytest.raises(ValueError):
+            parse_bw_json(raw, expected_start='[', decode_errors='strict')
+
+    malformed_objects = (
+        b'{"id":"11111111-1111-4111-8111-000000001001","login":\n{"username":"u","password":"p"}\n',
+        b'{\n{}\n',
+    )
+    for raw in malformed_objects:
+        with pytest.raises(ValueError):
+            parse_bw_json(raw, expected_start='{', decode_errors='strict')
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r10-b1'
+    raw_list_path = root / 'r10-b1-list.bin'
+    calls = root / 'r10-b1-calls.jsonl'
+    folder_uuid = 'aaaa1111-1111-4111-8111-000000001001'
+    raw_list_path.write_bytes(malformed_listings[0])
+    script.write_text(f'''#!/usr/bin/env python3
+import json, sys
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r10-b1')
+elif a[0] == 'sync':
+    print('Synced')
+elif a[0] == 'list' and a[1] == 'folders':
+    print(json.dumps([{{'id': {folder_uuid!r}, 'name': 'agent-created'}}]))
+elif a[0] == 'list' and a[1] == 'items':
+    sys.stdout.buffer.write(open({str(raw_list_path)!r}, 'rb').read())
+    sys.stdout.buffer.flush()
+elif a[0] == 'create' and a[1] == 'item':
+    print(json.dumps({{'object': 'item', 'id': 'bbbb2222-2222-4222-8222-000000001002', 'type': 1, 'name': 'existing'}}))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None, min_free_disk_bytes=0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        for payload in malformed_listings[:4]:
+            raw_list_path.write_bytes(payload)
+            calls.write_text('')
+            st, _, body = harness.http_request(
+                'POST',
+                '/v1/secrets/create',
+                body=json.dumps({'name': 'existing', 'type': 'login', 'password': 'pw-dup'}).encode(),
+                headers=headers,
+            )
+            assert st == 503 and body['error']['code'] == 'unavailable'
+            assert not any(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines())
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round10_i1_committed_rename_reservation_retires_on_reconcile_and_external_rename(
+    harness,
+):
+    """Round 10 IMPORTANT 1:
+    - Part 1: A successful rename A -> B retires its committed rename reservation when
+      recording `edit_reconciled`. After an external client renames that UUID B -> C and
+      Garak restarts, neither creating B nor renaming C is blocked.
+    - Part 2: Even if post-edit sync fails (`edit_committed_refresh_failed`), leaving a
+      committed rename reservation on disk, reconciliation keeps blocking while the server
+      still lags at A, and cleanly retires the committed reservation once an external client
+      renames B -> C before Garak observes B — allowing both creating B and renaming C.
+    """
+    from dataclasses import replace
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r10-i1'
+    state = root / 'r10-i1-state.json'
+    calls = root / 'r10-i1-calls.jsonl'
+    folder_uuid = 'aaaa1111-1111-4111-8111-000000001010'
+    uuid_1 = '11111111-1111-4111-8111-000000001011'
+    uuid_2 = '22222222-2222-4222-8222-000000001012'
+    state.write_text(json.dumps({
+        'remote_folders': [{'id': folder_uuid, 'name': 'agent-created'}],
+        'remote_items': [
+            {'id': uuid_1, 'type': 1, 'name': 'item-A', 'login': {'username': 'u1', 'password': 'pw-1'}},
+            {'id': uuid_2, 'type': 1, 'name': 'lag-A', 'login': {'username': 'u2', 'password': 'pw-2'}},
+        ],
+        'local_folders': [],
+        'local_items': [],
+        'fail_sync_after_edit': False,
+        'edit_just_ran': False,
+        'seq': 1,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, copy, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r10-i1')
+elif a[0] == 'sync':
+    if st.get('fail_sync_after_edit') and st.get('edit_just_ran'):
+        st['edit_just_ran'] = False
+        json.dump(st, open(state_path, 'w'))
+        sys.stderr.write('simulated post-edit sync failure\\n')
+        sys.exit(1)
+    st['local_folders'] = copy.deepcopy(st['remote_folders'])
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    json.dump(st, open(state_path, 'w'))
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st['local_' + a[1]]))
+elif a[0] == 'get':
+    matches = [x for x in st['local_items'] if x.get('id') == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['object'] = 'item'
+    obj['id'] = f"33333333-3333-4333-8333-{{st['seq']:012x}}"
+    st['remote_items'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'edit' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = a[2]
+    if not st.get('fail_sync_after_edit'):
+        st['remote_items'] = [copy.deepcopy(obj) if it['id'] == a[2] else it for it in st['remote_items']]
+    st['edit_just_ran'] = True
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None, min_free_disk_bytes=0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        # --- Part 1: Successful rename item-A -> item-B retires reservation on edit_reconciled ---
+        st_r1, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/rename',
+            body=json.dumps({'name': 'item-A', 'new_name': 'item-B'}).encode(),
+            headers=headers,
+        )
+        assert st_r1 == 200
+        ledger_after_r1 = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        assert ledger_after_r1['reservations'] == []
+
+        # External client renames uuid_1 from item-B -> item-C before any further Garak listing.
+        st_db = json.loads(state.read_text())
+        for it in st_db['remote_items']:
+            if it['id'] == uuid_1:
+                it['name'] = 'item-C'
+        state.write_text(json.dumps(st_db))
+
+        # Restart adapter: creating item-B and renaming item-C -> item-D both succeed!
+        restarted_1 = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted_1
+        st_create_b, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'item-B', 'type': 'login', 'password': 'pw-new-b'}).encode(),
+            headers=headers,
+        )
+        assert st_create_b == 201
+        st_ren_c, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/rename',
+            body=json.dumps({'name': 'item-C', 'new_name': 'item-D'}).encode(),
+            headers=headers,
+        )
+        assert st_ren_c == 200
+
+        # --- Part 2: Committed rename lag-A -> lag-B with post-edit sync failure ---
+        st_db = json.loads(state.read_text())
+        st_db['edit_just_ran'] = False
+        st_db['fail_sync_after_edit'] = True
+        state.write_text(json.dumps(st_db))
+        st_lag_ren, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/rename',
+            body=json.dumps({'name': 'lag-A', 'new_name': 'lag-B'}).encode(),
+            headers=headers,
+        )
+        assert st_lag_ren == 503
+        ledger_lag = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        assert any(
+            r['kind'] == 'rename' and r['status'] == 'committed' and r['target_id'] == uuid_2
+            for r in ledger_lag['reservations']
+        )
+
+        # While server still lags at lag-A, restart STILL blocks creating lag-B and renaming uuid_2.
+        st_db = json.loads(state.read_text())
+        st_db['fail_sync_after_edit'] = False
+        state.write_text(json.dumps(st_db))
+        restarted_lag = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted_lag
+        st_still_blk, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'lag-B', 'type': 'login', 'password': 'pw-dup'}).encode(),
+            headers=headers,
+        )
+        assert st_still_blk == 503
+
+        # External client renames uuid_2 from lag-B -> lag-C before Garak ever observes lag-B.
+        st_db = json.loads(state.read_text())
+        for it in st_db['remote_items']:
+            if it['id'] == uuid_2:
+                it['name'] = 'lag-C'
+        state.write_text(json.dumps(st_db))
+
+        # Restart and reconcile: committed reservation retires cleanly; creating lag-B and renaming lag-C succeed!
+        restarted_2 = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted_2
+        st_create_lag_b, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'lag-B', 'type': 'login', 'password': 'pw-lag-b'}).encode(),
+            headers=headers,
+        )
+        assert st_create_lag_b == 201
+        st_ren_lag_c, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/rename',
+            body=json.dumps({'name': 'lag-C', 'new_name': 'lag-D'}).encode(),
+            headers=headers,
+        )
+        assert st_ren_lag_c == 200
+        final_res = json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations']
+        assert not any(r['kind'] == 'rename' for r in final_res)
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round10_i3_post_create_list_and_fetch_never_reuse_pre_mutation_sync(harness):
+    """Round 10 IMPORTANT 3:
+    - With `fetch_sync_max_age_seconds > 0`, a successful creation clears
+      `_synced_since_last_mutation`, so an immediate `list_items` or `fetch_field`
+      MUST run a fresh `bw sync` rather than reusing the pre-mutation sync and returning
+      stale pre-creation state.
+    """
+    from dataclasses import replace
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r10-i3'
+    state = root / 'r10-i3-state.json'
+    calls = root / 'r10-i3-calls.jsonl'
+    folder_uuid = 'aaaa1111-1111-4111-8111-000000001030'
+    seed_uuid = '11111111-1111-4111-8111-000000001031'
+    state.write_text(json.dumps({
+        'remote_folders': [{'id': folder_uuid, 'name': 'agent-created'}],
+        'remote_items': [
+            {'id': seed_uuid, 'type': 1, 'name': 'r10-seed', 'login': {'username': 'u0', 'password': 'pw-seed'}},
+        ],
+        'local_folders': [],
+        'local_items': [],
+        'seq': 1,
+    }))
+    # Note: `create item` updates ONLY remote_items (local_items stays stale until `bw sync` runs),
+    # directly exposing any skipped post-mutation sync!
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, copy, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r10-i3')
+elif a[0] == 'sync':
+    st['local_folders'] = copy.deepcopy(st['remote_folders'])
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    json.dump(st, open(state_path, 'w'))
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st['local_' + a[1]]))
+elif a[0] == 'get':
+    matches = [x for x in st['local_items'] if x.get('id') == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['object'] = 'item'
+    obj['id'] = f"22222222-2222-4222-8222-{{st['seq']:012x}}"
+    st['remote_items'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(
+        harness.config,
+        bw_binary=str(script),
+        vault_ca_cert=None,
+        fetch_sync_max_age_seconds=300.0,
+        item_index_ttl_seconds=600.0,
+        min_free_disk_bytes=0,
+    )
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        # Warm adapter so _sync_ok is True and _last_sync_completed_at is fresh.
+        st_seed, _, body_seed = harness.http_request(
+            'POST',
+            '/v1/secrets/fetch',
+            body=json.dumps({'name': 'r10-seed'}).encode(),
+            headers=headers,
+        )
+        assert st_seed == 200 and body_seed['value'] == 'pw-seed'
+
+        # 1. Create item, then IMMEDIATELY list_items without advancing the clock.
+        st_c1, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'r10-created-for-list', 'type': 'login', 'password': 'pw-list'}).encode(),
+            headers=headers,
+        )
+        assert st_c1 == 201
+        assert adapter._synced_since_last_mutation is False
+
+        calls.write_text('')
+        catalog = adapter.list_items(
+            arrival_monotonic=harness.clock.monotonic(), timeout_seconds=20.0
+        )
+        list_cmds = [json.loads(line)[:2] for line in calls.read_text().splitlines()]
+        assert ['sync', '--nointeraction'] in list_cmds
+        assert any(it.name == 'r10-created-for-list' for it in catalog.items)
+
+        # 2. Create another item, then IMMEDIATELY fetch_field without advancing the clock.
+        st_c2, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'r10-created-for-fetch', 'type': 'login', 'password': 'pw-fetch'}).encode(),
+            headers=headers,
+        )
+        assert st_c2 == 201
+        assert adapter._synced_since_last_mutation is False
+
+        calls.write_text('')
+        st_f, _, body_f = harness.http_request(
+            'POST',
+            '/v1/secrets/fetch',
+            body=json.dumps({'name': 'r10-created-for-fetch'}).encode(),
+            headers=headers,
+        )
+        assert st_f == 200 and body_f['value'] == 'pw-fetch'
+        fetch_cmds = [json.loads(line)[:2] for line in calls.read_text().splitlines()]
+        assert fetch_cmds[0] == ['sync', '--nointeraction']
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg

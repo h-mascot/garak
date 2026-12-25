@@ -864,3 +864,155 @@ def test_round2_i3_nonsync_lock_stopped_warmer_and_singleflight_probe_generation
         assert leader_out == [(False, "vault_unavailable")]
     finally:
         service.shutdown()
+
+
+def test_round10_i2_concurrent_health_callers_agree_when_sync_max_age_is_zero(
+    short_home: Path,
+):
+    """Round 10 IMPORTANT 2:
+    With `sync_health_max_age_seconds=0.0`, a leader executing a live probe and a
+    coalesced waiter joining that same in-flight probe MUST both observe `ready`
+    consistently (HTTP 200 / `(True, "ready")`) on a single sync probe, while a
+    subsequent caller after completion still triggers a fresh probe.
+    """
+    import threading
+    from garak.alerts import AlertManager
+    from garak.audit import AuditWriter
+    from garak.clock import FakeClock
+    from garak.keystore import KeyStore
+    from garak.service import GarakService
+
+    clock = FakeClock(monotonic_start=10_000.0)
+    binary, items, calls_path = _fake_bw(short_home.parent)
+    value = gen_disposable("value")
+    _set(
+        items,
+        [
+            {
+                "id": "11111111-1111-4111-8111-000000001020",
+                "type": 1,
+                "name": "fixture/item",
+                "login": {"password": value},
+            }
+        ],
+    )
+    cfg = GarakConfig(
+        home_dir=short_home / "r10_i2",
+        listeners=(ListenerAddress("127.0.0.1", 18110),),
+        allowed_peers=frozenset({"127.0.0.1"}),
+        bw_binary=str(binary),
+        vault_ca_cert=None,
+        vault_account="fixture@example.invalid",
+        sync_health_max_age_seconds=0.0,
+        health_slow_sync_grace_seconds=0.0,
+        health_check_timeout_seconds=5.0,
+        health_cache_ttl_seconds=5.0,
+        min_free_disk_bytes=0,
+    )
+    adapter = BitwardenCLIAdapter(
+        cfg, FakeMasterProvider(master=gen_disposable("master")), clock=clock
+    )
+    store = KeyStore(cfg.db_path, cfg.verifier_key_path, root=cfg.home_dir)
+    audit = AuditWriter(
+        cfg.audit_dir,
+        cfg.state_dir,
+        root=cfg.home_dir,
+        max_bytes=cfg.audit_max_bytes,
+        clock=clock,
+    )
+    alerts = AlertManager(cfg.alerts_dir, root=cfg.home_dir, clock=clock)
+    service = GarakService(
+        cfg, vault=adapter, keystore=store, audit=audit, alerts=alerts, clock=clock
+    )
+    try:
+        sync_entered = threading.Event()
+        release_sync = threading.Event()
+        real_run_bw = adapter._run_bw
+        sync_calls = {"n": 0}
+
+        def coordinated_run_bw(args, **kw):
+            if args[:1] == ["sync"]:
+                sync_calls["n"] += 1
+                if sync_calls["n"] == 1:
+                    sync_entered.set()
+                    assert release_sync.wait(timeout=3.0)
+            return real_run_bw(args, **kw)
+
+        adapter._run_bw = coordinated_run_bw
+        leader_res: list[tuple[int, str]] = []
+        waiter_res: list[tuple[int, str]] = []
+
+        def run_leader() -> None:
+            resp = service.handle_health("127.0.0.1")
+            leader_res.append((resp.status, resp.body["state"]))
+
+        def run_waiter() -> None:
+            resp = service.handle_health("127.0.0.1")
+            waiter_res.append((resp.status, resp.body["state"]))
+
+        t_leader = threading.Thread(target=run_leader)
+        t_leader.start()
+        assert sync_entered.wait(timeout=2.0)
+
+        t_waiter = threading.Thread(target=run_waiter)
+        t_waiter.start()
+        # Give waiter time to enter inflight.event.wait() while leader holds the flight.
+        time.sleep(0.05)
+        release_sync.set()
+
+        t_leader.join(timeout=3.0)
+        t_waiter.join(timeout=3.0)
+        assert leader_res == [(200, "ready")]
+        assert waiter_res == [(200, "ready")]
+        assert sync_calls["n"] == 1
+
+        # Subsequent caller after probe completion MUST trigger a fresh probe when max_age == 0.
+        resp_after = service.handle_health("127.0.0.1")
+        assert resp_after.status == 200
+        assert resp_after.body["state"] == "ready"
+        assert sync_calls["n"] == 2
+        assert _calls(calls_path).count("sync") == 2
+    finally:
+        service.shutdown()
+
+    # Also verify FakeVaultAdapter matches the same concurrent coalescing contract.
+    from garak.vault import FakeVaultAdapter
+
+    fake_master = gen_disposable("fake-master")
+    fake = FakeVaultAdapter(
+        master_provider=FakeMasterProvider(master=fake_master),
+        expected_master=fake_master,
+        clock=clock,
+        sync_health_max_age_seconds=0.0,
+        health_check_timeout_seconds=5.0,
+        health_cache_ttl_seconds=5.0,
+    )
+    fake_entered = threading.Event()
+    fake_release = threading.Event()
+    orig_fake_sync = fake._sync_locked
+    fake_sync_n = {"n": 0}
+
+    def slow_fake_sync(timeout: float) -> None:
+        fake_sync_n["n"] += 1
+        if fake_sync_n["n"] == 1:
+            fake_entered.set()
+            assert fake_release.wait(timeout=3.0)
+        return orig_fake_sync(timeout)
+
+    fake._sync_locked = slow_fake_sync
+    f_leader: list[tuple[bool, str]] = []
+    f_waiter: list[tuple[bool, str]] = []
+    tl = threading.Thread(target=lambda: f_leader.append(fake.check_health()))
+    tl.start()
+    assert fake_entered.wait(timeout=2.0)
+    tw = threading.Thread(target=lambda: f_waiter.append(fake.check_health()))
+    tw.start()
+    time.sleep(0.05)
+    fake_release.set()
+    tl.join(timeout=3.0)
+    tw.join(timeout=3.0)
+    assert f_leader == [(True, "ready")]
+    assert f_waiter == [(True, "ready")]
+    assert fake.health_probe_count == 1
+    assert fake.check_health() == (True, "ready")
+    assert fake.health_probe_count == 2
