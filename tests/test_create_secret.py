@@ -6146,10 +6146,12 @@ else:
 def test_round10_i1_committed_rename_reservation_retires_on_reconcile_and_external_rename(
     harness,
 ):
-    """Round 10 IMPORTANT 1:
-    - Part 1: A successful rename A -> B retires its committed rename reservation when
-      recording `edit_reconciled`. After an external client renames that UUID B -> C and
-      Garak restarts, neither creating B nor renaming C is blocked.
+    """Round 10 IMPORTANT 1 (updated for Round 11 BLOCKER 1):
+    - Part 1: A successful rename A -> B keeps its committed rename reservation after
+      post-edit sync (which does not verify the listing). After an external client renames
+      that UUID B -> C and Garak restarts, reconciliation observes C (!= source_key A and
+      != destination B), retires the committed reservation, and neither creating B nor
+      renaming C is blocked.
     - Part 2: Even if post-edit sync fails (`edit_committed_refresh_failed`), leaving a
       committed rename reservation on disk, reconciliation keeps blocking while the server
       still lags at A, and cleanly retires the committed reservation once an external client
@@ -6239,7 +6241,7 @@ else:
         harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
-        # --- Part 1: Successful rename item-A -> item-B retires reservation on edit_reconciled ---
+        # --- Part 1: Successful rename item-A -> item-B keeps reservation until listing reconciles ---
         st_r1, _, _ = harness.http_request(
             'POST',
             '/v1/secrets/rename',
@@ -6248,7 +6250,10 @@ else:
         )
         assert st_r1 == 200
         ledger_after_r1 = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
-        assert ledger_after_r1['reservations'] == []
+        assert [
+            (r['kind'], r['key'], r['status'], r['target_id'], r.get('source_key'))
+            for r in ledger_after_r1['reservations']
+        ] == [('rename', 'item-b', 'committed', uuid_1, 'item-a')]
 
         # External client renames uuid_1 from item-B -> item-C before any further Garak listing.
         st_db = json.loads(state.read_text())
@@ -6331,6 +6336,17 @@ else:
             headers=headers,
         )
         assert st_ren_lag_c == 200
+        # The lag-B reservation retired on lag-C; lag-D remains committed until listing observes it.
+        mid_res = json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations']
+        assert [
+            (r['kind'], r['key'], r['status'], r['target_id'], r.get('source_key'))
+            for r in mid_res
+            if r['kind'] == 'rename'
+        ] == [('rename', 'lag-d', 'committed', uuid_2, 'lag-c')]
+        catalog = restarted_2.list_items(
+            arrival_monotonic=harness.clock.monotonic(), timeout_seconds=20.0
+        )
+        assert any(it.name == 'lag-D' for it in catalog.items)
         final_res = json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations']
         assert not any(r['kind'] == 'rename' for r in final_res)
     finally:
@@ -6468,6 +6484,319 @@ else:
         assert st_f == 200 and body_f['value'] == 'pw-fetch'
         fetch_cmds = [json.loads(line)[:2] for line in calls.read_text().splitlines()]
         assert fetch_cmds[0] == ['sync', '--nointeraction']
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round11_b1_stale_post_edit_sync_keeps_committed_rename_reservation_and_blocks_create_after_restart(
+    harness,
+):
+    """Round 11 BLOCKER 1:
+    - Rename A -> B succeeds (`bw edit item` succeeds and post-edit `bw sync` succeeds),
+      but due to replication lag the post-edit sync listing still shows source name A.
+    - The committed rename reservation MUST remain in the ledger (not prematurely retired
+      by bare post-edit sync).
+    - After restart, creating B while the server still lists A MUST return 503 (not 201),
+      never spawning `bw create item`, and keeping the reservation active.
+    - Once reconciliation later observes destination name B, the reservation retires and
+      creating B returns 409 (duplicate).
+    """
+    from dataclasses import replace
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r11-b1'
+    state = root / 'r11-b1-state.json'
+    calls = root / 'r11-b1-calls.jsonl'
+    folder_uuid = 'aaaa1111-1111-4111-8111-000000001101'
+    item_uuid = '11111111-1111-4111-8111-000000001102'
+    state.write_text(json.dumps({
+        'remote_folders': [{'id': folder_uuid, 'name': 'agent-created'}],
+        'remote_items': [
+            {'id': item_uuid, 'type': 1, 'name': 'r11-lag-A', 'login': {'username': 'u1', 'password': 'pw-1'}},
+        ],
+        'local_folders': [],
+        'local_items': [],
+        'lag_edit': True,
+        'seq': 1,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, copy, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r11-b1')
+elif a[0] == 'sync':
+    st['local_folders'] = copy.deepcopy(st['remote_folders'])
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    json.dump(st, open(state_path, 'w'))
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st['local_' + a[1]]))
+elif a[0] == 'get':
+    matches = [x for x in st['local_items'] if x.get('id') == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['object'] = 'item'
+    obj['id'] = f"33333333-3333-4333-8333-{{st['seq']:012x}}"
+    st['remote_items'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'edit' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = a[2]
+    # Simulate replication lag: edit returns 0/JSON, post-edit sync also returns 0,
+    # but remote_items still serves the pre-rename name A until replication catches up.
+    if not st.get('lag_edit'):
+        st['remote_items'] = [copy.deepcopy(obj) if it['id'] == a[2] else it for it in st['remote_items']]
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None, min_free_disk_bytes=0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        # Rename A -> B with successful (but stale/lagged) post-edit sync still listing A.
+        st_ren, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/rename',
+            body=json.dumps({'name': 'r11-lag-A', 'new_name': 'r11-lag-B'}).encode(),
+            headers=headers,
+        )
+        assert st_ren == 200
+        ledger_after_ren = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        assert [
+            (r['kind'], r['key'], r['status'], r['target_id'], r.get('source_key'))
+            for r in ledger_after_ren['reservations']
+        ] == [('rename', 'r11-lag-b', 'committed', item_uuid, 'r11-lag-a')]
+
+        # Restart adapter while server still lags and lists A: creating B MUST return 503 (not 201).
+        calls.write_text('')
+        restarted = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted
+        st_dup, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'r11-lag-B', 'type': 'login', 'password': 'pw-dup'}).encode(),
+            headers=headers,
+        )
+        assert st_dup == 503
+        assert not any(json.loads(line)[0] == 'create' for line in calls.read_text().splitlines())
+        ledger_still = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        assert [
+            (r['kind'], r['key'], r['status'], r['target_id'], r.get('source_key'))
+            for r in ledger_still['reservations']
+        ] == [('rename', 'r11-lag-b', 'committed', item_uuid, 'r11-lag-a')]
+
+        # Once replication catches up and server lists B, reconciliation retires the reservation
+        # and creating B returns 409 (duplicate) rather than 503.
+        st_db = json.loads(state.read_text())
+        st_db['remote_items'][0]['name'] = 'r11-lag-B'
+        state.write_text(json.dumps(st_db))
+        restarted_caught_up = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted_caught_up
+        st_conflict, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'r11-lag-B', 'type': 'login', 'password': 'pw-dup2'}).encode(),
+            headers=headers,
+        )
+        assert st_conflict == 409
+        assert json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations'] == []
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round11_i1_legacy_committed_rename_reservation_without_source_key_stays_protected(
+    harness,
+):
+    """Round 11 IMPORTANT 1:
+    - Legacy committed rename reservations without `source_key` (None / omitted) MUST NOT
+      retire via the subsequent-external-rename branch while the server still lists A
+      (or any non-destination live name).
+    - Removing `source_key` from a committed rename reservation while the server still
+      lists A keeps the reservation active and returns 503 on creating B.
+    - The legacy reservation retires conservatively only when destination B or deletion
+      of that UUID is observed.
+    """
+    from dataclasses import replace
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r11-i1'
+    state = root / 'r11-i1-state.json'
+    calls = root / 'r11-i1-calls.jsonl'
+    folder_uuid = 'aaaa1111-1111-4111-8111-000000001111'
+    uuid_1 = '11111111-1111-4111-8111-000000001112'
+    uuid_2 = '22222222-2222-4222-8222-000000001113'
+    state.write_text(json.dumps({
+        'remote_folders': [{'id': folder_uuid, 'name': 'agent-created'}],
+        'remote_items': [
+            {'id': uuid_1, 'type': 1, 'name': 'legacy-A', 'login': {'username': 'u1', 'password': 'pw-1'}},
+            {'id': uuid_2, 'type': 1, 'name': 'legacy-del-A', 'login': {'username': 'u2', 'password': 'pw-2'}},
+        ],
+        'local_folders': [],
+        'local_items': [],
+        'seq': 1,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, copy, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r11-i1')
+elif a[0] == 'sync':
+    st['local_folders'] = copy.deepcopy(st['remote_folders'])
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    json.dump(st, open(state_path, 'w'))
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st['local_' + a[1]]))
+elif a[0] == 'get':
+    matches = [x for x in st['local_items'] if x.get('id') == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['object'] = 'item'
+    obj['id'] = f"44444444-4444-4444-8444-{{st['seq']:012x}}"
+    st['remote_items'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'edit' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = a[2]
+    # Keep remote_items lagging at source name A.
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''')
+    script.chmod(0o700)
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None, min_free_disk_bytes=0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        # Create two committed rename reservations while server still lists their source names.
+        st_r1, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/rename',
+            body=json.dumps({'name': 'legacy-A', 'new_name': 'legacy-B'}).encode(),
+            headers=headers,
+        )
+        assert st_r1 == 200
+        st_r2, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/rename',
+            body=json.dumps({'name': 'legacy-del-A', 'new_name': 'legacy-del-B'}).encode(),
+            headers=headers,
+        )
+        assert st_r2 == 200
+
+        # Strip `source_key` from both committed rename reservations to simulate legacy ledger entries.
+        ledger_doc = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        assert len(ledger_doc['reservations']) == 2
+        for res in ledger_doc['reservations']:
+            res.pop('source_key', None)
+        cfg.pending_mutations_path.write_text(json.dumps(ledger_doc), encoding='utf-8')
+
+        # Restart adapter while server still lists legacy-A: creating legacy-B MUST return 503.
+        calls.write_text('')
+        restarted = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted
+        st_blk_a, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'legacy-B', 'type': 'login', 'password': 'pw-dup'}).encode(),
+            headers=headers,
+        )
+        assert st_blk_a == 503
+        assert not any(json.loads(line)[0] == 'create' for line in calls.read_text().splitlines())
+        active_keys = {
+            r['key'] for r in json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations']
+        }
+        assert active_keys == {'legacy-b', 'legacy-del-b'}
+
+        # Observing destination name retires uuid_1's legacy reservation (creating legacy-B -> 409).
+        st_db = json.loads(state.read_text())
+        for it in st_db['remote_items']:
+            if it['id'] == uuid_1:
+                it['name'] = 'legacy-B'
+        state.write_text(json.dumps(st_db))
+        restarted_dest = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted_dest
+        st_dup_b, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'legacy-B', 'type': 'login', 'password': 'pw-dup2'}).encode(),
+            headers=headers,
+        )
+        assert st_dup_b == 409
+        active_keys_after_dest = {
+            r['key'] for r in json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations']
+        }
+        assert active_keys_after_dest == {'legacy-del-b'}
+
+        # Observing deletion (deletedDate) retires uuid_2's legacy reservation (creating legacy-del-B -> 201).
+        st_db = json.loads(state.read_text())
+        for it in st_db['remote_items']:
+            if it['id'] == uuid_2:
+                it['deletedDate'] = '2026-12-25T12:00:00.000Z'
+        state.write_text(json.dumps(st_db))
+        restarted_del = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted_del
+        st_create_del_b, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'legacy-del-B', 'type': 'login', 'password': 'pw-new'}).encode(),
+            headers=headers,
+        )
+        assert st_create_del_b == 201
+        assert [
+            r for r in json.loads(cfg.pending_mutations_path.read_text('utf-8'))['reservations']
+            if r['kind'] == 'rename'
+        ] == []
     finally:
         harness.service.vault = harness.vault
         harness.service.config = orig_cfg

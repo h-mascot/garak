@@ -1454,19 +1454,7 @@ class BitwardenCLIAdapter:
             )
         )
         for_new_reservation = False
-        if kind == "rename" and phase == "edit_reconciled":
-            target_lower = key.lower()
-            reservations = [
-                r
-                for r in reservations
-                if not (
-                    r["vault_scope"] == scope
-                    and r["kind"] == "rename"
-                    and r["request_id"] == request_id
-                    and r.get("target_id", "").lower() == target_lower
-                )
-            ]
-        elif dest_key is not None:
+        if dest_key is not None:
             if phase == "edit_spawned" and status == "unresolved":
                 res_entry = self._make_ledger_entry(
                     kind="rename",
@@ -1620,7 +1608,13 @@ class BitwardenCLIAdapter:
                     if tid in trashed:
                         continue
                     source_key = entry.get("source_key")
-                    if observed_name is not None and observed_name != source_key:
+                    if (
+                        isinstance(source_key, str)
+                        and bool(source_key.strip())
+                        and observed_name is not None
+                        and observed_name != source_key
+                        and observed_name != entry["key"]
+                    ):
                         continue
             remaining.append(entry)
         if len(remaining) == len(reservations):
@@ -3433,6 +3427,11 @@ class BitwardenCLIAdapter:
                             except VaultUnavailableError:
                                 pass
                         raise
+                    # Post-edit sync does not verify the listing, so record the
+                    # request phase without retiring the committed rename
+                    # reservation; listing reconciliation retires it once the
+                    # destination name, a confirmed subsequent rename, or
+                    # deletion is observed.
                     try:
                         self._record_request_phase_locked(
                             kind="rename",
