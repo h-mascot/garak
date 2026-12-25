@@ -57,18 +57,24 @@ elif a[0] == "encode":
 elif a[0] == "list":
     print(json.dumps(state[a[1]]))
 elif a[0] == "get":
-    matches = [item for item in state["items"] if item["id"] == a[2]]
+    matches = [item for item in state["items"] if item.get("id") == a[2]]
     if not matches:
         print("Not found.", file=sys.stderr)
         sys.exit(1)
     print(json.dumps(matches[0]))
+elif a[0] == "create":
+    obj = json.loads(base64.b64decode(stdin))
+    obj["id"] = "created-" + str(len(state[a[1] + "s"]) + 1)
+    state[a[1] + "s"].append(obj)
+    save()
+    print(json.dumps(obj))
 elif a[0] == "edit":
     if a[1] == "item" and a[2] in state.get("edit_fail_ids", []):
         print("Edit failed.", file=sys.stderr)
         sys.exit(1)
     obj = json.loads(base64.b64decode(stdin))
     obj["id"] = a[2]
-    state["items"] = [obj if item["id"] == a[2] else item for item in state["items"]]
+    state["items"] = [obj if item.get("id") == a[2] else item for item in state["items"]]
     state["edited"] = True
     save()
     print(json.dumps(obj))
@@ -248,12 +254,451 @@ def test_rename_recovers_when_post_edit_sync_loses_the_session(short_home: Path)
     result = adapter.rename_item(name="apple.com", new_name="apple.com (n3)", match_username=fx.USERNAME_N3, timeout_seconds=20.0)
     assert result["item_id"] == fx.ID_APPLE_N3
     argv = _argv(calls)
-    assert argv.count(_edit_item(fx.ID_APPLE_N3)) == 1  # the retry recognised the committed rename
+    assert argv.count(_edit_item(fx.ID_APPLE_N3)) == 1  # never retries bw edit item post-commit
     assert argv.count(UNLOCK) == 2  # status + unlock recovery
-    assert argv[-3:] == [UNLOCK, SYNC, LIST_ITEMS]
+    assert argv[-3:] == [STATUS, UNLOCK, SYNC]  # strictly read-only post-edit sync reconciliation
     assert argv[6:9] == [SYNC, STATUS, UNLOCK]  # failed sync, then recovery
     renamed = next(item for item in json.loads(state.read_text())["items"] if item["id"] == fx.ID_APPLE_N3)
     assert renamed["name"] == "apple.com (n3)" and renamed["login"]["password"] == fx.PW_APPLE_N3
+
+
+def test_rename_b3_replacement_explicit_id_disconnect_and_precommit_pinning(
+    short_home: Path,
+):
+    """Round 2 B3:
+    - Post-edit recovery when original row A is replaced by row B holding the old name:
+      completes read-only sync reconciliation, edits A once and B ZERO times!
+    - Explicit `item_id` rename succeeds cleanly when post-edit sync loses session (no item_name_mismatch).
+    - Client disconnect (`cancel_event.set()`) during post-edit recovery never aborts as cancelled_before_write
+      and never edits B.
+    - Pre-commit recovery (when `bw get item A` loses session before edit) stays pinned to A and never edits B.
+    """
+    import threading
+
+    root = short_home.parent
+    state = root / "b3-rename-vault.json"
+    calls = root / "b3-rename-calls.jsonl"
+    binary = root / "fake-bw-b3-rename"
+    config = GarakConfig(
+        home_dir=short_home,
+        listeners=(ListenerAddress("127.0.0.1", 18110),),
+        allowed_peers=frozenset({"127.0.0.1"}),
+        bw_binary=str(binary),
+        vault_url="https://127.0.0.1:8443",
+        vault_account="fixture@example.invalid",
+        min_free_disk_bytes=0,
+    )
+    id_a = fx.uuid(901)
+    id_b = fx.uuid(902)
+    id_c = fx.uuid(903)
+    binary.write_text(
+        f'''#!/usr/bin/env python3
+import base64, json, sys
+state_path = {str(state)!r}
+calls_path = {str(calls)!r}
+st = json.load(open(state_path, encoding="utf-8"))
+a = sys.argv[1:]
+stdin = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+with open(calls_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(a) + "\\n")
+if a[0] == "status":
+    print(json.dumps({{"serverUrl": {config.vault_url!r}, "userEmail": {config.vault_account!r}, "status": "locked"}}))
+elif a[0] == "unlock":
+    print("fixture-session")
+elif a[0] == "sync":
+    if st.get("post_edit_lock_and_replace") and st.get("edited"):
+        st["post_edit_lock_and_replace"] = False
+        # Replace edited row A with brand-new row B holding the old name!
+        st["items"] = [it for it in st["items"] if it["id"] != {id_a!r}]
+        st["items"].append({{"id": {id_b!r}, "type": 1, "name": "target-svc", "login": {{"username": "u", "password": "pw-b"}}}})
+        json.dump(st, open(state_path, "w"))
+        print("Vault is locked.", file=sys.stderr)
+        sys.exit(1)
+    if st.get("post_edit_lock_only") and st.get("edited"):
+        st["post_edit_lock_only"] = False
+        json.dump(st, open(state_path, "w"))
+        print("Vault is locked.", file=sys.stderr)
+        sys.exit(1)
+    print("Syncing complete.")
+elif a[0] == "list":
+    print(json.dumps(st[a[1]]))
+elif a[0] == "get":
+    if st.get("pre_edit_get_lock_and_replace") and a[2] == {id_a!r}:
+        st["pre_edit_get_lock_and_replace"] = False
+        st["items"] = [it for it in st["items"] if it["id"] != {id_a!r}]
+        st["items"].append({{"id": {id_b!r}, "type": 1, "name": "target-svc", "login": {{"username": "u", "password": "pw-b"}}}})
+        json.dump(st, open(state_path, "w"))
+        print("Vault is locked.", file=sys.stderr)
+        sys.exit(1)
+    matches = [it for it in st["items"] if it["id"] == a[2]]
+    if not matches:
+        print("Not found.", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == "edit":
+    obj = json.loads(base64.b64decode(stdin))
+    obj["id"] = a[2]
+    st["items"] = [obj if it["id"] == a[2] else it for it in st["items"]]
+    st["edited"] = True
+    json.dump(st, open(state_path, "w"))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''',
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+    adapter = BitwardenCLIAdapter(config, FakeMasterProvider(master="fixture-master"))
+
+    # 1. Pre-commit session loss on `get item A` when A is replaced by B: pinned to A -> 404, 0 edits of A or B!
+    state.write_text(json.dumps({
+        "items": [{"id": id_a, "type": 1, "name": "target-svc", "login": {"username": "u", "password": "pw-a"}}],
+        "folders": [],
+        "pre_edit_get_lock_and_replace": True,
+    }))
+    calls.write_text("")
+    with pytest.raises(ItemNotFoundError):
+        adapter.rename_item(name="target-svc", new_name="renamed-svc", timeout_seconds=20.0)
+    recorded_pre = [json.loads(ln) for ln in calls.read_text().splitlines()]
+    assert not any(cmd[0] == "edit" for cmd in recorded_pre)
+    assert next(it for it in json.loads(state.read_text())["items"] if it["id"] == id_b)["name"] == "target-svc"
+
+    # 2. Post-edit session loss + replacement of A by B + client disconnect (`cancel_event.set()`):
+    #    1 edit of A, 0 edits of B, returns success for A!
+    state.write_text(json.dumps({
+        "items": [{"id": id_a, "type": 1, "name": "target-svc", "login": {"username": "u", "password": "pw-a"}}],
+        "folders": [],
+        "post_edit_lock_and_replace": True,
+    }))
+    calls.write_text("")
+    cancel_ev = threading.Event()
+    real_run_bw = adapter._run_bw
+    sync_seen = {"n": 0}
+
+    def disconnect_on_post_edit_sync(args, **kw):
+        if args and args[0] == "sync":
+            sync_seen["n"] += 1
+            if sync_seen["n"] == 2:
+                # Client disconnects right as post-edit sync loses session!
+                cancel_ev.set()
+        return real_run_bw(args, **kw)
+
+    adapter._run_bw = disconnect_on_post_edit_sync
+    try:
+        res = adapter.rename_item(
+            name="target-svc",
+            new_name="renamed-svc",
+            timeout_seconds=20.0,
+            cancel_event=cancel_ev,
+        )
+    finally:
+        adapter._run_bw = real_run_bw
+    assert res == {"item_id": id_a, "old_name": "target-svc", "new_name": "renamed-svc"}
+    recorded_post = [json.loads(ln) for ln in calls.read_text().splitlines()]
+    assert recorded_post.count(_edit_item(id_a)) == 1
+    assert recorded_post.count(_edit_item(id_b)) == 0
+    assert next(it for it in json.loads(state.read_text())["items"] if it["id"] == id_b)["name"] == "target-svc"
+
+    # 3. Explicit `item_id` rename when post-edit sync loses session -> succeeds cleanly (no item_name_mismatch)!
+    state.write_text(json.dumps({
+        "items": [{"id": id_c, "type": 1, "name": "explicit-old", "login": {"username": "u", "password": "pw-c"}}],
+        "folders": [],
+        "post_edit_lock_only": True,
+    }))
+    calls.write_text("")
+    res_explicit = adapter.rename_item(
+        name="explicit-old",
+        new_name="explicit-new",
+        item_id=id_c,
+        timeout_seconds=20.0,
+    )
+    assert res_explicit == {"item_id": id_c, "old_name": "explicit-old", "new_name": "explicit-new"}
+    recorded_exp = [json.loads(ln) for ln in calls.read_text().splitlines()]
+    assert recorded_exp.count(_edit_item(id_c)) == 1
+
+
+def test_rename_i5_post_edit_sync_timeout_or_deadline_expiry_invalidates_freshness(
+    short_home: Path,
+):
+    """Round 2 I5:
+    - Separate remote vs local snapshots (list/get read local; only sync copies remote -> local).
+    - Once `bw edit item` commits to remote, pre-edit `_sync_ok` and `_index` are cleared BEFORE
+      post-edit sync runs. If post-edit sync times out OR deadline expires before post-edit sync spawns,
+      a subsequent `fetch_field` cannot reuse pre-edit freshness and must sync remote -> local!
+    """
+    from garak.clock import FakeClock
+    from garak.errors import VaultUnavailableError
+
+    clock = FakeClock(monotonic_start=500.0)
+    root = short_home.parent
+    state = root / "i5-rename-vault.json"
+    calls = root / "i5-rename-calls.jsonl"
+    binary = root / "fake-bw-i5-rename"
+    config = GarakConfig(
+        home_dir=short_home,
+        listeners=(ListenerAddress("127.0.0.1", 18110),),
+        allowed_peers=frozenset({"127.0.0.1"}),
+        bw_binary=str(binary),
+        vault_url="https://127.0.0.1:8443",
+        vault_account="fixture@example.invalid",
+        fetch_sync_max_age_seconds=300.0,
+        item_index_ttl_seconds=600.0,
+        min_free_disk_bytes=0,
+    )
+    item_id = fx.uuid(950)
+    state.write_text(json.dumps({
+        "remote_items": [{"id": item_id, "type": 1, "name": "before-rename", "login": {"password": "pw-i5"}}],
+        "local_items": [],
+        "timeout_next_post_edit_sync": False,
+    }))
+    binary.write_text(
+        f'''#!/usr/bin/env python3
+import base64, copy, json, sys, time
+state_path = {str(state)!r}
+calls_path = {str(calls)!r}
+st = json.load(open(state_path, encoding="utf-8"))
+a = sys.argv[1:]
+stdin = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+with open(calls_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(a) + "\\n")
+if a[0] == "status":
+    print(json.dumps({{"serverUrl": {config.vault_url!r}, "userEmail": {config.vault_account!r}, "status": "locked"}}))
+elif a[0] == "unlock":
+    print("sess-i5")
+elif a[0] == "sync":
+    if st.get("timeout_next_post_edit_sync"):
+        st["timeout_next_post_edit_sync"] = False
+        json.dump(st, open(state_path, "w"))
+        time.sleep(2.0)
+        sys.exit(0)
+    st["local_items"] = copy.deepcopy(st["remote_items"])
+    json.dump(st, open(state_path, "w"))
+    print("Syncing complete.")
+elif a[0] == "list":
+    print(json.dumps(st["local_items"]))
+elif a[0] == "get":
+    matches = [it for it in st["local_items"] if it["id"] == a[2]]
+    if not matches:
+        print("Not found.", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == "edit":
+    obj = json.loads(base64.b64decode(stdin))
+    obj["id"] = a[2]
+    # Commit ONLY to remote_items; local_items still holds old snapshot until post-edit sync succeeds!
+    st["remote_items"] = [obj if it["id"] == a[2] else it for it in st["remote_items"]]
+    if st.get("arm_sync_timeout_on_edit"):
+        st["arm_sync_timeout_on_edit"] = False
+        st["timeout_next_post_edit_sync"] = True
+    json.dump(st, open(state_path, "w"))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''',
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+    adapter = BitwardenCLIAdapter(config, FakeMasterProvider(master="fixture-master"), clock=clock)
+
+    # Warm session, sync freshness, and index.
+    assert adapter.fetch_field(
+        "before-rename", FieldSelector("password"),
+        arrival_monotonic=clock.monotonic(), timeout_seconds=20.0, max_value_bytes=65536,
+    ) == "pw-i5"
+    assert adapter._sync_ok is True and adapter._index is not None
+
+    # 1. Post-edit sync times out (`bw_timeout`): `_sync_ok` MUST be False and `_index` None!
+    st = json.loads(state.read_text())
+    st["arm_sync_timeout_on_edit"] = True
+    state.write_text(json.dumps(st))
+    with pytest.raises(VaultUnavailableError, match="bw_timeout"):
+        adapter.rename_item(
+            name="before-rename",
+            new_name="after-timeout-rename",
+            timeout_seconds=1.0,
+            deadline=clock.monotonic() + 0.25,
+        )
+    assert adapter._sync_ok is False
+    assert adapter._index is None
+    # Local snapshot still has "before-rename", so if fetch reused pre-edit freshness it would fail to sync.
+    calls.write_text("")
+    assert adapter.fetch_field(
+        "after-timeout-rename", FieldSelector("password"),
+        arrival_monotonic=clock.monotonic(), timeout_seconds=20.0, max_value_bytes=65536,
+    ) == "pw-i5"
+    assert [json.loads(x)[0] for x in calls.read_text().splitlines()][0] == "sync"
+
+    # 2. Deadline expires right after `bw edit item` BEFORE post-edit sync spawns (`read_timeout`):
+    real_run_bw = adapter._run_bw
+
+    def expire_after_edit(args, **kw):
+        res = real_run_bw(args, **kw)
+        if args and args[0] == "edit":
+            clock.advance(50.0)  # expire deadline before post-edit _sync_locked!
+        return res
+
+    adapter._run_bw = expire_after_edit
+    try:
+        with pytest.raises(VaultUnavailableError, match="read_timeout"):
+            adapter.rename_item(
+                name="after-timeout-rename",
+                new_name="after-deadline-rename",
+                timeout_seconds=10.0,
+            )
+    finally:
+        adapter._run_bw = real_run_bw
+    assert adapter._sync_ok is False
+    assert adapter._index is None
+    calls.write_text("")
+    assert adapter.fetch_field(
+        "after-deadline-rename", FieldSelector("password"),
+        arrival_monotonic=clock.monotonic(), timeout_seconds=20.0, max_value_bytes=65536,
+    ) == "pw-i5"
+    assert [json.loads(x)[0] for x in calls.read_text().splitlines()][0] == "sync"
+
+
+def test_round2_i4_idless_collisions_rejected_cold_and_warm_across_fetch_rename_create(
+    short_home: Path,
+):
+    """Round 2 I4:
+    - Mixed valid + ID-less live rows (`mixed-dup`) and lone ID-less live rows (`solo-idless`)
+      are rejected consistently across `fetch_field` (unqualified & match_username, cold & warm),
+      `rename_item` (source `name` and target `new_name`), `create_item`, and `FakeVaultAdapter`.
+    """
+    from garak.clock import FakeClock
+    from garak.errors import VaultMalformedResponseError
+    from garak.vault import FakeVaultAdapter
+
+    clock = FakeClock(monotonic_start=100.0)
+    valid_dup_id = fx.uuid(960)
+    clean_id = fx.uuid(961)
+    items_fixture = [
+        {
+            "id": clean_id,
+            "type": 1,
+            "name": "clean-item",
+            "login": {"username": "clean-u", "password": "clean-pw"},
+        },
+        {
+            "id": valid_dup_id,
+            "type": 1,
+            "name": "mixed-dup",
+            "login": {"username": "alice", "password": "pw-valid"},
+        },
+        {
+            "id": "",
+            "type": 1,
+            "name": "mixed-dup",
+            "login": {"username": "bob", "password": "pw-idless"},
+        },
+        {
+            "type": 1,
+            "name": "solo-idless",
+            "login": {"username": "solo", "password": "pw-solo"},
+        },
+    ]
+
+    for mode, overrides in (
+        ("cold", {"fetch_sync_max_age_seconds": 0.0, "item_index_ttl_seconds": 0.0}),
+        ("warm", {"fetch_sync_max_age_seconds": 300.0, "item_index_ttl_seconds": 600.0}),
+    ):
+        mode_root = short_home.parent / mode
+        mode_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        adapter, state, calls = _setup(
+            mode_root / ".garak", min_free_disk_bytes=0, **overrides
+        )
+        adapter._clock = clock
+        data = json.loads(state.read_text())
+        data["items"] = items_fixture
+        data["folders"] = [{"id": "folder-1", "name": "agent-created"}]
+        state.write_text(json.dumps(data))
+
+        if mode == "warm":
+            # Warm _sync_ok and _index first!
+            assert (
+                adapter.fetch_field(
+                    "clean-item",
+                    FieldSelector("password"),
+                    arrival_monotonic=clock.monotonic(),
+                    timeout_seconds=20.0,
+                    max_value_bytes=65536,
+                )
+                == "clean-pw"
+            )
+            assert adapter._index is not None
+            assert adapter._index["mixed-dup"] == [valid_dup_id, ""]
+            assert adapter._index["solo-idless"] == [""]
+
+        # 1. fetch_field rejects mixed valid + ID-less collision (both unqualified and match_username):
+        with pytest.raises(AmbiguousMatchError) as exc_u:
+            adapter.fetch_field(
+                "mixed-dup",
+                FieldSelector("password"),
+                arrival_monotonic=clock.monotonic(),
+                timeout_seconds=20.0,
+                max_value_bytes=65536,
+            )
+        assert exc_u.value.reason == "ambiguous"
+        with pytest.raises(AmbiguousMatchError) as exc_q:
+            adapter.fetch_field(
+                "mixed-dup",
+                FieldSelector("password"),
+                arrival_monotonic=clock.monotonic(),
+                timeout_seconds=20.0,
+                max_value_bytes=65536,
+                match_username="alice",
+            )
+        assert exc_q.value.reason == "ambiguous"
+
+        # 2. fetch_field rejects lone ID-less live row as malformed (never 404):
+        with pytest.raises(VaultMalformedResponseError):
+            adapter.fetch_field(
+                "solo-idless",
+                FieldSelector("password"),
+                arrival_monotonic=clock.monotonic(),
+                timeout_seconds=20.0,
+                max_value_bytes=65536,
+            )
+
+        # 3. rename_item rejects incomplete source matching sets AND refuses renaming into ID-less target names:
+        calls.write_text("")
+        with pytest.raises(AmbiguousMatchError):
+            adapter.rename_item(name="mixed-dup", new_name="free-target", timeout_seconds=20.0)
+        with pytest.raises(AmbiguousMatchError):
+            adapter.rename_item(
+                name="mixed-dup", new_name="free-target", match_username="alice", timeout_seconds=20.0
+            )
+        with pytest.raises(VaultMalformedResponseError):
+            adapter.rename_item(name="solo-idless", new_name="free-target", timeout_seconds=20.0)
+        with pytest.raises(TargetNameExistsError):
+            adapter.rename_item(name="clean-item", new_name="  SOLO-IDLESS  ", timeout_seconds=20.0)
+        with pytest.raises(TargetNameExistsError):
+            adapter.rename_item(name="clean-item", new_name="MIXED-DUP", timeout_seconds=20.0)
+        assert not any(c["argv"][0] == "edit" for c in _calls(calls))
+
+        # 4. create_item rejects both mixed-dup and solo-idless:
+        with pytest.raises(FileExistsError):
+            adapter.create_item({"name": "MIXED-DUP", "type": 1, "login": {"password": "x"}}, timeout_seconds=20.0)
+        with pytest.raises(FileExistsError):
+            adapter.create_item({"name": "solo-idless", "type": 1, "login": {"password": "x"}}, timeout_seconds=20.0)
+
+    # 5. Parity check on FakeVaultAdapter:
+    fake = FakeVaultAdapter(
+        master_provider=FakeMasterProvider(master="m"), expected_master="m", clock=clock
+    )
+    fake.set_items(items_fixture)
+    with pytest.raises(AmbiguousMatchError):
+        fake.fetch_field(
+            "mixed-dup", FieldSelector("password"),
+            arrival_monotonic=clock.monotonic(), timeout_seconds=20.0, max_value_bytes=65536,
+        )
+    with pytest.raises(VaultMalformedResponseError):
+        fake.fetch_field(
+            "solo-idless", FieldSelector("password"),
+            arrival_monotonic=clock.monotonic(), timeout_seconds=20.0, max_value_bytes=65536,
+        )
+    with pytest.raises(TargetNameExistsError):
+        fake.rename_item(name="clean-item", new_name="SOLO-IDLESS", timeout_seconds=20.0)
 
 
 def test_list_items_builds_value_free_catalog(short_home: Path):

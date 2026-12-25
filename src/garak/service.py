@@ -1482,7 +1482,14 @@ class GarakService:
         role = None
         name = None
         item_type = None
-        def finish(status: int, reason: str, *, public_code: str | None = None) -> HttpResponse:
+        created_item_id: str | None = None
+        def finish(
+            status: int,
+            reason: str,
+            *,
+            public_code: str | None = None,
+            extra_fields: dict[str, Any] | None = None,
+        ) -> HttpResponse:
             outcome = (
                 "created"
                 if status == 201
@@ -1490,15 +1497,29 @@ class GarakService:
                 if status < 500 and status != 499
                 else "error"
             )
+            extra: dict[str, Any] = {
+                "item_type": item_type,
+                "outcome": outcome,
+                "role": role,
+            }
+            if isinstance(created_item_id, str) and created_item_id:
+                extra["item_id"] = created_item_id
+            if extra_fields:
+                extra.update(extra_fields)
             record = self._base_audit(request_id=request_id, operation="secret_create", result=outcome,
                 reason=reason, http_status=status, peer_ip=peer_ip,
                 agent_id=rec.agent_id if rec else None, agent_name=rec.agent_name if rec else None,
-                key_id=rec.key_id if rec else None, item_name=name, extra={"item_type": item_type, "outcome": outcome, "role": role})
+                key_id=rec.key_id if rec else None, item_name=name, extra=extra)
             audited = self._safe_audit(record)
             self._safe_alert(self.alerts.record_write, peer_ip=peer_ip, request_id=request_id,
                 agent_id=rec.agent_id if rec else None, key_id=rec.key_id if rec else None, outcome=outcome)
             if not audited:
-                status, reason, public_code = 503, "unavailable", "unavailable"
+                metric_reason = (
+                    "audit_unavailable_after_commit"
+                    if status == 201
+                    else "audit_unavailable"
+                )
+                status, reason, public_code = 503, metric_reason, "unavailable"
             self._record_metric(status, reason)
             if status == 201:
                 return HttpResponse(status=201, body={"request_id": request_id}, headers={"Cache-Control": "no-store"})
@@ -1559,7 +1580,7 @@ class GarakService:
         if cancel_event is not None and cancel_event.is_set():
             return finish(499, "cancelled_before_write")
         if not self.audit.probe_and_recover():
-            return finish(503, "unavailable")
+            return finish(503, "audit_unavailable")
         try:
             self.audit.write(self._base_audit(
                 request_id=request_id, operation="secret_create", result="pending",
@@ -1568,7 +1589,7 @@ class GarakService:
                 item_name=name, extra={"item_type": item_type, "outcome": "pending", "role": role},
             ))
         except AuditUnavailableError:
-            return finish(503, "unavailable")
+            return finish(503, "audit_unavailable")
         try:
             self._acquire_lock_until(
                 self._release_lock, deadline, cancel_event=cancel_event
@@ -1599,19 +1620,28 @@ class GarakService:
                         if vault_clock is None or vault_clock is self.clock
                         else None
                     )
-                    self.vault.create_item(
+                    created_result = self.vault.create_item(
                         item,
                         timeout_seconds=remaining,
                         deadline=vault_deadline,
                         cancel_event=cancel_event,
                     )
+                    if isinstance(created_result, str) and created_result:
+                        created_item_id = created_result
         except RequestCancelledError:
             return finish(499, "cancelled_before_write")
         except FileExistsError:
             return finish(409, "conflict")
         except VaultError as exc:
-            reason = "read_timeout" if exc.reason == "read_timeout" else exc.health_state
-            return finish(503, reason)
+            preserved_reasons = (
+                "read_timeout",
+                "bw_timeout",
+                "profile_guard_failed",
+                "create_malformed_response",
+            )
+            reason = exc.reason if exc.reason in preserved_reasons else exc.health_state
+            extra_err = {"vault_reason": exc.reason} if exc.reason != reason else None
+            return finish(503, reason, extra_fields=extra_err)
         except StateUnavailableError:
             return finish(503, "state_unavailable")
         return finish(201, "created")
@@ -2431,7 +2461,12 @@ class GarakService:
                 outcome=outcome,
             )
             if not audited:
-                status, reason, body = 503, "unavailable", None
+                metric_reason = (
+                    "audit_unavailable_after_commit"
+                    if status == 200
+                    else "audit_unavailable"
+                )
+                status, reason, body = 503, metric_reason, None
             self._record_metric(status, reason)
             if status == 409 and body is not None:
                 return HttpResponse(

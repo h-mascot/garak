@@ -72,7 +72,7 @@ def test_bitwarden_create_uses_folder_and_stdin():
     adapter._session = 'session'
     adapter._index = None
     adapter._index_built_at = None
-    adapter._agent_folder_id = None
+    adapter._sync_in_progress = False
     adapter._sync_ok = False
     adapter._sync_timed_out = False
     adapter._last_sync_started_at = None
@@ -81,12 +81,13 @@ def test_bitwarden_create_uses_folder_and_stdin():
     adapter._release_profile_flock = lambda fd: None
     adapter._ensure_session_locked = lambda deadline: None
     adapter._invalidate_health_cache = lambda: None
+    assert not hasattr(adapter, '_agent_folder_id')
     calls = []
+    folders = []
     def fake_sync(deadline):
-        calls.append(('sync',))
+        calls.append((('sync', '--nointeraction'), None))
         adapter._index = None
         adapter._index_built_at = None
-        adapter._agent_folder_id = None
         adapter._sync_ok = True
         adapter._last_sync_started_at = adapter._clock.monotonic()
         adapter._last_sync_completed_at = adapter._clock.monotonic()
@@ -96,9 +97,10 @@ def test_bitwarden_create_uses_folder_and_stdin():
         if args[:2] == ['list', 'items']:
             return 0, b'[]', b''
         if args[:2] == ['list', 'folders']:
-            return 0, b'[]', b''
+            return 0, json.dumps(folders).encode('utf-8'), b''
         if args[:2] == ['create', 'folder']:
             assert json.loads(base64.b64decode(input_bytes)) == {'name': 'agent-created'}
+            folders.append({'id': 'folder-id', 'name': 'agent-created'})
             return 0, b'{"id":"folder-id"}', b''
         if args[:2] == ['create', 'item']:
             payload = json.loads(base64.b64decode(input_bytes))
@@ -106,19 +108,28 @@ def test_bitwarden_create_uses_folder_and_stdin():
             return 0, b'{"id":"item-1"}', b''
         raise AssertionError(args)
     adapter._run_bw = run
-    adapter.create_item({'name': 'x', 'type': 1, 'login': {'password': 'secret'}}, timeout_seconds=20)
-    assert sum(c[0] == 'sync' for c in calls) == 1
+    created_id = adapter.create_item({'name': 'x', 'type': 1, 'login': {'password': 'secret'}}, timeout_seconds=20)
+    assert created_id == 'item-1'
+    assert [c[0][:2] for c in calls] == [
+        ('sync', '--nointeraction'),
+        ('list', 'items'),
+        ('list', 'folders'),
+        ('create', 'folder'),
+        ('create', 'item'),
+    ]
     assert sum(c[0] == ('encode',) for c in calls) == 0
     assert adapter._index is None
-    # Second create within the same sync window reuses the cached folder ID,
-    # whereas a fresh sync invalidates _agent_folder_id.
+    assert not hasattr(adapter, '_agent_folder_id')
+    # Every write runs a fresh sync, live item list, and live folder list (no stale write caches),
+    # while still avoiding bw encode and redundant post-create bw sync (4 calls total).
     calls.clear()
     adapter.create_item({'name': 'y', 'type': 1, 'login': {'password': 'secret'}}, timeout_seconds=20)
-    assert not any(c[0][:2] in (('list', 'folders'), ('create', 'folder')) for c in calls)
-    adapter._clock.advance(61.0)
-    calls.clear()
-    adapter.create_item({'name': 'z', 'type': 1, 'login': {'password': 'secret'}}, timeout_seconds=20)
-    assert any(c[0][:2] == ('list', 'folders') for c in calls)
+    assert [c[0][:2] for c in calls] == [
+        ('sync', '--nointeraction'),
+        ('list', 'items'),
+        ('list', 'folders'),
+        ('create', 'item'),
+    ]
 
 
 def test_http_admin_and_real_bw_cli(harness):
@@ -316,7 +327,7 @@ def test_encode_bw_payload_matches_bw_encode_utf8_json():
     assert decoded_utf8 == json.dumps(sample, separators=(',', ':'), ensure_ascii=False)
 
 
-def test_warm_enterprise_create_spawns_only_create_item_and_heals_deleted_folder(harness):
+def test_warm_enterprise_create_uses_fresh_sync_and_live_checks_without_encode(harness):
     from dataclasses import replace
     from garak.vault import BitwardenCLIAdapter
 
@@ -324,12 +335,16 @@ def test_warm_enterprise_create_spawns_only_create_item_and_heals_deleted_folder
     script = root / 'bw-enterprise-create'
     state = root / 'enterprise-vault.json'
     calls = root / 'enterprise-calls.jsonl'
+    seed_items = [{'id': 'seed-1', 'type': 1, 'name': 'seed/login', 'login': {'password': 'seed-pw'}}]
+    seed_folders = [{'id': 'folder-orig', 'name': 'agent-created'}]
     state.write_text(json.dumps({
-        'items': [{'id': 'seed-1', 'type': 1, 'name': 'seed/login', 'login': {'password': 'seed-pw'}}],
-        'folders': [{'id': 'folder-orig', 'name': 'agent-created'}],
+        'remote_items': list(seed_items),
+        'remote_folders': list(seed_folders),
+        'local_items': [],
+        'local_folders': [],
     }))
     script.write_text(f'''#!/usr/bin/env python3
-import base64, json, sys
+import base64, copy, json, sys
 state_path = {str(state)!r}
 state = json.load(open(state_path))
 a = sys.argv[1:]
@@ -340,11 +355,15 @@ if a[0] == 'status':
 elif a[0] == 'unlock':
     print('enterprise-session')
 elif a[0] == 'sync':
+    state['local_items'] = copy.deepcopy(state['remote_items'])
+    state['local_folders'] = copy.deepcopy(state['remote_folders'])
+    with open(state_path, 'w') as f:
+        json.dump(state, f)
     print('Synced')
 elif a[0] == 'list':
-    print(json.dumps(state[a[1]]))
+    print(json.dumps(state['local_' + a[1]]))
 elif a[0] == 'get':
-    matches = [it for it in state['items'] if it['id'] == a[2]]
+    matches = [it for it in state['local_items'] if it['id'] == a[2]]
     if not matches:
         sys.stderr.write('Not found\\n')
         sys.exit(1)
@@ -352,15 +371,17 @@ elif a[0] == 'get':
 elif a[0] == 'create':
     obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
     if a[1] == 'folder':
-        obj['id'] = 'folder-recreated'
-        state['folders'].append(obj)
+        obj['id'] = f"folder-recreated-{{len(state['remote_folders']) + 1}}"
+        state['remote_folders'].append(copy.deepcopy(obj))
+        state['local_folders'].append(copy.deepcopy(obj))
     else:
-        valid_folders = {{f['id'] for f in state['folders']}}
+        valid_folders = {{f['id'] for f in state['remote_folders']}}
         if obj.get('folderId') not in valid_folders:
             sys.stderr.write('Folder does not exist.\\n')
             sys.exit(1)
-        obj['id'] = f"item-{{len(state['items']) + 1}}"
-        state['items'].append(obj)
+        obj['id'] = f"item-{{len(state['remote_items']) + 1}}"
+        state['remote_items'].append(copy.deepcopy(obj))
+        state['local_items'].append(copy.deepcopy(obj))
     with open(state_path, 'w') as f:
         json.dump(state, f)
     print(json.dumps(obj))
@@ -389,20 +410,6 @@ else:
         harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}
 
-        # Warm session + sync via fetch, warm folder cache via create (which drops _index),
-        # and warm _index via a read before the single-subprocess create assertion.
-        st, _, fetched = harness.http_request(
-            'POST', '/v1/secrets/fetch', body=json.dumps({'name': 'seed/login'}).encode(), headers=headers
-        )
-        assert st == 200 and fetched['value'] == 'seed-pw'
-        st, _, _ = harness.http_request(
-            'POST',
-            '/v1/secrets/create',
-            body=json.dumps({'name': 'warmup-note', 'type': 'secure_note', 'notes': 'KEY=warmup'}).encode(),
-            headers=headers,
-        )
-        assert st == 201
-        assert adapter._index is None
         st, _, fetched = harness.http_request(
             'POST', '/v1/secrets/fetch', body=json.dumps({'name': 'seed/login'}).encode(), headers=headers
         )
@@ -410,8 +417,8 @@ else:
         assert adapter._index is not None
         calls.write_text('')
 
-        # Warm Enterprise create: spawns ONLY `bw create item --nointeraction` (1 subprocess!),
-        # and drops _index afterwards so post-create reads never trust an unverified in-place entry.
+        # Warm Enterprise create: runs 4 clean subprocesses (sync, list items, list folders, create item),
+        # with 0 bw encode subprocesses and 0 redundant post-create bw sync subprocesses.
         harness.clock.advance(45.0)
         worf_secret = 'fixture-worf-token-9928'
         st, _, _ = harness.http_request(
@@ -427,9 +434,19 @@ else:
         assert st == 201
         assert adapter._index is None
         recorded = [json.loads(line) for line in calls.read_text().splitlines()]
-        assert recorded == [['create', 'item', '--nointeraction']]
+        assert [c[:2] for c in recorded] == [
+            ['sync', '--nointeraction'],
+            ['list', 'items'],
+            ['list', 'folders'],
+            ['create', 'item'],
+        ]
+        create_records = [
+            r for r in harness.read_all_audit_records()
+            if r['operation'] == 'secret_create' and r.get('outcome') == 'created'
+        ]
+        assert create_records[-1].get('item_id') == 'item-2'
 
-        # Immediate fetch rebuilds the warm index cleanly from live items (list + get, 0 syncs).
+        # Immediate fetch reuses the fresh sync from create_item (list + get, 0 syncs).
         calls.write_text('')
         st, _, got = harness.http_request(
             'POST',
@@ -444,7 +461,7 @@ else:
         recorded_fetch = [json.loads(line) for line in calls.read_text().splitlines()]
         assert [c[:2] for c in recorded_fetch] == [['list', 'items'], ['get', 'item']]
 
-        # Duplicate detection hits the freshly rebuilt warm index in-memory with 0 subprocesses.
+        # Duplicate detection syncs and checks live items cleanly without spawning create item.
         calls.write_text('')
         st, _, dup_body = harness.http_request(
             'POST',
@@ -457,13 +474,16 @@ else:
             headers=headers,
         )
         assert st == 409 and dup_body['error']['code'] == 'conflict'
-        assert calls.read_text() == ''
+        recorded_dup = [json.loads(line) for line in calls.read_text().splitlines()]
+        assert [c[:2] for c in recorded_dup] == [
+            ['sync', '--nointeraction'],
+            ['list', 'items'],
+        ]
 
-        # If the cached agent-created folder is deleted upstream, a definitive
-        # missing-folder rejection refreshes state (`sync` + `list items` + `list folders`)
-        # and self-heals once.
+        # If agent-created folder is deleted upstream before TTL expiry, fresh sync + list folders
+        # sees the deletion pre-write, creates the folder once, and creates the item once (no failed submission or replay).
         db = json.loads(state.read_text())
-        db['folders'] = []
+        db['remote_folders'] = []
         state.write_text(json.dumps(db))
         calls.write_text('')
         st, _, _ = harness.http_request(
@@ -475,7 +495,6 @@ else:
         assert st == 201
         healed = [json.loads(line) for line in calls.read_text().splitlines()]
         assert [c[:2] for c in healed] == [
-            ['create', 'item'],
             ['sync', '--nointeraction'],
             ['list', 'items'],
             ['list', 'folders'],
@@ -707,279 +726,495 @@ def test_create_deadlines_bound_all_locks_and_respect_cancellation(harness):
         service.config = orig_cfg
 
 
-def test_blocker1_no_replay_on_ambiguous_error_and_missing_folder_rechecks_uniqueness(short_home):
-    """BLOCKER 1 + IMPORTANT 1 + IMPORTANT 4:
-    - Never replay bw create item on ambiguous non-session errors; drop _agent_folder_id,
-      _index, and _sync_ok.
-    - Only heal folder on definitive missing-folder rejection, after refreshing sync and
-      rechecking both item-name uniqueness and folder uniqueness.
+def test_blocker1_b2_i1_never_replays_spawned_create_and_validates_returned_id(
+    harness, monkeypatch
+):
+    """Round 2 B2 + I1 + I2:
+    - Separate remote vs local vault state (bw list reads local; only bw sync copies remote -> local).
+    - Once `bw create item` or `bw create folder` spawns, NEVER auto-replay it on ANY error:
+      HTTP 502, mixed session-key diagnostic, Vault is locked, missing-folder text, bw_timeout
+      (including delayed visibility across caller retry and fresh adapter restart), or profile repair.
+    - Exit 0 from `bw create item` or `bw create folder` parses stdout JSON and requires a non-empty
+      string `id`; empty/malformed output invalidates `_sync_ok = False` + `_index = None` and raises
+      `VaultUnavailableError("create_malformed_response")` (never HTTP 201).
+    - Final audit failure in `GarakService.handle_create` after a committed write returns HTTP 503
+      `unavailable` while recording `audit_unavailable_after_commit` metric and write alert.
     """
-    from garak.config import ListenerAddress
-    from garak.errors import VaultUnavailableError
-    from garak.master import FakeMasterProvider
+    from dataclasses import replace
+    from garak.errors import AuditUnavailableError, VaultLockedError, VaultUnavailableError
     from garak.vault import BitwardenCLIAdapter, FieldSelector
 
-    root = short_home.parent
-    script = root / 'bw-b1'
-    state = root / 'b1-state.json'
-    calls = root / 'b1-calls.jsonl'
+    root = harness.home_dir.parent
+    script = root / 'bw-b2'
+    state = root / 'b2-r2-state.json'
+    calls = root / 'b2-r2-calls.jsonl'
     state.write_text(json.dumps({
-        'items': [{'id': 'seed-1', 'type': 1, 'name': 'seed', 'login': {'password': 'pw'}}],
-        'folders': [{'id': 'folder-1', 'name': 'agent-created'}],
-        'mode': 'ok',
+        'remote_items': [{'id': 'seed-1', 'type': 1, 'name': 'seed', 'login': {'password': 'pw'}}],
+        'remote_folders': [{'id': 'folder-1', 'name': 'agent-created'}],
+        'pending_remote_items': [],
+        'reveal_pending_on_sync': False,
+        'local_items': [],
+        'local_folders': [],
+        'item_mode': 'ok',
+        'folder_mode': 'ok',
     }))
     script.write_text(f'''#!/usr/bin/env python3
-import base64, json, sys, time
+import base64, copy, json, sys, time
 state_path = {str(state)!r}
 st = json.load(open(state_path))
 a = sys.argv[1:]
 with open({str(calls)!r}, 'a') as f:
     f.write(json.dumps(a) + "\\n")
 if a[0] == 'status':
-    print(json.dumps({{'serverUrl': 'https://127.0.0.1:8443', 'userEmail': 'fixture@example.invalid', 'status': 'locked'}}))
-elif a[0] == 'unlock':
-    print('sess-b1')
-elif a[0] == 'sync':
-    print('Synced')
-elif a[0] == 'list':
-    print(json.dumps(st[a[1]]))
-elif a[0] == 'get':
-    print(json.dumps([x for x in st['items'] if x['id'] == a[2]][0]))
-elif a[0] == 'create' and a[1] == 'folder':
-    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
-    obj['id'] = 'folder-2'
-    st['folders'].append(obj)
-    json.dump(st, open(state_path, 'w'))
-    print(json.dumps(obj))
-elif a[0] == 'create' and a[1] == 'item':
-    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
-    mode = st.get('mode', 'ok')
-    if mode == 'ambiguous_after_commit':
-        # Simulate HTTP 502 / connection reset AFTER upstream already committed!
-        obj['id'] = f"committed-{{len(st['items']) + 1}}"
-        st['items'].append(obj)
-        st['mode'] = 'ok'
-        json.dump(st, open(state_path, 'w'))
-        sys.stderr.write('HTTP 502 Bad Gateway\\n')
-        sys.exit(1)
-    if mode == 'timeout_after_commit':
-        obj['id'] = f"timedout-{{len(st['items']) + 1}}"
-        st['items'].append(obj)
-        st['mode'] = 'ok'
-        json.dump(st, open(state_path, 'w'))
-        time.sleep(2.0)
-        sys.exit(0)
-    valid_folders = {{f['id'] for f in st['folders']}}
-    if obj.get('folderId') not in valid_folders:
-        sys.stderr.write('Folder does not exist.\\n')
-        sys.exit(1)
-    obj['id'] = f"item-{{len(st['items']) + 1}}"
-    st['items'].append(obj)
-    json.dump(st, open(state_path, 'w'))
-    print(json.dumps(obj))
-''')
-    script.chmod(0o700)
-    clock = FakeClock()
-    cfg = GarakConfig(
-        home_dir=short_home,
-        listeners=(ListenerAddress('127.0.0.1', 18110),),
-        allowed_peers=frozenset({'127.0.0.1'}),
-        bw_binary=str(script),
-        vault_ca_cert=None,
-        vault_account='fixture@example.invalid',
-        fetch_sync_max_age_seconds=300.0,
-        item_index_ttl_seconds=600.0,
-        min_free_disk_bytes=0,
-    )
-    adapter = BitwardenCLIAdapter(cfg, FakeMasterProvider(master='m'), clock=clock)
-
-    # Warm session, folder cache, and index.
-    adapter.create_item({'name': 'warm-1', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
-    adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536)
-    assert adapter._agent_folder_id == 'folder-1'
-    assert adapter._index is not None
-
-    # 1. Ambiguous non-session failure: NEVER replays bw create item, invalidates _agent_folder_id, _index, and _sync_ok.
-    st = json.loads(state.read_text())
-    st['mode'] = 'ambiguous_after_commit'
-    state.write_text(json.dumps(st))
-    calls.write_text('')
-    with pytest.raises(VaultUnavailableError, match='create_operation_failed'):
-        adapter.create_item({'name': 'once-only', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
-    logged = [json.loads(x) for x in calls.read_text().splitlines()]
-    assert logged == [['create', 'item', '--nointeraction']]
-    assert adapter._agent_folder_id is None
-    assert adapter._index is None
-    assert adapter._sync_ok is False
-    assert sum(it['name'] == 'once-only' for it in json.loads(state.read_text())['items']) == 1
-
-    # Because _sync_ok is False, a caller retry reconciles upstream via sync + list and rejects with 409 duplicate!
-    with pytest.raises(FileExistsError):
-        adapter.create_item({'name': 'ONCE-ONLY', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
-
-    # 2. IMPORTANT 1: bw_timeout during bw create item also drops _index, _agent_folder_id, and _sync_ok.
-    adapter.create_item({'name': 're-warm', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
-    adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536)
-    assert adapter._agent_folder_id == 'folder-1' and adapter._index is not None and adapter._sync_ok is True
-    st = json.loads(state.read_text())
-    st['mode'] = 'timeout_after_commit'
-    state.write_text(json.dumps(st))
-    with pytest.raises(VaultUnavailableError, match='bw_timeout'):
-        adapter.create_item({'name': 'timed-out-item', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=0.15)
-    assert adapter._agent_folder_id is None
-    assert adapter._index is None
-    assert adapter._sync_ok is False
-    with pytest.raises(FileExistsError):
-        adapter.create_item({'name': 'timed-out-item', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
-    assert sum(it['name'] == 'timed-out-item' for it in json.loads(state.read_text())['items']) == 1
-
-    # 3. Missing-folder refresh rechecks item-name uniqueness (upstream duplicate -> FileExistsError, no second create!).
-    adapter.create_item({'name': 're-warm-2', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
-    adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536)
-    st = json.loads(state.read_text())
-    st['folders'] = []
-    st['items'].append({'id': 'ext-race', 'type': 1, 'name': 'Raced-Name', 'login': {'password': 'ext'}})
-    state.write_text(json.dumps(st))
-    calls.write_text('')
-    with pytest.raises(FileExistsError):
-        adapter.create_item({'name': 'raced-name', 'type': 1, 'login': {'password': 'ours'}}, timeout_seconds=30.0)
-    logged_race = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
-    assert logged_race == [['create', 'item'], ['sync', '--nointeraction'], ['list', 'items']]
-
-    # 4. Missing-folder refresh rechecks folder uniqueness (>1 agent-created folders -> ambiguous_folder fail-closed).
-    st = json.loads(state.read_text())
-    st['folders'] = [{'id': 'f-a', 'name': 'agent-created'}, {'id': 'f-b', 'name': 'agent-created'}]
-    state.write_text(json.dumps(st))
-    adapter._agent_folder_id = 'deleted-folder-id'
-    with pytest.raises(VaultUnavailableError, match='ambiguous_folder'):
-        adapter.create_item({'name': 'unique-after-ambig', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
-    assert adapter._agent_folder_id is None
-
-
-def test_blocker2_and_important7_index_invalidation_collision_fail_closed_and_idless_items(short_home):
-    """BLOCKER 2 + IMPORTANT 4 + IMPORTANT 7:
-    - _sync_locked invalidates _index and _agent_folder_id.
-    - create_item invalidates _index (never appends a single UUID in-place hiding a same-name collision).
-    - Ambiguous reads after create or sync fail closed with AmbiguousMatchError.
-    - Live rows with missing/empty id still block duplicate create_item (both unindexed and indexed).
-    """
-    from garak.config import ListenerAddress
-    from garak.errors import AmbiguousMatchError
-    from garak.master import FakeMasterProvider
-    from garak.vault import BitwardenCLIAdapter, FieldSelector
-
-    root = short_home.parent
-    script = root / 'bw-b2'
-    state = root / 'b2-state.json'
-    state.write_text(json.dumps({
-        'items': [
-            {'id': 'seed-1', 'type': 1, 'name': 'seed', 'login': {'password': 'pw-1'}},
-            {'type': 1, 'name': 'Missing-ID-Item', 'login': {'password': 'pw-noid'}},
-            {'id': '', 'type': 2, 'name': 'Empty-ID-Note', 'notes': 'K=V'},
-            {'id': '', 'type': 1, 'name': 'Trashed-Empty-ID', 'deletedDate': '2026-01-01'},
-        ],
-        'folders': [{'id': 'folder-1', 'name': 'agent-created'}],
-    }))
-    script.write_text(f'''#!/usr/bin/env python3
-import base64, json, sys
-state_path = {str(state)!r}
-st = json.load(open(state_path))
-a = sys.argv[1:]
-if a[0] == 'status':
-    print(json.dumps({{'serverUrl': 'https://127.0.0.1:8443', 'userEmail': 'fixture@example.invalid', 'status': 'locked'}}))
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
 elif a[0] == 'unlock':
     print('sess-b2')
 elif a[0] == 'sync':
+    if st.get('reveal_pending_on_sync') and st.get('pending_remote_items'):
+        st['remote_items'].extend(st['pending_remote_items'])
+        st['pending_remote_items'] = []
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    st['local_folders'] = copy.deepcopy(st['remote_folders'])
+    json.dump(st, open(state_path, 'w'))
     print('Synced')
 elif a[0] == 'list':
-    print(json.dumps(st[a[1]]))
+    print(json.dumps(st['local_' + a[1]]))
 elif a[0] == 'get':
-    print(json.dumps([x for x in st['items'] if x.get('id') == a[2]][0]))
+    print(json.dumps([x for x in st['local_items'] if x.get('id') == a[2]][0]))
 elif a[0] == 'create' and a[1] == 'folder':
     obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
-    obj['id'] = f"folder-{{len(st['folders']) + 1}}"
-    st['folders'].append(obj)
+    fmode = st.get('folder_mode', 'ok')
+    st['folder_mode'] = 'ok'
+    if fmode == 'persist_then_session_err':
+        obj['id'] = f"folder-{{len(st['remote_folders']) + 1}}"
+        st['remote_folders'].append(copy.deepcopy(obj))
+        json.dump(st, open(state_path, 'w'))
+        sys.stderr.write('HTTP 502; failed to unwrap session key\\n')
+        sys.exit(1)
+    if fmode == 'persist_then_timeout':
+        obj['id'] = f"folder-{{len(st['remote_folders']) + 1}}"
+        st['remote_folders'].append(copy.deepcopy(obj))
+        json.dump(st, open(state_path, 'w'))
+        time.sleep(2.0)
+        sys.exit(0)
+    if fmode == 'malformed_empty':
+        json.dump(st, open(state_path, 'w'))
+        sys.exit(0)
+    if fmode == 'malformed_no_id':
+        json.dump(st, open(state_path, 'w'))
+        print(json.dumps({{'name': 'agent-created', 'id': '   '}}))
+        sys.exit(0)
+    obj['id'] = f"folder-{{len(st['remote_folders']) + 1}}"
+    st['remote_folders'].append(copy.deepcopy(obj))
+    st['local_folders'].append(copy.deepcopy(obj))
     json.dump(st, open(state_path, 'w'))
     print(json.dumps(obj))
 elif a[0] == 'create' and a[1] == 'item':
     obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
-    obj['id'] = f"item-{{len(st['items']) + 1}}"
-    st['items'].append(obj)
+    mode = st.get('item_mode', 'ok')
+    st['item_mode'] = 'ok'
+    if mode == 'ambiguous_502':
+        obj['id'] = f"committed-{{len(st['remote_items']) + 1}}"
+        st['remote_items'].append(copy.deepcopy(obj))
+        json.dump(st, open(state_path, 'w'))
+        sys.stderr.write('HTTP 502 Bad Gateway\\n')
+        sys.exit(1)
+    if mode == 'mixed_session_key_delayed':
+        # Upstream accepted commit with delayed visibility, CLI emits mixed session-key diagnostic.
+        obj['id'] = f"delayed-{{len(st['remote_items']) + 1}}"
+        st['pending_remote_items'].append(copy.deepcopy(obj))
+        st['reveal_pending_on_sync'] = False
+        json.dump(st, open(state_path, 'w'))
+        sys.stderr.write('HTTP 502 Bad Gateway; invalid session key state\\n')
+        sys.exit(1)
+    if mode == 'missing_folder_err':
+        json.dump(st, open(state_path, 'w'))
+        sys.stderr.write('Folder does not exist.\\n')
+        sys.exit(1)
+    if mode == 'timeout_delayed':
+        obj['id'] = f"timedout-{{len(st['remote_items']) + 1}}"
+        st['pending_remote_items'].append(copy.deepcopy(obj))
+        st['reveal_pending_on_sync'] = False
+        json.dump(st, open(state_path, 'w'))
+        time.sleep(2.0)
+        sys.exit(0)
+    if mode == 'malformed_empty':
+        json.dump(st, open(state_path, 'w'))
+        sys.exit(0)
+    if mode == 'malformed_missing_id':
+        json.dump(st, open(state_path, 'w'))
+        print(json.dumps({{'object': 'item', 'name': obj['name'], 'id': ''}}))
+        sys.exit(0)
+    obj['id'] = f"item-{{len(st['remote_items']) + 1}}"
+    st['remote_items'].append(copy.deepcopy(obj))
+    st['local_items'].append(copy.deepcopy(obj))
     json.dump(st, open(state_path, 'w'))
     print(json.dumps(obj))
 ''')
     script.chmod(0o700)
-    clock = FakeClock()
-    cfg = GarakConfig(
-        home_dir=short_home,
-        listeners=(ListenerAddress('127.0.0.1', 18110),),
-        allowed_peers=frozenset({'127.0.0.1'}),
+    cfg = replace(
+        harness.config,
         bw_binary=str(script),
         vault_ca_cert=None,
-        vault_account='fixture@example.invalid',
         fetch_sync_max_age_seconds=300.0,
         item_index_ttl_seconds=600.0,
         min_free_disk_bytes=0,
     )
-    adapter = BitwardenCLIAdapter(cfg, FakeMasterProvider(master='m'), clock=clock)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        assert not hasattr(adapter, '_agent_folder_id')
+        adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536)
+        assert adapter._index is not None and adapter._sync_ok is True
 
-    # IMPORTANT 7 (before index exists, via _list_live_names_locked): id-less live items block duplicates, trashed does not.
-    adapter._config = GarakConfig(
-        home_dir=short_home,
-        listeners=(ListenerAddress('127.0.0.1', 18110),),
-        allowed_peers=frozenset({'127.0.0.1'}),
+        # 1. Mixed session-key error text on `bw create item` NEVER enters recovery/replay (1 create submission!).
+        st = json.loads(state.read_text())
+        st['item_mode'] = 'mixed_session_key_delayed'
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        with pytest.raises(VaultLockedError, match='session_invalidated'):
+            adapter.create_item({'name': 'mixed-err-item', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        logged = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert sum(c == ['create', 'item'] for c in logged) == 1
+        assert adapter._session is None and adapter._sync_ok is False and adapter._index is None
+
+        # Delayed upstream commit becomes visible on sync: caller retry and restarted adapter both reject with 409!
+        st = json.loads(state.read_text())
+        st['reveal_pending_on_sync'] = True
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        with pytest.raises(FileExistsError):
+            adapter.create_item({'name': 'MIXED-ERR-ITEM', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        assert sum(json.loads(x)[:2] == ['create', 'item'] for x in calls.read_text().splitlines()) == 0
+
+        # 2. Missing-folder text on `bw create item` NEVER replays `bw create item`.
+        adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536)
+        st = json.loads(state.read_text())
+        st['item_mode'] = 'missing_folder_err'
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        with pytest.raises(VaultUnavailableError, match='create_operation_failed'):
+            adapter.create_item({'name': 'no-folder-replay', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        assert sum(json.loads(x)[:2] == ['create', 'item'] for x in calls.read_text().splitlines()) == 1
+        assert adapter._sync_ok is False and adapter._index is None
+
+        # 3. `bw_timeout` on `bw create item` clears `_sync_ok` + `_index`; restarted adapter reconciles via sync (0 new submissions).
+        adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536)
+        st = json.loads(state.read_text())
+        st['item_mode'] = 'timeout_delayed'
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        with pytest.raises(VaultUnavailableError, match='bw_timeout'):
+            adapter.create_item({'name': 'timed-out-item', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=5.0, deadline=harness.clock.monotonic() + 0.15)
+        assert sum(json.loads(x)[:2] == ['create', 'item'] for x in calls.read_text().splitlines()) == 1
+        assert adapter._sync_ok is False and adapter._index is None
+
+        st = json.loads(state.read_text())
+        st['reveal_pending_on_sync'] = True
+        state.write_text(json.dumps(st))
+        restarted_adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        calls.write_text('')
+        with pytest.raises(FileExistsError):
+            restarted_adapter.create_item({'name': 'timed-out-item', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        assert sum(json.loads(x)[:2] == ['create', 'item'] for x in calls.read_text().splitlines()) == 0
+        assert sum(it['name'] == 'timed-out-item' for it in json.loads(state.read_text())['remote_items']) == 1
+
+        # 4. Folder creation persistence followed by lost response (session-key error / timeout / malformed output):
+        #    NEVER replays `bw create folder`, NEVER spawns `bw create item`, clears `_sync_ok` + `_index`,
+        #    and next create_item syncs and reuses the single persisted folder without creating a second one!
+        st = json.loads(state.read_text())
+        st['remote_folders'] = []
+        st['folder_mode'] = 'malformed_empty'
+        state.write_text(json.dumps(st))
+        adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536)
+        assert adapter._sync_ok is True and adapter._index is not None
+        with pytest.raises(VaultUnavailableError, match='create_malformed_response'):
+            adapter.create_item({'name': 'bad-folder-json', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        assert adapter._sync_ok is False and adapter._index is None
+
+        st = json.loads(state.read_text())
+        st['folder_mode'] = 'malformed_no_id'
+        state.write_text(json.dumps(st))
+        with pytest.raises(VaultUnavailableError, match='create_malformed_response'):
+            adapter.create_item({'name': 'bad-folder-id', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        assert adapter._sync_ok is False and adapter._index is None
+
+        st = json.loads(state.read_text())
+        st['folder_mode'] = 'persist_then_session_err'
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        with pytest.raises(VaultLockedError, match='session_invalidated'):
+            adapter.create_item({'name': 'persisted-folder-item', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        logged_f = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert sum(c == ['create', 'folder'] for c in logged_f) == 1
+        assert sum(c == ['create', 'item'] for c in logged_f) == 0
+        assert adapter._sync_ok is False and adapter._index is None
+
+        # Next create_item syncs remote -> local, sees the single persisted folder, and creates 0 duplicate folders!
+        calls.write_text('')
+        created_id = adapter.create_item({'name': 'persisted-folder-item', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        assert created_id.startswith('item-')
+        logged_f2 = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert sum(c == ['create', 'folder'] for c in logged_f2) == 0
+        assert len(json.loads(state.read_text())['remote_folders']) == 1
+
+        # 5. I1: Exit 0 malformed output on `bw create item` returns HTTP 503 (never 201) and clears `_sync_ok` + `_index`.
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        for bad_mode in ('malformed_empty', 'malformed_missing_id'):
+            adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536)
+            assert adapter._sync_ok is True and adapter._index is not None
+            st = json.loads(state.read_text())
+            st['item_mode'] = bad_mode
+            state.write_text(json.dumps(st))
+            resp = harness.service.handle_create(
+                peer_ip='127.0.0.1',
+                auth_header='Bearer ' + writer,
+                content_type='application/json',
+                raw_body=json.dumps({'name': f'item-{bad_mode}', 'type': 'login', 'password': 'pw'}).encode(),
+            )
+            assert resp.status == 503 and resp.body['error']['code'] == 'unavailable'
+            assert adapter._sync_ok is False and adapter._index is None
+            last_rec = [r for r in harness.read_all_audit_records() if r['operation'] == 'secret_create'][-1]
+            assert last_rec['http_status'] == 503
+            assert last_rec['reason'] == 'create_malformed_response'
+            assert last_rec['outcome'] == 'error'
+
+        # 6. I1: Final audit failure AFTER a committed write returns generic HTTP 503, preserves
+        #    pending write_started row, emits write alert with outcome='created', and records
+        #    503:audit_unavailable_after_commit metric.
+        alert_events = []
+        orig_record_write = harness.alerts.record_write
+        def capture_write(**kw):
+            alert_events.append(kw)
+            return orig_record_write(**kw)
+        monkeypatch.setattr(harness.alerts, 'record_write', capture_write)
+
+        orig_audit_write = harness.service.audit.write
+        write_calls = {'n': 0}
+        def fail_second_audit(record):
+            write_calls['n'] += 1
+            if write_calls['n'] == 1:
+                return orig_audit_write(record)  # pending / write_started succeeds
+            raise AuditUnavailableError('disk_full_after_commit')
+        monkeypatch.setattr(harness.service.audit, 'write', fail_second_audit)
+
+        resp_af = harness.service.handle_create(
+            peer_ip='127.0.0.1',
+            auth_header='Bearer ' + writer,
+            content_type='application/json',
+            raw_body=json.dumps({'name': 'committed-then-audit-fails', 'type': 'login', 'password': 'pw'}).encode(),
+        )
+        assert resp_af.status == 503 and resp_af.body['error']['code'] == 'unavailable'
+        assert sum(it['name'] == 'committed-then-audit-fails' for it in json.loads(state.read_text())['remote_items']) == 1
+        assert alert_events[-1]['outcome'] == 'created'
+        monkeypatch.undo()
+        metrics = harness.service.admin_status(peer_uid=os.geteuid())['metrics']['counts_by_status_reason']
+        assert metrics.get('503:audit_unavailable_after_commit', 0) >= 1
+        pending_rows = [
+            r for r in harness.read_all_audit_records()
+            if r.get('item_name') == 'committed-then-audit-fails'
+        ]
+        assert len(pending_rows) == 1 and pending_rows[0]['reason'] == 'write_started'
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_blocker1_and_important2_separate_local_remote_collide_deletion_and_folder_changes(
+    harness,
+):
+    """Round 2 B1 + I2 + I4:
+    - Separate local vs remote state in fake bw (list reads local; only sync copies remote -> local).
+    - External insertion of `collide` in remote within the 300s warm reuse window:
+      `POST /v1/secrets/create` for `collide` MUST return 409 conflict with ZERO `bw create item` submissions!
+    - External deletion in remote while item is still present in local + warm `_index`:
+      `POST /v1/secrets/create` syncs fresh state and succeeds (201) instead of rejecting from stale local cache.
+    - Folder rename and folder ambiguity in remote BEFORE cache TTL expiry (t + 10s < 300s):
+      renamed folder F is never written to (writes go to new `agent-created` folder G or recreated H),
+      and >1 `agent-created` folders fail closed with `ambiguous_folder` and 0 create submissions.
+    - ID-less live rows in remote block duplicate creates on fresh sync.
+    """
+    from dataclasses import replace
+    from garak.errors import VaultUnavailableError
+    from garak.vault import BitwardenCLIAdapter, FieldSelector
+
+    root = harness.home_dir.parent
+    script = root / 'bw-b1-r2'
+    state = root / 'b1-r2-state.json'
+    calls = root / 'b1-r2-calls.jsonl'
+    initial_items = [
+        {'id': 'seed-1', 'type': 1, 'name': 'seed', 'login': {'password': 'pw-1'}},
+        {'id': 'del-1', 'type': 1, 'name': 'deleted-upstream', 'login': {'password': 'old-pw'}},
+        {'type': 1, 'name': 'Missing-ID-Item', 'login': {'password': 'pw-noid'}},
+        {'id': '', 'type': 2, 'name': 'Empty-ID-Note', 'notes': 'K=V'},
+        {'id': '', 'type': 1, 'name': 'Trashed-Empty-ID', 'deletedDate': '2026-01-01'},
+    ]
+    initial_folders = [{'id': 'folder-F', 'name': 'agent-created'}]
+    state.write_text(json.dumps({
+        'remote_items': initial_items,
+        'remote_folders': initial_folders,
+        'local_items': [],
+        'local_folders': [],
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, copy, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-b1-r2')
+elif a[0] == 'sync':
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    st['local_folders'] = copy.deepcopy(st['remote_folders'])
+    json.dump(st, open(state_path, 'w'))
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st['local_' + a[1]]))
+elif a[0] == 'get':
+    print(json.dumps([x for x in st['local_items'] if x.get('id') == a[2]][0]))
+elif a[0] == 'create' and a[1] == 'folder':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = f"folder-created-{{len(st['remote_folders']) + 1}}"
+    st['remote_folders'].append(copy.deepcopy(obj))
+    st['local_folders'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = f"item-{{len(st['remote_items']) + 1}}"
+    st['remote_items'].append(copy.deepcopy(obj))
+    st['local_items'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+''')
+    script.chmod(0o700)
+    cfg = replace(
+        harness.config,
         bw_binary=str(script),
         vault_ca_cert=None,
-        vault_account='fixture@example.invalid',
+        fetch_sync_max_age_seconds=300.0,
+        item_index_ttl_seconds=600.0,
         min_free_disk_bytes=0,
     )
-    with pytest.raises(FileExistsError):
-        adapter.create_item({'name': '  missing-id-item ', 'type': 1, 'login': {'password': 'x'}}, timeout_seconds=30.0)
-    with pytest.raises(FileExistsError):
-        adapter.create_item({'name': 'EMPTY-ID-NOTE', 'type': 2, 'secureNote': {'type': 0}, 'notes': 'x'}, timeout_seconds=30.0)
-    adapter.create_item({'name': 'Trashed-Empty-ID', 'type': 1, 'login': {'password': 'ok'}}, timeout_seconds=30.0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
-    # Switch back to warm index config and populate _index via fetch_field.
-    adapter._config = cfg
-    assert adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536) == 'pw-1'
-    assert adapter._index is not None
+        # Populate local profile AND warm _index via fetch_field + initial create.
+        assert adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536) == 'pw-1'
+        assert adapter._index is not None and 'deleted-upstream' in adapter._index
 
-    # IMPORTANT 7 (via warm _index): id-less live items are retained in _index for duplicate conflict detection!
-    with pytest.raises(FileExistsError):
-        adapter.create_item({'name': 'missing-id-item', 'type': 1, 'login': {'password': 'x'}}, timeout_seconds=30.0)
-    with pytest.raises(FileExistsError):
-        adapter.create_item({'name': 'empty-id-note', 'type': 2, 'secureNote': {'type': 0}, 'notes': 'x'}, timeout_seconds=30.0)
+        # ID-less live items block duplicates; trashed ID-less item does not.
+        with pytest.raises(FileExistsError):
+            adapter.create_item({'name': '  missing-id-item ', 'type': 1, 'login': {'password': 'x'}}, timeout_seconds=30.0)
+        with pytest.raises(FileExistsError):
+            adapter.create_item({'name': 'EMPTY-ID-NOTE', 'type': 2, 'secureNote': {'type': 0}, 'notes': 'x'}, timeout_seconds=30.0)
+        adapter.create_item({'name': 'Trashed-Empty-ID', 'type': 1, 'login': {'password': 'ok'}}, timeout_seconds=30.0)
 
-    # BLOCKER 2: External actor adds 'collide' during sync window (not in warm _index);
-    # Garak creates 'collide' and drops _index = None so the next fetch fails closed with AmbiguousMatchError!
-    st = json.loads(state.read_text())
-    st['items'].append({'id': 'ext-collide', 'type': 1, 'name': 'collide', 'login': {'password': 'ext-pw'}})
-    state.write_text(json.dumps(st))
-    adapter.create_item({'name': 'collide', 'type': 1, 'login': {'password': 'our-pw'}}, timeout_seconds=30.0)
-    assert adapter._index is None
-    with pytest.raises(AmbiguousMatchError):
-        adapter.fetch_field('collide', FieldSelector('password'), arrival_monotonic=clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536)
+        # Re-warm _index so 'collide' is NOT in local_items or _index, and 'deleted-upstream' IS in local_items and _index.
+        assert adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536) == 'pw-1'
+        assert adapter._index is not None
+        assert 'collide' not in adapter._index
+        assert 'deleted-upstream' in adapter._index
 
-    # BLOCKER 2 + IMPORTANT 4: _sync_locked clears both _index and _agent_folder_id;
-    # if 'agent-created' was renamed upstream before sync, post-sync create does NOT write to the renamed folder!
-    assert adapter._agent_folder_id == 'folder-1'
-    assert adapter._index is not None
-    st = json.loads(state.read_text())
-    st['folders'][0]['name'] = 'renamed-away'
-    st['items'].append({'id': 'synced-dup', 'type': 1, 'name': 'synced-item', 'login': {'password': 'p'}})
-    st['items'].append({'id': 'seed-2', 'type': 1, 'name': 'seed', 'login': {'password': 'pw-2'}})
-    state.write_text(json.dumps(st))
-    clock.advance(301.0)  # expire fetch_sync_max_age_seconds to trigger _sync_locked
-    with pytest.raises(FileExistsError):
-        adapter.create_item({'name': 'SYNCED-ITEM', 'type': 1, 'login': {'password': 'p2'}}, timeout_seconds=30.0)
-    assert adapter._agent_folder_id is None
-    with pytest.raises(AmbiguousMatchError):
-        adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536)
-    adapter.create_item({'name': 'fresh-folder-item', 'type': 1, 'login': {'password': 'p3'}}, timeout_seconds=30.0)
-    saved = json.loads(state.read_text())
-    created_entry = next(x for x in saved['items'] if x.get('name') == 'fresh-folder-item')
-    new_folder = next(f for f in saved['folders'] if f['name'] == 'agent-created')
-    assert created_entry['folderId'] == new_folder['id'] != 'folder-1'
+        # 1. B1 `collide`: External writer adds `collide` to REMOTE ONLY (local profile still lacks it!),
+        #    well inside the 300s reuse window (advance only 10s).
+        harness.clock.advance(10.0)
+        st = json.loads(state.read_text())
+        st['remote_items'].append({'id': 'ext-collide', 'type': 1, 'name': 'collide', 'login': {'password': 'ext-pw'}})
+        assert not any(x.get('name') == 'collide' for x in st['local_items'])
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+
+        status_c, _, body_c = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'collide', 'type': 'login', 'password': 'our-pw'}).encode(),
+            headers=headers,
+        )
+        assert status_c == 409 and body_c['error']['code'] == 'conflict'
+        collide_calls = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert sum(c == ['create', 'item'] for c in collide_calls) == 0
+        assert sum(x.get('name') == 'collide' for x in json.loads(state.read_text())['remote_items']) == 1
+
+        # 2. B1 external deletion with separate local vs remote state:
+        #    Re-warm _index so `deleted-upstream` is in both `local_items` and `_index`, then remove it from `remote_items` ONLY!
+        assert adapter.fetch_field('deleted-upstream', FieldSelector('password'), arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536) == 'old-pw'
+        assert adapter._index is not None and 'deleted-upstream' in adapter._index
+        harness.clock.advance(10.0)
+        st = json.loads(state.read_text())
+        st['remote_items'] = [x for x in st['remote_items'] if x.get('id') != 'del-1']
+        assert any(x.get('name') == 'deleted-upstream' for x in st['local_items'])
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+
+        status_d, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'deleted-upstream', 'type': 'login', 'password': 'recreated-pw'}).encode(),
+            headers=headers,
+        )
+        assert status_d == 201
+        assert adapter.fetch_field('deleted-upstream', FieldSelector('password'), arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536) == 'recreated-pw'
+
+        # 3. I2 folder rename to G before TTL expiry (advance only 10s < 300s!):
+        #    Rename F -> 'archived' and add G -> 'agent-created' in REMOTE ONLY while local still has F='agent-created'.
+        harness.clock.advance(10.0)
+        st = json.loads(state.read_text())
+        st['remote_folders'] = [
+            {'id': 'folder-F', 'name': 'archived'},
+            {'id': 'folder-G', 'name': 'agent-created'},
+        ]
+        assert st['local_folders'] == [{'id': 'folder-F', 'name': 'agent-created'}]
+        state.write_text(json.dumps(st))
+
+        adapter.create_item({'name': 'goes-to-G', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        saved = json.loads(state.read_text())
+        item_g = next(x for x in saved['remote_items'] if x.get('name') == 'goes-to-G')
+        assert item_g['folderId'] == 'folder-G'
+
+        # 4. I2 folder rename away with NO replacement folder before TTL expiry (advance 5s < 300s):
+        harness.clock.advance(5.0)
+        st = json.loads(state.read_text())
+        st['remote_folders'] = [{'id': 'folder-F', 'name': 'archived'}, {'id': 'folder-G', 'name': 'also-archived'}]
+        state.write_text(json.dumps(st))
+        adapter.create_item({'name': 'creates-fresh-H', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        saved = json.loads(state.read_text())
+        item_h = next(x for x in saved['remote_items'] if x.get('name') == 'creates-fresh-H')
+        folder_h = next(f for f in saved['remote_folders'] if f['name'] == 'agent-created')
+        assert item_h['folderId'] == folder_h['id'] not in ('folder-F', 'folder-G')
+
+        # 5. I2 folder ambiguity before TTL expiry (advance 5s < 300s):
+        harness.clock.advance(5.0)
+        st = json.loads(state.read_text())
+        st['remote_folders'].append({'id': 'folder-dup', 'name': 'agent-created'})
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        with pytest.raises(VaultUnavailableError, match='ambiguous_folder'):
+            adapter.create_item({'name': 'blocked-by-ambig-folder', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        ambig_calls = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert not any(c[0] == 'create' for c in ambig_calls)
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
 
 
 def test_blocker3_and_important2_profile_repair_precedence_and_never_replays_create(short_home):
@@ -1011,6 +1246,7 @@ def test_blocker3_and_important2_profile_repair_precedence_and_never_replays_cre
         'items': [{'id': 'seed-1', 'type': 1, 'name': 'seed', 'login': {'password': 'pw'}}],
         'folders': [{'id': 'folder-1', 'name': 'agent-created'}],
         'corrupt_on_create': False,
+        'corrupt_on_create_folder': False,
         'corrupt_and_timeout_on_sync': False,
     }))
     script.write_text(f'''#!/usr/bin/env python3
@@ -1040,6 +1276,19 @@ elif a[0] == 'list':
     print(json.dumps(st[a[1]]))
 elif a[0] == 'get':
     print(json.dumps([x for x in st['items'] if x['id'] == a[2]][0]))
+elif a[0] == 'create' and a[1] == 'folder':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = f"folder-{{len(st['folders']) + 1}}"
+    st['folders'].append(obj)
+    if st.get('corrupt_on_create_folder'):
+        st['corrupt_on_create_folder'] = False
+        json.dump(st, open(state_path, 'w'))
+        data_path.write_bytes(b'{{"corrupt_folder":')
+        os.chmod(data_path, 0o600)
+        print(json.dumps(obj))
+        sys.exit(0)
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
 elif a[0] == 'create' and a[1] == 'item':
     obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
     obj['id'] = f"item-{{len(st['items']) + 1}}"
@@ -1074,10 +1323,10 @@ elif a[0] == 'create' and a[1] == 'item':
     adapter.recover_profile_on_startup()
     assert (profile_dir / 'data.json.lkg').exists()
 
-    # Warm session, folder cache, and index.
+    # Warm session and index.
     adapter.create_item({'name': 'warm', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
     assert adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536) == 'pw'
-    assert adapter._session == 'sess-b3' and adapter._sync_ok is True and adapter._agent_folder_id == 'folder-1'
+    assert adapter._session == 'sess-b3' and adapter._sync_ok is True
 
     # 1. BLOCKER 3: Post-command after_bw repair on bw create item raises VaultLockedError,
     # NEVER replays bw create item, and NEVER claims 201 ownership!
@@ -1087,23 +1336,41 @@ elif a[0] == 'create' and a[1] == 'item':
     calls.write_text('')
     with pytest.raises(VaultLockedError):
         adapter.create_item({'name': 'no-replay', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
-    logged = [json.loads(x) for x in calls.read_text().splitlines()]
-    assert logged == [['create', 'item', '--nointeraction']]
+    logged = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+    assert sum(c == ['create', 'item'] for c in logged) == 1
     assert adapter._session is None
     assert adapter._sync_ok is False
     assert adapter._index is None
-    assert adapter._agent_folder_id is None
     assert sum(it['name'] == 'no-replay' for it in json.loads(state.read_text())['items']) == 1
     assert json.loads((profile_dir / 'data.json').read_bytes()) == good_doc  # LKG restored!
+
+    # 1b. Round 2 I2: Post-command after_bw repair on `bw create folder` ALSO never replays
+    # `bw create folder`, never spawns `bw create item`, and clears session + _sync_ok + _index!
+    assert adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536) == 'pw'
+    st = json.loads(state.read_text())
+    st['folders'] = []
+    st['corrupt_on_create_folder'] = True
+    state.write_text(json.dumps(st))
+    calls.write_text('')
+    with pytest.raises(VaultLockedError):
+        adapter.create_item({'name': 'no-folder-replay-repair', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+    logged_folder = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+    assert sum(c == ['create', 'folder'] for c in logged_folder) == 1
+    assert sum(c == ['create', 'item'] for c in logged_folder) == 0
+    assert adapter._session is None
+    assert adapter._sync_ok is False
+    assert adapter._index is None
+    assert len(json.loads(state.read_text())['folders']) == 1
+    assert json.loads((profile_dir / 'data.json').read_bytes()) == good_doc
 
     # Re-warm adapter for IMPORTANT 2 check.
     assert adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536) == 'pw'
     adapter.create_item({'name': 'warm-2', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
     assert adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536) == 'pw'
-    assert adapter._session == 'sess-b3' and adapter._sync_ok is True and adapter._index is not None and adapter._agent_folder_id == 'folder-1'
+    assert adapter._session == 'sess-b3' and adapter._sync_ok is True and adapter._index is not None
 
     # 2. IMPORTANT 2: TimeoutExpired + corrupt data.json in _run_bw gives profile damage precedence
-    # over bw_timeout, dropping session, _sync_ok = False, _index = None, and _agent_folder_id = None.
+    # over bw_timeout, dropping session, _sync_ok = False, and _index = None.
     st = json.loads(state.read_text())
     st['corrupt_and_timeout_on_sync'] = True
     state.write_text(json.dumps(st))
@@ -1112,7 +1379,6 @@ elif a[0] == 'create' and a[1] == 'item':
     assert adapter._session is None
     assert adapter._sync_ok is False
     assert adapter._index is None
-    assert adapter._agent_folder_id is None
 
 
 def test_important5_6_8_pre_spawn_liveness_utf8_surrogates_and_authorize_state_error(harness, monkeypatch):
@@ -1219,10 +1485,9 @@ elif a[0] in ('create', 'edit'):
         service.config = cfg
         service.vault = adapter
 
-        # Warm session + index + folder cache so create's very first _spawn_bw would be `bw create item`.
+        # Warm session so create's second before_bw("create") is inside _run_bw(["create", "item", ...]).
         from garak.vault import FieldSelector
         assert adapter.fetch_field('rename-me', FieldSelector('password'), arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536) == 'pw'
-        adapter._agent_folder_id = 'folder-1'
 
         real_spawn = adapter._spawn_bw
         def tracking_spawn(args, **kw):
@@ -1255,7 +1520,6 @@ elif a[0] in ('create', 'edit'):
         assert harness.read_all_audit_records()[-1]['http_status'] == 499
 
         # 5b. deadline expires inside _run_bw's before_bw("create") right before _spawn_bw:
-        adapter._agent_folder_id = 'folder-1'
         expire_guard_calls = {'n': 0}
         def expire_on_create_guard(cmd):
             real_before_bw(cmd)

@@ -464,24 +464,62 @@ def test_background_sync_timeout_preserves_sync_ok_within_grace_and_contended_st
     clock.advance(160.0)
     adapter._sync_locked = timed_out_sync
 
-    # Contended check_health() at t=200s reports (True, "ready_stale_sync") instead of busy,
-    # and caches that result within health_cache_ttl_seconds (5s).
+    # Contended check_health() at t=200s during an ACTIVE sync reports (True, "ready_stale_sync")
+    # instead of busy, whereas an ordinary non-sync lock holder reports (False, "busy").
+    held_nonsync = threading.Event()
+    release_nonsync = threading.Event()
+
+    def hold_nonsync_lock() -> None:
+        with adapter._op_lock:
+            held_nonsync.set()
+            release_nonsync.wait(timeout=5.0)
+
+    t_nonsync = threading.Thread(target=hold_nonsync_lock)
+    t_nonsync.start()
+    try:
+        assert held_nonsync.wait(timeout=2.0)
+        assert adapter.check_health() == (False, "busy")
+    finally:
+        release_nonsync.set()
+        t_nonsync.join(timeout=2.0)
+    adapter._invalidate_health_cache()
+
     held2 = threading.Event()
     release2 = threading.Event()
+    real_run_bw = adapter._run_bw
 
-    def hold_lock2() -> None:
-        with adapter._op_lock:
+    def blocking_sync_bw(args, **kw):
+        if args and args[0] == "sync":
             held2.set()
             release2.wait(timeout=5.0)
+            return 0, b"Syncing complete.\n", b""
+        return real_run_bw(args, **kw)
 
-    t2 = threading.Thread(target=hold_lock2)
+    adapter._sync_locked = orig_sync
+    adapter._run_bw = blocking_sync_bw
+
+    def run_active_sync() -> None:
+        with adapter._op_lock:
+            orig_sync(clock.monotonic() + 60.0)
+
+    t2 = threading.Thread(target=run_active_sync)
     t2.start()
     try:
         assert held2.wait(timeout=2.0)
+        assert adapter._sync_in_progress is True
+        assert adapter.check_health() == (True, "ready_stale_sync")
+        clock.advance(2.0)  # within 5s health_cache_ttl_seconds while active sync still runs!
         assert adapter.check_health() == (True, "ready_stale_sync")
     finally:
         release2.set()
         t2.join(timeout=2.0)
+        adapter._run_bw = real_run_bw
+
+    # Once active sync finished (at t=202s) without warmer, advance past sync_health_max_age (120s) again
+    # to test probe-timeout grace and grace expiry.
+    clock.advance(160.0)
+    adapter._last_sync_completed_at = clock.monotonic() - 200.0
+    adapter._invalidate_health_cache()
 
     probe_calls = {"n": 0}
     def counting_timeout(_deadline: float) -> None:
@@ -489,13 +527,15 @@ def test_background_sync_timeout_preserves_sync_ok_within_grace_and_contended_st
         raise VaultUnavailableError("bw_timeout")
 
     adapter._sync_locked = counting_timeout
-    clock.advance(2.0)  # within 5s health_cache_ttl_seconds -> served from cache!
     assert adapter.check_health() == (True, "ready_stale_sync")
-    assert probe_calls["n"] == 0
+    assert probe_calls["n"] == 1
+    clock.advance(2.0)  # within 5s health_cache_ttl_seconds -> served from probe_timeout cache!
+    assert adapter.check_health() == (True, "ready_stale_sync")
+    assert probe_calls["n"] == 1
 
     clock.advance(10.0)  # cache expired, still within 300s grace -> probes and returns ready_stale_sync
     assert adapter.check_health() == (True, "ready_stale_sync")
-    assert probe_calls["n"] == 1
+    assert probe_calls["n"] == 2
 
     # Past 300s grace -> fails closed with (False, "vault_unavailable")!
     clock.advance(120.0)
@@ -646,3 +686,181 @@ def test_important3_honest_sync_health_max_age_no_warmer_zero_grace_and_terminal
     assert adapter_term._sync_ok is False
     assert adapter_term._session is None
     assert adapter_term._last_health_state == "locked"
+
+
+def test_round2_i3_nonsync_lock_stopped_warmer_and_singleflight_probe_generation(
+    short_home: Path,
+):
+    """Round 2 I3:
+    1. Non-sync `_op_lock` holder (`list`, `_sync_in_progress == False`) without a running warmer
+       at sync age 90s (sync_health_max_age=60, grace=300) returns `(False, "busy")`, NEVER `ready_stale_sync`.
+    2. Stopped warmer invalidates cached `ready_stale_sync` immediately on cache revalidation (even within 5s TTL).
+    3. Singleflight waiter bound to `_health_probe_gen`: when positive cache is expired and leader probe
+       is delayed past waiter's timeout (including delay inside profile guard), waiter returns
+       `(False, "vault_unavailable")` (HTTP 503), NEVER the expired cached `(True, "ready")`.
+    """
+    import threading
+    from garak.alerts import AlertManager
+    from garak.audit import AuditWriter
+    from garak.clock import FakeClock
+    from garak.keystore import KeyStore
+    from garak.service import GarakService
+
+    clock = FakeClock(monotonic_start=9000.0)
+    binary, items, _calls_path = _fake_bw(short_home.parent)
+    value = gen_disposable("value")
+    _set(items, [{"id": "fixture-a", "type": 1, "name": "fixture/item", "login": {"password": value}}])
+
+    # 1. Non-sync lock holder (ordinary list holding _op_lock, age 90s, health_age 60s, grace 300s, no warmer):
+    cfg = GarakConfig(
+        home_dir=short_home / "i3_main",
+        listeners=(ListenerAddress("127.0.0.1", 18110),),
+        allowed_peers=frozenset({"127.0.0.1"}),
+        bw_binary=str(binary),
+        vault_ca_cert=None,
+        vault_account="fixture@example.invalid",
+        sync_health_max_age_seconds=60.0,
+        fetch_sync_max_age_seconds=300.0,
+        background_sync_interval_seconds=120.0,
+        health_slow_sync_grace_seconds=300.0,
+        health_check_timeout_seconds=0.15,
+        health_cache_ttl_seconds=5.0,
+        min_free_disk_bytes=0,
+    )
+    adapter = BitwardenCLIAdapter(
+        cfg, FakeMasterProvider(master=gen_disposable("master")), clock=clock
+    )
+    assert adapter.fetch_field(
+        "fixture/item",
+        FieldSelector("password"),
+        arrival_monotonic=clock.monotonic(),
+        timeout_seconds=60.0,
+        max_value_bytes=65536,
+    ) == value
+
+    clock.advance(90.0)  # age 90s: past 60s health max age, inside 300s grace, warmer NOT running!
+    list_started = threading.Event()
+    list_release = threading.Event()
+    real_run_bw = adapter._run_bw
+
+    def slow_list_bw(args, **kw):
+        if args[:2] == ["list", "items"]:
+            list_started.set()
+            list_release.wait(timeout=5.0)
+        return real_run_bw(args, **kw)
+
+    adapter._run_bw = slow_list_bw
+    list_thread = threading.Thread(
+        target=lambda: adapter.list_items(
+            arrival_monotonic=clock.monotonic(), timeout_seconds=30.0
+        )
+    )
+    list_thread.start()
+    try:
+        assert list_started.wait(timeout=2.0)
+        assert adapter._sync_in_progress is False
+        assert adapter.check_health() == (False, "busy")
+    finally:
+        list_release.set()
+        list_thread.join(timeout=2.0)
+        adapter._run_bw = real_run_bw
+
+    # 2. Start warmer -> check_health() caches `(True, "ready_stale_sync")` on basis="warmer";
+    #    stop warmer 1s later (within 5s health_cache_ttl_seconds!) -> cache hit MUST revalidate and miss!
+    adapter.start_background_sync()
+    try:
+        assert adapter.check_health() == (True, "ready_stale_sync")
+        assert adapter._health_cached_result == (True, "ready_stale_sync")
+        clock.advance(1.0)  # only 1s < 5s cache TTL
+        adapter._bg_stop.set()  # warmer stopped!
+        orig_sync = adapter._sync_locked
+
+        def dead_sync(_deadline: float) -> None:
+            adapter._sync_ok = False
+            raise VaultUnavailableError("sync_failed")
+
+        adapter._sync_locked = dead_sync
+        assert adapter.check_health() == (False, "vault_unavailable")
+        adapter._sync_locked = orig_sync
+    finally:
+        adapter.lock_on_shutdown()
+
+    # 3. Singleflight waiter + `_health_probe_gen` + expired positive cache with delayed leader:
+    cfg_sf = GarakConfig(
+        home_dir=short_home / "i3_sf",
+        listeners=(ListenerAddress("127.0.0.1", 18110),),
+        allowed_peers=frozenset({"127.0.0.1"}),
+        bw_binary=str(binary),
+        vault_ca_cert=None,
+        vault_account="fixture@example.invalid",
+        sync_health_max_age_seconds=60.0,
+        health_slow_sync_grace_seconds=0.0,
+        health_check_timeout_seconds=0.12,
+        health_cache_ttl_seconds=5.0,
+        min_free_disk_bytes=0,
+    )
+    adapter_sf = BitwardenCLIAdapter(
+        cfg_sf, FakeMasterProvider(master=gen_disposable("master")), clock=clock
+    )
+    store = KeyStore(cfg_sf.db_path, cfg_sf.verifier_key_path, root=cfg_sf.home_dir)
+    audit = AuditWriter(
+        cfg_sf.audit_dir, cfg_sf.state_dir, root=cfg_sf.home_dir, max_bytes=cfg_sf.audit_max_bytes, clock=clock
+    )
+    alerts = AlertManager(cfg_sf.alerts_dir, root=cfg_sf.home_dir, clock=clock)
+    service = GarakService(
+        cfg_sf, vault=adapter_sf, keystore=store, audit=audit, alerts=alerts, clock=clock
+    )
+    try:
+        assert adapter_sf.fetch_field(
+            "fixture/item",
+            FieldSelector("password"),
+            arrival_monotonic=clock.monotonic(),
+            timeout_seconds=60.0,
+            max_value_bytes=65536,
+        ) == value
+        # Populate positive cached `(True, "ready")`.
+        assert adapter_sf.check_health() == (True, "ready")
+        assert adapter_sf._health_cached_result == (True, "ready")
+
+        # Expire BOTH the 5s health cache AND the 60s sync_health_max_age_seconds.
+        clock.advance(70.0)
+        gen_before = adapter_sf._health_probe_gen
+
+        leader_entered = threading.Event()
+        leader_release = threading.Event()
+        real_before_bw = adapter_sf._profile.before_bw
+
+        def delayed_before_bw(command: str) -> None:
+            real_before_bw(command)
+            if command == "sync":
+                leader_entered.set()
+                # Delay inside profile guard longer than health_check_timeout_seconds (0.12s),
+                # and advance FakeClock past leader's probe_deadline too!
+                leader_release.wait(timeout=0.45)
+                clock.advance(1.0)
+
+        adapter_sf._profile.before_bw = delayed_before_bw
+        leader_out: list[tuple[bool, str]] = []
+        leader_thread = threading.Thread(target=lambda: leader_out.append(adapter_sf.check_health()))
+        leader_thread.start()
+        try:
+            assert leader_entered.wait(timeout=2.0)
+            assert adapter_sf._health_probe_gen == gen_before + 1
+            # Waiter joins in-flight leader, times out after ~0.12s while leader is still blocked,
+            # and returns 503 unavailable — NEVER the expired cached `(True, "ready")`!
+            t0 = time.monotonic()
+            resp = service.handle_health("127.0.0.1")
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.38
+            assert resp.status == 503
+            assert resp.body["state"] == "vault_unavailable"
+        finally:
+            leader_release.set()
+            leader_thread.join(timeout=2.0)
+            adapter_sf._profile.before_bw = real_before_bw
+
+        # And because leader's budget started before lock acquisition / profile protection,
+        # the delay inside before_bw exhausted probe_deadline and failed closed before spawning sync!
+        assert leader_out == [(False, "vault_unavailable")]
+    finally:
+        service.shutdown()
