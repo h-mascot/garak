@@ -465,6 +465,10 @@ class GarakConfig:
     def bw_lock_path(self) -> Path:
         return self.state_dir / "bw-profile.lock"
 
+    @property
+    def pending_mutations_path(self) -> Path:
+        return self.state_dir / "pending_mutations.json"
+
     def validate(self, *, strict: bool = False) -> None:
         """Validate the fully materialized runtime configuration."""
 

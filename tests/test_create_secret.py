@@ -92,6 +92,8 @@ def test_bitwarden_create_uses_folder_and_stdin():
         adapter._last_sync_started_at = adapter._clock.monotonic()
         adapter._last_sync_completed_at = adapter._clock.monotonic()
     adapter._sync_locked = fake_sync
+    folder_uuid = '11111111-1111-4111-8111-0000000000f1'
+    item_seq = {'n': 0}
     def run(args, *, timeout, session, input_bytes=None):
         calls.append((tuple(args), input_bytes))
         if args[:2] == ['list', 'items']:
@@ -100,16 +102,29 @@ def test_bitwarden_create_uses_folder_and_stdin():
             return 0, json.dumps(folders).encode('utf-8'), b''
         if args[:2] == ['create', 'folder']:
             assert json.loads(base64.b64decode(input_bytes)) == {'name': 'agent-created'}
-            folders.append({'id': 'folder-id', 'name': 'agent-created'})
-            return 0, b'{"id":"folder-id"}', b''
+            folders.append({'id': folder_uuid, 'name': 'agent-created'})
+            return 0, json.dumps({'object': 'folder', 'id': folder_uuid, 'name': 'agent-created'}).encode('utf-8'), b''
         if args[:2] == ['create', 'item']:
             payload = json.loads(base64.b64decode(input_bytes))
-            assert payload['folderId'] == 'folder-id'
-            return 0, b'{"id":"item-1"}', b''
+            assert payload['folderId'] == folder_uuid
+            item_seq['n'] += 1
+            created_uuid = f"11111111-1111-4111-8111-{item_seq['n']:012x}"
+            return (
+                0,
+                json.dumps(
+                    {
+                        'object': 'item',
+                        'id': created_uuid,
+                        'name': payload['name'],
+                        'type': payload['type'],
+                    }
+                ).encode('utf-8'),
+                b'',
+            )
         raise AssertionError(args)
     adapter._run_bw = run
     created_id = adapter.create_item({'name': 'x', 'type': 1, 'login': {'password': 'secret'}}, timeout_seconds=20)
-    assert created_id == 'item-1'
+    assert created_id == '11111111-1111-4111-8111-000000000001'
     assert [c[0][:2] for c in calls] == [
         ('sync', '--nointeraction'),
         ('list', 'items'),
@@ -157,7 +172,7 @@ elif a[0] == 'list': print(json.dumps(state[a[1]]))
 elif a[0] == 'encode': print(base64.b64encode(sys.stdin.buffer.read()).decode())
 elif a[0] == 'create':
     obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
-    obj['id'] = 'id-' + str(len(state[a[1] + 's']))
+    obj['id'] = "11111111-1111-4111-8111-%012x" % (len(state[a[1] + 's']) + 1)
     state[a[1] + 's'].append(obj)
     with open(state_path, 'w') as f: json.dump(state, f)
     print(json.dumps(obj))
@@ -371,7 +386,7 @@ elif a[0] == 'get':
 elif a[0] == 'create':
     obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
     if a[1] == 'folder':
-        obj['id'] = f"folder-recreated-{{len(state['remote_folders']) + 1}}"
+        obj['id'] = "22222222-2222-4222-8222-%012x" % (len(state['remote_folders']) + 0xf01)
         state['remote_folders'].append(copy.deepcopy(obj))
         state['local_folders'].append(copy.deepcopy(obj))
     else:
@@ -379,7 +394,7 @@ elif a[0] == 'create':
         if obj.get('folderId') not in valid_folders:
             sys.stderr.write('Folder does not exist.\\n')
             sys.exit(1)
-        obj['id'] = f"item-{{len(state['remote_items']) + 1}}"
+        obj['id'] = "22222222-2222-4222-8222-%012x" % (len(state['remote_items']) + 1)
         state['remote_items'].append(copy.deepcopy(obj))
         state['local_items'].append(copy.deepcopy(obj))
     with open(state_path, 'w') as f:
@@ -444,7 +459,7 @@ else:
             r for r in harness.read_all_audit_records()
             if r['operation'] == 'secret_create' and r.get('outcome') == 'created'
         ]
-        assert create_records[-1].get('item_id') == 'item-2'
+        assert 'item_id' not in create_records[-1]
 
         # Immediate fetch reuses the fresh sync from create_item (list + get, 0 syncs).
         calls.write_text('')
@@ -544,7 +559,7 @@ elif a[0] == 'get':
     print(json.dumps([x for x in state['items'] if x['id'] == a[2]][0]))
 elif a[0] == 'create' and a[1] == 'item':
     obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
-    obj['id'] = f"item-{{len(state['items']) + 1}}"
+    obj['id'] = "33333333-3333-4333-8333-%012x" % (len(state['items']) + 1)
     state['items'].append(obj)
     json.dump(state, open(state_path, 'w'))
     print(json.dumps(obj))
@@ -786,13 +801,13 @@ elif a[0] == 'create' and a[1] == 'folder':
     fmode = st.get('folder_mode', 'ok')
     st['folder_mode'] = 'ok'
     if fmode == 'persist_then_session_err':
-        obj['id'] = f"folder-{{len(st['remote_folders']) + 1}}"
+        obj['id'] = "44444444-4444-4444-8444-%012x" % (len(st['remote_folders']) + 1)
         st['remote_folders'].append(copy.deepcopy(obj))
         json.dump(st, open(state_path, 'w'))
         sys.stderr.write('HTTP 502; failed to unwrap session key\\n')
         sys.exit(1)
     if fmode == 'persist_then_timeout':
-        obj['id'] = f"folder-{{len(st['remote_folders']) + 1}}"
+        obj['id'] = "44444444-4444-4444-8444-%012x" % (len(st['remote_folders']) + 1)
         st['remote_folders'].append(copy.deepcopy(obj))
         json.dump(st, open(state_path, 'w'))
         time.sleep(2.0)
@@ -804,7 +819,7 @@ elif a[0] == 'create' and a[1] == 'folder':
         json.dump(st, open(state_path, 'w'))
         print(json.dumps({{'name': 'agent-created', 'id': '   '}}))
         sys.exit(0)
-    obj['id'] = f"folder-{{len(st['remote_folders']) + 1}}"
+    obj['id'] = "44444444-4444-4444-8444-%012x" % (len(st['remote_folders']) + 1)
     st['remote_folders'].append(copy.deepcopy(obj))
     st['local_folders'].append(copy.deepcopy(obj))
     json.dump(st, open(state_path, 'w'))
@@ -814,14 +829,14 @@ elif a[0] == 'create' and a[1] == 'item':
     mode = st.get('item_mode', 'ok')
     st['item_mode'] = 'ok'
     if mode == 'ambiguous_502':
-        obj['id'] = f"committed-{{len(st['remote_items']) + 1}}"
+        obj['id'] = "55555555-5555-4555-8555-%012x" % (len(st['remote_items']) + 0x100)
         st['remote_items'].append(copy.deepcopy(obj))
         json.dump(st, open(state_path, 'w'))
         sys.stderr.write('HTTP 502 Bad Gateway\\n')
         sys.exit(1)
     if mode == 'mixed_session_key_delayed':
         # Upstream accepted commit with delayed visibility, CLI emits mixed session-key diagnostic.
-        obj['id'] = f"delayed-{{len(st['remote_items']) + 1}}"
+        obj['id'] = "55555555-5555-4555-8555-%012x" % (len(st['remote_items']) + 0x200)
         st['pending_remote_items'].append(copy.deepcopy(obj))
         st['reveal_pending_on_sync'] = False
         json.dump(st, open(state_path, 'w'))
@@ -832,7 +847,7 @@ elif a[0] == 'create' and a[1] == 'item':
         sys.stderr.write('Folder does not exist.\\n')
         sys.exit(1)
     if mode == 'timeout_delayed':
-        obj['id'] = f"timedout-{{len(st['remote_items']) + 1}}"
+        obj['id'] = "55555555-5555-4555-8555-%012x" % (len(st['remote_items']) + 0x300)
         st['pending_remote_items'].append(copy.deepcopy(obj))
         st['reveal_pending_on_sync'] = False
         json.dump(st, open(state_path, 'w'))
@@ -845,7 +860,7 @@ elif a[0] == 'create' and a[1] == 'item':
         json.dump(st, open(state_path, 'w'))
         print(json.dumps({{'object': 'item', 'name': obj['name'], 'id': ''}}))
         sys.exit(0)
-    obj['id'] = f"item-{{len(st['remote_items']) + 1}}"
+    obj['id'] = "55555555-5555-4555-8555-%012x" % (len(st['remote_items']) + 1)
     st['remote_items'].append(copy.deepcopy(obj))
     st['local_items'].append(copy.deepcopy(obj))
     json.dump(st, open(state_path, 'w'))
@@ -924,7 +939,7 @@ elif a[0] == 'create' and a[1] == 'item':
 
         # 4. Folder creation persistence followed by lost response (session-key error / timeout / malformed output):
         #    NEVER replays `bw create folder`, NEVER spawns `bw create item`, clears `_sync_ok` + `_index`,
-        #    and next create_item syncs and reuses the single persisted folder without creating a second one!
+        #    blocks subsequent folder creations while unreconciled, and reuses the single persisted folder once synced!
         st = json.loads(state.read_text())
         st['remote_folders'] = []
         st['folder_mode'] = 'malformed_empty'
@@ -935,14 +950,34 @@ elif a[0] == 'create' and a[1] == 'item':
             adapter.create_item({'name': 'bad-folder-json', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
         assert adapter._sync_ok is False and adapter._index is None
 
+        # While the spawned folder remains absent on sync, subsequent creates fail closed with 0 create submissions!
+        calls.write_text('')
+        with pytest.raises(VaultUnavailableError, match='pending_mutation_unreconciled'):
+            adapter.create_item({'name': 'blocked-until-folder-reconciles', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
+        assert sum(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines()) == 0
+
+        # Once the folder becomes visible on sync (and is later deleted upstream cleanly), malformed_no_id is also rejected.
         st = json.loads(state.read_text())
+        st['remote_folders'] = [{'id': '44444444-4444-4444-8444-0000000000a1', 'name': 'agent-created'}]
+        state.write_text(json.dumps(st))
+        harness.clock.advance(301.0)
+        adapter.list_items(arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0)
+        st = json.loads(state.read_text())
+        st['remote_folders'] = []
         st['folder_mode'] = 'malformed_no_id'
         state.write_text(json.dumps(st))
         with pytest.raises(VaultUnavailableError, match='create_malformed_response'):
             adapter.create_item({'name': 'bad-folder-id', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
         assert adapter._sync_ok is False and adapter._index is None
 
+        # Reconcile folder visibility, then clear upstream folders again to test persist_then_session_err.
         st = json.loads(state.read_text())
+        st['remote_folders'] = [{'id': '44444444-4444-4444-8444-0000000000a2', 'name': 'agent-created'}]
+        state.write_text(json.dumps(st))
+        harness.clock.advance(301.0)
+        adapter.list_items(arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0)
+        st = json.loads(state.read_text())
+        st['remote_folders'] = []
         st['folder_mode'] = 'persist_then_session_err'
         state.write_text(json.dumps(st))
         calls.write_text('')
@@ -956,7 +991,7 @@ elif a[0] == 'create' and a[1] == 'item':
         # Next create_item syncs remote -> local, sees the single persisted folder, and creates 0 duplicate folders!
         calls.write_text('')
         created_id = adapter.create_item({'name': 'persisted-folder-item', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=30.0)
-        assert created_id.startswith('item-')
+        assert created_id.startswith('55555555-')
         logged_f2 = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
         assert sum(c == ['create', 'folder'] for c in logged_f2) == 0
         assert len(json.loads(state.read_text())['remote_folders']) == 1
@@ -1084,14 +1119,14 @@ elif a[0] == 'get':
     print(json.dumps([x for x in st['local_items'] if x.get('id') == a[2]][0]))
 elif a[0] == 'create' and a[1] == 'folder':
     obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
-    obj['id'] = f"folder-created-{{len(st['remote_folders']) + 1}}"
+    obj['id'] = "66666666-6666-4666-8666-%012x" % (len(st['remote_folders']) + 1)
     st['remote_folders'].append(copy.deepcopy(obj))
     st['local_folders'].append(copy.deepcopy(obj))
     json.dump(st, open(state_path, 'w'))
     print(json.dumps(obj))
 elif a[0] == 'create' and a[1] == 'item':
     obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
-    obj['id'] = f"item-{{len(st['remote_items']) + 1}}"
+    obj['id'] = "77777777-7777-4777-8777-%012x" % (len(st['remote_items']) + 1)
     st['remote_items'].append(copy.deepcopy(obj))
     st['local_items'].append(copy.deepcopy(obj))
     json.dump(st, open(state_path, 'w'))
@@ -1278,7 +1313,7 @@ elif a[0] == 'get':
     print(json.dumps([x for x in st['items'] if x['id'] == a[2]][0]))
 elif a[0] == 'create' and a[1] == 'folder':
     obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
-    obj['id'] = f"folder-{{len(st['folders']) + 1}}"
+    obj['id'] = "88888888-8888-4888-8888-%012x" % (len(st['folders']) + 1)
     st['folders'].append(obj)
     if st.get('corrupt_on_create_folder'):
         st['corrupt_on_create_folder'] = False
@@ -1291,7 +1326,7 @@ elif a[0] == 'create' and a[1] == 'folder':
     print(json.dumps(obj))
 elif a[0] == 'create' and a[1] == 'item':
     obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
-    obj['id'] = f"item-{{len(st['items']) + 1}}"
+    obj['id'] = "99999999-9999-4999-8999-%012x" % (len(st['items']) + 1)
     st['items'].append(obj)
     if st.get('corrupt_on_create'):
         st['corrupt_on_create'] = False
@@ -1576,3 +1611,701 @@ elif a[0] in ('create', 'edit'):
     finally:
         service.vault = harness.vault
         service.config = orig_cfg
+
+
+def test_round4_blocker1_durable_pending_mutation_ledger_blocks_until_reconciled(
+    harness,
+):
+    """Round 4 BLOCKER 1 (B2/I2):
+    - When `reveal_pending_on_sync=False` across multiple successful syncs AND across adapter
+      restart, uncertain `bw create item` submissions (mixed session error, timeout, 502) and
+      uncertain `bw create folder` submissions fail closed with HTTP 503 (`pending_mutation_unreconciled`)
+      and submit ZERO additional `bw create` commands.
+    - When `reveal_pending_on_sync=True`, fresh `bw sync` + `bw list` reconciles the durable
+      mode-0600 value-free ledger cleanly with 1 total submission across the entire sequence.
+    """
+    import stat
+    from dataclasses import replace
+    from garak.errors import VaultLockedError, VaultUnavailableError
+    from garak.vault import BitwardenCLIAdapter, FieldSelector
+    from tests.conftest import LeakScanner
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r4-b1'
+    state = root / 'r4-b1-state.json'
+    calls = root / 'r4-b1-calls.jsonl'
+    secret_pw = 'fixture-r4-b1-secret-pw-9941'
+    secret_user = 'fixture-r4-b1-user-9942'
+    state.write_text(json.dumps({
+        'remote_items': [
+            {
+                'id': '10101010-1010-4010-8010-000000000001',
+                'type': 1,
+                'name': 'seed',
+                'login': {'password': 'seed-pw'},
+            }
+        ],
+        'remote_folders': [
+            {'id': '20202020-2020-4020-8020-000000000001', 'name': 'agent-created'}
+        ],
+        'pending_remote_items': [],
+        'pending_remote_folders': [],
+        'reveal_pending_on_sync': False,
+        'reveal_pending_folders_on_sync': False,
+        'local_items': [],
+        'local_folders': [],
+        'item_mode': 'ok',
+        'folder_mode': 'ok',
+        'seq': 10,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, copy, json, sys, time
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r4-b1')
+elif a[0] == 'sync':
+    if st.get('reveal_pending_on_sync') and st.get('pending_remote_items'):
+        st['remote_items'].extend(st['pending_remote_items'])
+        st['pending_remote_items'] = []
+    if st.get('reveal_pending_folders_on_sync') and st.get('pending_remote_folders'):
+        st['remote_folders'].extend(st['pending_remote_folders'])
+        st['pending_remote_folders'] = []
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    st['local_folders'] = copy.deepcopy(st['remote_folders'])
+    json.dump(st, open(state_path, 'w'))
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st['local_' + a[1]]))
+elif a[0] == 'get':
+    matches = [x for x in st['local_items'] if x.get('id') == a[2]]
+    if not matches:
+        sys.stderr.write('Not found\\n')
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == 'create' and a[1] == 'folder':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['id'] = f"20202020-2020-4020-8020-{{st['seq']:012x}}"
+    fmode = st.get('folder_mode', 'ok')
+    st['folder_mode'] = 'ok'
+    if fmode == 'delayed_session_err':
+        st['pending_remote_folders'].append(copy.deepcopy(obj))
+        st['reveal_pending_folders_on_sync'] = False
+        json.dump(st, open(state_path, 'w'))
+        sys.stderr.write('HTTP 502; invalid session key\\n')
+        sys.exit(1)
+    st['remote_folders'].append(copy.deepcopy(obj))
+    st['local_folders'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['id'] = f"10101010-1010-4010-8010-{{st['seq']:012x}}"
+    mode = st.get('item_mode', 'ok')
+    st['item_mode'] = 'ok'
+    if mode == 'mixed_session_key_delayed':
+        st['pending_remote_items'].append(copy.deepcopy(obj))
+        st['reveal_pending_on_sync'] = False
+        json.dump(st, open(state_path, 'w'))
+        sys.stderr.write('HTTP 502 Bad Gateway; invalid session key state\\n')
+        sys.exit(1)
+    if mode == 'timeout_delayed':
+        st['pending_remote_items'].append(copy.deepcopy(obj))
+        st['reveal_pending_on_sync'] = False
+        json.dump(st, open(state_path, 'w'))
+        time.sleep(2.0)
+        sys.exit(0)
+    st['remote_items'].append(copy.deepcopy(obj))
+    st['local_items'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+''')
+    script.chmod(0o700)
+    cfg = replace(
+        harness.config,
+        bw_binary=str(script),
+        vault_ca_cert=None,
+        fetch_sync_max_age_seconds=300.0,
+        item_index_ttl_seconds=600.0,
+        min_free_disk_bytes=0,
+    )
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        # --- 1. Mixed session error with reveal_pending_on_sync=False across multiple syncs & restart ---
+        st = json.loads(state.read_text())
+        st['item_mode'] = 'mixed_session_key_delayed'
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+
+        status_1, _, body_1 = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({
+                'name': 'mixed-err-item',
+                'type': 'login',
+                'username': secret_user,
+                'password': secret_pw,
+            }).encode(),
+            headers=headers,
+        )
+        assert status_1 == 503 and body_1['error']['code'] == 'unavailable'
+        assert sum(json.loads(x)[:2] == ['create', 'item'] for x in calls.read_text().splitlines()) == 1
+
+        # Verify durable mode-0600 value-free ledger schema & privacy.
+        ledger_path = cfg.pending_mutations_path
+        assert ledger_path.exists()
+        assert stat.S_IMODE(ledger_path.stat().st_mode) == 0o600
+        ledger_doc = json.loads(ledger_path.read_text('utf-8'))
+        expected_keys = {'vault_scope', 'kind', 'key', 'request_id', 'phase', 'status', 'updated_at'}
+        assert len(ledger_doc['reservations']) == 1
+        assert set(ledger_doc['reservations'][0].keys()) == expected_keys
+        assert ledger_doc['reservations'][0]['kind'] == 'item'
+        assert ledger_doc['reservations'][0]['key'] == 'mixed-err-item'
+        assert ledger_doc['reservations'][0]['phase'] == 'item_spawned'
+        assert ledger_doc['reservations'][0]['status'] == 'unresolved'
+        assert ledger_doc['reservations'][0]['request_id'] == body_1['request_id']
+
+        # Sync #1 & #2 with reveal_pending_on_sync STILL False: 0 duplicate create submissions!
+        assert adapter.fetch_field(
+            'seed', FieldSelector('password'),
+            arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536,
+        ) == 'seed-pw'
+        calls.write_text('')
+        for attempt_name in ('MIXED-ERR-ITEM', '  mixed-err-item  '):
+            st_r, _, b_r = harness.http_request(
+                'POST',
+                '/v1/secrets/create',
+                body=json.dumps({'name': attempt_name, 'type': 'login', 'password': secret_pw}).encode(),
+                headers=headers,
+            )
+            assert st_r == 503 and b_r['error']['code'] == 'unavailable'
+            last_audit = [r for r in harness.read_all_audit_records() if r['operation'] == 'secret_create'][-1]
+            assert last_audit['reason'] == 'pending_mutation_unreconciled'
+        assert sum(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines()) == 0
+
+        # Adapter restart with reveal_pending_on_sync STILL False: STILL fails closed with 0 create submissions!
+        adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = adapter
+        calls.write_text('')
+        st_restart, _, b_restart = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'mixed-err-item', 'type': 'login', 'password': secret_pw}).encode(),
+            headers=headers,
+        )
+        assert st_restart == 503 and b_restart['error']['code'] == 'unavailable'
+        assert sum(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines()) == 0
+
+        # An unrelated item name is NOT blocked while mixed-err-item is unresolved (folder already exists).
+        st_other, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'unrelated-clean-item', 'type': 'login', 'password': secret_pw}).encode(),
+            headers=headers,
+        )
+        assert st_other == 201
+
+        # Flip reveal_pending_on_sync = True: fresh sync reconciles reservation and rejects duplicate with 409 (1 total submission)!
+        st = json.loads(state.read_text())
+        st['reveal_pending_on_sync'] = True
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        st_rec, _, b_rec = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'MIXED-ERR-ITEM', 'type': 'login', 'password': secret_pw}).encode(),
+            headers=headers,
+        )
+        assert st_rec == 409 and b_rec['error']['code'] == 'conflict'
+        assert sum(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines()) == 0
+        final_state = json.loads(state.read_text())
+        assert sum(it['name'].casefold() == 'mixed-err-item' for it in final_state['remote_items']) == 1
+        assert final_state['pending_remote_items'] == []
+        ledger_after = json.loads(ledger_path.read_text('utf-8'))
+        assert ledger_after['reservations'] == []
+        orig_req_entry = next(r for r in ledger_after['requests'] if r['request_id'] == body_1['request_id'])
+        assert orig_req_entry['phase'] == 'item_reconciled' and orig_req_entry['status'] == 'reconciled'
+
+        # --- 2. Timeout + adapter restart with reveal_pending_on_sync=False across multiple syncs ---
+        st = json.loads(state.read_text())
+        st['item_mode'] = 'timeout_delayed'
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        with pytest.raises(VaultUnavailableError, match='bw_timeout'):
+            adapter.create_item(
+                {'name': 'timed-out-item', 'type': 1, 'login': {'password': secret_pw}},
+                timeout_seconds=5.0,
+                deadline=harness.clock.monotonic() + 0.15,
+            )
+        assert sum(json.loads(x)[:2] == ['create', 'item'] for x in calls.read_text().splitlines()) == 1
+
+        restarted = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted
+        calls.write_text('')
+        for _ in range(2):
+            with pytest.raises(VaultUnavailableError, match='pending_mutation_unreconciled'):
+                restarted.create_item(
+                    {'name': 'TIMED-OUT-ITEM', 'type': 1, 'login': {'password': secret_pw}},
+                    timeout_seconds=30.0,
+                )
+        assert sum(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines()) == 0
+
+        st = json.loads(state.read_text())
+        st['reveal_pending_on_sync'] = True
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        with pytest.raises(FileExistsError):
+            restarted.create_item(
+                {'name': 'timed-out-item', 'type': 1, 'login': {'password': secret_pw}},
+                timeout_seconds=30.0,
+            )
+        assert sum(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines()) == 0
+        assert sum(it['name'] == 'timed-out-item' for it in json.loads(state.read_text())['remote_items']) == 1
+        assert json.loads(ledger_path.read_text('utf-8'))['reservations'] == []
+
+        # --- 3. Folder delayed visibility (`__agent_folder__`) blocks even DIFFERENT item requests across restart ---
+        st = json.loads(state.read_text())
+        st['remote_folders'] = []
+        st['folder_mode'] = 'delayed_session_err'
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        with pytest.raises(VaultLockedError, match='session_invalidated'):
+            restarted.create_item(
+                {'name': 'folder-waiter-1', 'type': 1, 'login': {'password': secret_pw}},
+                timeout_seconds=30.0,
+            )
+        folder_calls_1 = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert sum(c == ['create', 'folder'] for c in folder_calls_1) == 1
+        assert sum(c == ['create', 'item'] for c in folder_calls_1) == 0
+
+        # Restart adapter while reveal_pending_folders_on_sync is STILL False: even DIFFERENT item names fail closed!
+        restarted_2 = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+        harness.service.vault = restarted_2
+        calls.write_text('')
+        for candidate_item in ('folder-waiter-2', 'folder-waiter-1'):
+            st_f, _, b_f = harness.http_request(
+                'POST',
+                '/v1/secrets/create',
+                body=json.dumps({'name': candidate_item, 'type': 'login', 'password': secret_pw}).encode(),
+                headers=headers,
+            )
+            assert st_f == 503 and b_f['error']['code'] == 'unavailable'
+        assert sum(json.loads(x)[0] == 'create' for x in calls.read_text().splitlines()) == 0
+
+        # Flip reveal_pending_folders_on_sync = True: reconciles single folder (0 new folder creates) and creates item!
+        st = json.loads(state.read_text())
+        st['reveal_pending_folders_on_sync'] = True
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        st_ok, _, _ = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'folder-waiter-1', 'type': 'login', 'password': secret_pw}).encode(),
+            headers=headers,
+        )
+        assert st_ok == 201
+        reconciled_calls = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert sum(c == ['create', 'folder'] for c in reconciled_calls) == 0
+        assert sum(c == ['create', 'item'] for c in reconciled_calls) == 1
+        assert len(json.loads(state.read_text())['remote_folders']) == 1
+        assert json.loads(ledger_path.read_text('utf-8'))['reservations'] == []
+
+        # Zero secret, username, or vault account email in any state/audit/alert file on disk.
+        scanner = LeakScanner(sentinels=[secret_pw, secret_user, cfg.vault_account])
+        scanner.scan_tree(cfg.home_dir)
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round4_blocker2_strict_cli_create_validation_and_zero_audit_disclosure(
+    harness,
+):
+    """Round 4 BLOCKER 2 (I1 audit disclosure & strict CLI response validation):
+    - `GarakService.handle_create` NEVER persists `item_id` or raw subprocess fields in audit records.
+    - `bw create item` and `bw create folder` parse the ENTIRE stripped stdout as a single JSON object,
+      require canonical UUID `id`, exact `name` match, and expected `type`/`object` attribution.
+    - Adversarial `bw create item` and `bw create folder` responses carrying a synthetic secret in `id`
+      (or in leading/trailing lines, duplicate keys, wrong name, missing name, or wrong type) return
+      generic HTTP 503 `unavailable` and NEVER leak the synthetic secret to HTTP responses, audit logs,
+      alerts, metrics, or durable state files.
+    """
+    from dataclasses import replace
+    from garak.vault import BitwardenCLIAdapter
+    from tests.conftest import LeakScanner
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r4-b2'
+    state = root / 'r4-b2-state.json'
+    synthetic_secret = 'SYNTHETIC-LOGIN-SECRET-NEVER-PERSIST-88271'
+    valid_folder_uuid = 'aaaaaaaa-bbbb-4ccc-8ddd-000000000001'
+    valid_item_uuid = 'bbbbbbbb-cccc-4ddd-8eee-000000000002'
+    state.write_text(json.dumps({
+        'folders': [{'id': valid_folder_uuid, 'name': 'agent-created'}],
+        'items': [],
+        'raw_folder_stdout': None,
+        'raw_item_stdout': None,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r4-b2')
+elif a[0] == 'sync':
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st[a[1]]))
+elif a[0] == 'create' and a[1] == 'folder':
+    raw = st.get('raw_folder_stdout')
+    st['raw_folder_stdout'] = None
+    json.dump(st, open(state_path, 'w'))
+    if raw is not None:
+        sys.stdout.write(raw)
+        sys.exit(0)
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = {valid_folder_uuid!r}
+    st['folders'].append(obj)
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'create' and a[1] == 'item':
+    raw = st.get('raw_item_stdout')
+    st['raw_item_stdout'] = None
+    json.dump(st, open(state_path, 'w'))
+    if raw is not None:
+        sys.stdout.write(raw)
+        sys.exit(0)
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = {valid_item_uuid!r}
+    st['items'].append(obj)
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+''')
+    script.chmod(0o700)
+    cfg = replace(harness.config, bw_binary=str(script), vault_ca_cert=None, min_free_disk_bytes=0)
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    alert_events = []
+    orig_notifier = harness.alerts.notifier
+    harness.alerts.notifier = alert_events.append
+    harness.alerts._start_delivery_worker()
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
+
+        # 1. Valid 201 create succeeds AND never writes `item_id` into audit records.
+        st_ok, _, b_ok = harness.http_request(
+            'POST',
+            '/v1/secrets/create',
+            body=json.dumps({'name': 'clean-uuid-item', 'type': 'login', 'password': synthetic_secret}).encode(),
+            headers=headers,
+        )
+        assert st_ok == 201 and set(b_ok.keys()) == {'request_id'}
+        ok_audits = [
+            r for r in harness.read_all_audit_records()
+            if r['operation'] == 'secret_create' and r.get('item_name') == 'clean-uuid-item'
+        ]
+        assert all('item_id' not in r for r in ok_audits)
+        assert valid_item_uuid not in json.dumps(ok_audits)
+
+        # 2. Adversarial `bw create item` exit-0 payloads (including synthetic secret in `id`):
+        malformed_item_cases = [
+            ('secret-in-id', json.dumps({'id': synthetic_secret, 'name': 'adv-1', 'type': 1})),
+            ('leading-warning', f'Warning: {synthetic_secret}\n' + json.dumps({'id': valid_item_uuid, 'name': 'adv-2', 'type': 1})),
+            ('trailing-stream', json.dumps({'id': valid_item_uuid, 'name': 'adv-3', 'type': 1}) + f'\n{{"extra":"{synthetic_secret}"}}'),
+            ('missing-name', json.dumps({'id': valid_item_uuid, 'type': 1})),
+            ('wrong-name', json.dumps({'id': valid_item_uuid, 'name': 'different-item', 'type': 1})),
+            ('wrong-type', json.dumps({'id': valid_item_uuid, 'name': 'adv-6', 'type': 2})),
+            ('wrong-object', json.dumps({'object': 'folder', 'id': valid_item_uuid, 'name': 'adv-7', 'type': 1})),
+            ('dup-json-key', f'{{"id":"{synthetic_secret}","id":"{valid_item_uuid}","name":"adv-8","type":1}}'),
+        ]
+        for idx, (_label, bad_stdout) in enumerate(malformed_item_cases, start=1):
+            item_name = f'adv-{idx}'
+            st = json.loads(state.read_text())
+            st['raw_item_stdout'] = bad_stdout
+            state.write_text(json.dumps(st))
+            code, _, resp_body = harness.http_request(
+                'POST',
+                '/v1/secrets/create',
+                body=json.dumps({'name': item_name, 'type': 'login', 'password': synthetic_secret}).encode(),
+                headers=headers,
+            )
+            assert code == 503, _label
+            assert resp_body == {'error': {'code': 'unavailable'}, 'request_id': resp_body['request_id']}
+            assert synthetic_secret not in json.dumps(resp_body)
+            rec = [r for r in harness.read_all_audit_records() if r.get('request_id') == resp_body['request_id']][-1]
+            assert rec['http_status'] == 503 and rec['reason'] == 'create_malformed_response'
+            assert 'item_id' not in rec
+
+        # 3. Adversarial `bw create folder` exit-0 payloads (including synthetic secret in `id`):
+        malformed_folder_cases = [
+            json.dumps({'id': synthetic_secret, 'name': 'agent-created'}),
+            json.dumps({'id': valid_folder_uuid}),
+            json.dumps({'id': valid_folder_uuid, 'name': 'other-folder'}),
+            f'Warning: {synthetic_secret}\n' + json.dumps({'id': valid_folder_uuid, 'name': 'agent-created'}),
+            json.dumps({'id': valid_folder_uuid, 'name': 'agent-created'}) + '\n{}',
+        ]
+        for f_idx, bad_f_stdout in enumerate(malformed_folder_cases, start=1):
+            st = json.loads(state.read_text())
+            st['folders'] = []
+            st['raw_folder_stdout'] = bad_f_stdout
+            state.write_text(json.dumps(st))
+            code_f, _, body_f = harness.http_request(
+                'POST',
+                '/v1/secrets/create',
+                body=json.dumps({'name': f'adv-folder-{f_idx}', 'type': 'login', 'password': synthetic_secret}).encode(),
+                headers=headers,
+            )
+            assert code_f == 503
+            assert body_f == {'error': {'code': 'unavailable'}, 'request_id': body_f['request_id']}
+            # Restore folder visibility so `__agent_folder__` reconciles cleanly before next case.
+            st = json.loads(state.read_text())
+            st['folders'] = [{'id': valid_folder_uuid, 'name': 'agent-created'}]
+            state.write_text(json.dumps(st))
+            adapter.list_items(arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0)
+
+        # 4. Assert synthetic secret NEVER appears in audit logs, alerts, metrics, or durable state files.
+        audit_blob = json.dumps(harness.read_all_audit_records())
+        alerts_blob = json.dumps(harness.alerts.list_alerts()) + json.dumps(alert_events)
+        metrics_blob = json.dumps(harness.service.admin_status(peer_uid=os.geteuid()))
+        assert synthetic_secret not in audit_blob
+        assert synthetic_secret not in alerts_blob
+        assert synthetic_secret not in metrics_blob
+        scanner = LeakScanner(sentinels=[synthetic_secret])
+        scanner.scan_tree(cfg.home_dir)
+    finally:
+        harness.alerts.notifier = orig_notifier
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg
+
+
+def test_round4_important2_mutation_phases_cancel_between_mutations_and_post_edit_refresh_failure(
+    harness, monkeypatch
+):
+    """Round 4 IMPORTANT 2 (I1 mutation phase):
+    - Cancellation after `bw create folder` succeeds and before `bw create item` spawns records
+      `cancelled_after_folder_create` (NOT `cancelled_before_write`) in both audit/metrics and
+      the durable per-request ledger, without spawning `bw create item`.
+    - Post-edit refresh failure after a confirmed `bw edit item` records `edit_committed_refresh_failed`
+      in both audit/metrics and the durable per-request ledger.
+    - When final audit fails after a committed write, the durable per-request ledger distinguishes
+      committed mutations (`item_created` / `edit_reconciled`) from pre-spawn failures (`pre_spawn`).
+    """
+    import threading
+    from dataclasses import replace
+    from garak.errors import AuditUnavailableError
+    from garak.vault import BitwardenCLIAdapter
+
+    root = harness.home_dir.parent
+    script = root / 'bw-r4-i2'
+    state = root / 'r4-i2-state.json'
+    calls = root / 'r4-i2-calls.jsonl'
+    rename_uuid = 'cccccccc-dddd-4eee-8fff-000000000001'
+    state.write_text(json.dumps({
+        'remote_items': [
+            {'id': rename_uuid, 'type': 1, 'name': 'orig-name', 'login': {'password': 'pw-r4'}}
+        ],
+        'remote_folders': [],
+        'local_items': [],
+        'local_folders': [],
+        'fail_sync_after_edit': False,
+        'edited': False,
+        'seq': 1,
+    }))
+    script.write_text(f'''#!/usr/bin/env python3
+import base64, copy, json, sys
+state_path = {str(state)!r}
+st = json.load(open(state_path))
+a = sys.argv[1:]
+with open({str(calls)!r}, 'a') as f:
+    f.write(json.dumps(a) + "\\n")
+if a[0] == 'status':
+    print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
+elif a[0] == 'unlock':
+    print('sess-r4-i2')
+elif a[0] == 'sync':
+    if st.get('fail_sync_after_edit') and st.get('edited'):
+        st['fail_sync_after_edit'] = False
+        json.dump(st, open(state_path, 'w'))
+        sys.stderr.write('HTTP 502 Bad Gateway during post-edit sync\\n')
+        sys.exit(1)
+    st['local_items'] = copy.deepcopy(st['remote_items'])
+    st['local_folders'] = copy.deepcopy(st['remote_folders'])
+    json.dump(st, open(state_path, 'w'))
+    print('Synced')
+elif a[0] == 'list':
+    print(json.dumps(st['local_' + a[1]]))
+elif a[0] == 'get':
+    print(json.dumps([x for x in st['local_items'] if x['id'] == a[2]][0]))
+elif a[0] == 'create' and a[1] == 'folder':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['id'] = f"dddddddd-eeee-4fff-8000-{{st['seq']:012x}}"
+    st['remote_folders'].append(copy.deepcopy(obj))
+    st['local_folders'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'create' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    st['seq'] += 1
+    obj['id'] = f"eeeeeeee-ffff-4000-8111-{{st['seq']:012x}}"
+    st['remote_items'].append(copy.deepcopy(obj))
+    st['local_items'].append(copy.deepcopy(obj))
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+elif a[0] == 'edit' and a[1] == 'item':
+    obj = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+    obj['id'] = a[2]
+    st['remote_items'] = [obj if it['id'] == a[2] else it for it in st['remote_items']]
+    st['edited'] = True
+    json.dump(st, open(state_path, 'w'))
+    print(json.dumps(obj))
+''')
+    script.chmod(0o700)
+    cfg = replace(
+        harness.config,
+        bw_binary=str(script),
+        vault_ca_cert=None,
+        fetch_sync_max_age_seconds=300.0,
+        item_index_ttl_seconds=600.0,
+        min_free_disk_bytes=0,
+    )
+    cfg.home_dir.chmod(0o700)
+    orig_cfg = harness.service.config
+    adapter = BitwardenCLIAdapter(cfg, harness.master_provider, clock=harness.clock)
+    harness.service.config = cfg
+    harness.service.vault = adapter
+    try:
+        writer = harness.service.admin_create_key(
+            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        )['token']
+        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+
+        # 1. Cancellation AFTER `bw create folder` succeeds and BEFORE `bw create item` spawns:
+        cancel_between = threading.Event()
+        real_spawn = adapter._spawn_bw
+
+        def cancel_right_after_folder_create(args, **kw):
+            res = real_spawn(args, **kw)
+            if args[:2] == ['create', 'folder']:
+                cancel_between.set()
+            return res
+
+        adapter._spawn_bw = cancel_right_after_folder_create
+        calls.write_text('')
+        try:
+            resp_cancel = harness.service.handle_create(
+                peer_ip='127.0.0.1',
+                auth_header='Bearer ' + writer,
+                content_type='application/json',
+                raw_body=json.dumps({'name': 'cancelled-mid-create', 'type': 'login', 'password': 'pw'}).encode(),
+                cancel_event=cancel_between,
+            )
+        finally:
+            adapter._spawn_bw = real_spawn
+
+        assert resp_cancel.status == 503 and resp_cancel.body['error']['code'] == 'unavailable'
+        logged = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert sum(c == ['create', 'folder'] for c in logged) == 1
+        assert sum(c == ['create', 'item'] for c in logged) == 0
+        cancel_audit = [
+            r for r in harness.read_all_audit_records()
+            if r.get('request_id') == resp_cancel.body['request_id']
+        ][-1]
+        assert cancel_audit['http_status'] == 499
+        assert cancel_audit['reason'] == 'cancelled_after_folder_create'
+        assert cancel_audit['mutation_phase'] == 'cancelled_after_folder_create'
+        ledger = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        assert ledger['reservations'] == []
+        req_cancel = next(r for r in ledger['requests'] if r['request_id'] == resp_cancel.body['request_id'])
+        assert req_cancel['phase'] == 'cancelled_after_folder_create'
+        assert req_cancel['status'] == 'aborted'
+        metrics = harness.service.admin_status(peer_uid=os.geteuid())['metrics']['counts_by_status_reason']
+        assert metrics.get('499:cancelled_after_folder_create', 0) == 1
+
+        # 2. Post-edit refresh failure AFTER confirmed `bw edit item` records `edit_committed_refresh_failed`:
+        st = json.loads(state.read_text())
+        st['fail_sync_after_edit'] = True
+        state.write_text(json.dumps(st))
+        calls.write_text('')
+        resp_ren = harness.service.handle_rename(
+            peer_ip='127.0.0.1',
+            auth_header='Bearer ' + writer,
+            content_type='application/json',
+            raw_body=json.dumps({'name': 'orig-name', 'new_name': 'committed-new-name'}).encode(),
+        )
+        assert resp_ren.status == 503 and resp_ren.body['error']['code'] == 'unavailable'
+        ren_calls = [json.loads(x)[:2] for x in calls.read_text().splitlines()]
+        assert sum(c == ['edit', 'item'] for c in ren_calls) == 1
+        assert adapter._sync_ok is False and adapter._index is None
+        ren_audit = [
+            r for r in harness.read_all_audit_records()
+            if r.get('request_id') == resp_ren.body['request_id']
+        ][-1]
+        assert ren_audit['http_status'] == 503
+        assert ren_audit['reason'] == 'edit_committed_refresh_failed'
+        assert ren_audit['mutation_phase'] == 'edit_committed_refresh_failed'
+        assert ren_audit['vault_reason'] == 'sync_failed'
+        ledger_ren = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        req_ren = next(r for r in ledger_ren['requests'] if r['request_id'] == resp_ren.body['request_id'])
+        assert req_ren['kind'] == 'rename'
+        assert req_ren['key'] == rename_uuid
+        assert req_ren['phase'] == 'edit_committed_refresh_failed'
+        assert req_ren['status'] == 'committed'
+        metrics_ren = harness.service.admin_status(peer_uid=os.geteuid())['metrics']['counts_by_status_reason']
+        assert metrics_ren.get('503:edit_committed_refresh_failed', 0) == 1
+
+        # 3. Even when final audit.write fails after commit, durable per-request ledger records `item_created` / `committed`.
+        orig_audit_write = harness.service.audit.write
+        audit_n = {'n': 0}
+
+        def fail_final_audit(record):
+            audit_n['n'] += 1
+            if audit_n['n'] == 1:
+                return orig_audit_write(record)
+            raise AuditUnavailableError('disk_full_after_commit')
+
+        monkeypatch.setattr(harness.service.audit, 'write', fail_final_audit)
+        resp_commit_no_audit = harness.service.handle_create(
+            peer_ip='127.0.0.1',
+            auth_header='Bearer ' + writer,
+            content_type='application/json',
+            raw_body=json.dumps({'name': 'durable-phase-after-audit-fail', 'type': 'login', 'password': 'pw'}).encode(),
+        )
+        monkeypatch.undo()
+        assert resp_commit_no_audit.status == 503
+        ledger_final = json.loads(cfg.pending_mutations_path.read_text('utf-8'))
+        req_committed = next(
+            r for r in ledger_final['requests']
+            if r['request_id'] == resp_commit_no_audit.body['request_id']
+        )
+        assert req_committed['phase'] == 'item_created' and req_committed['status'] == 'committed'
+    finally:
+        harness.service.vault = harness.vault
+        harness.service.config = orig_cfg

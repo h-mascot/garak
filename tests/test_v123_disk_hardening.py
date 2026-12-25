@@ -241,7 +241,7 @@ elif a[0] == "get":
 elif a[0] == "create":
     obj = json.loads(base64.b64decode(stdin))
     if a[1] == "folder":
-        print(json.dumps({"object": "folder", "id": "folder-agent-created", "name": obj["name"]}))
+        print(json.dumps({"object": "folder", "id": "bbbbbbbb-bbbb-4bbb-8bbb-000000000001", "name": obj["name"]}))
     else:
         obj["id"] = "11111111-1111-4111-8111-000000000042"
         state["items"].append(obj)

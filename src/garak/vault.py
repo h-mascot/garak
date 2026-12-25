@@ -6,12 +6,18 @@ import base64
 import copy
 import errno
 import fcntl
+import hashlib
 import json
 import os
+import re
+import secrets
+import stat
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
+from datetime import timezone
+from pathlib import Path
 from typing import Any, Callable, Literal, Protocol
 
 from garak import DEFAULT_VAULT_ACCOUNT, DEFAULT_VAULT_URL
@@ -23,6 +29,7 @@ from garak.errors import (
     ItemNotFoundError,
     MasterUnavailableError,
     RequestCancelledError,
+    SecurityPathError,
     TargetNameExistsError,
     UnsupportedValueError,
     VaultError,
@@ -39,7 +46,12 @@ from garak.master import (
     _ChildOutputLimit,
     _communicate_bounded,
 )
-from garak.security import ensure_private_dir
+from garak.security import (
+    atomic_write_private_file,
+    ensure_private_dir,
+    validate_private_dir,
+    validate_private_file,
+)
 
 BW_MASTER_ENV_VAR = "GARAK_BW_MASTER"
 BW_FIELD_TEXT = 0
@@ -78,6 +90,17 @@ BW_MAX_STDERR_BYTES = 64 * 1024
 MAX_JSON_DECODE_ATTEMPTS = 64
 HEALTH_LOCK_WAIT_SECONDS = 0.05
 LOCK_WAIT_SECONDS = 0.01
+
+AGENT_FOLDER_RESERVATION_KEY = "__agent_folder__"
+MAX_LEDGER_BYTES = 1024 * 1024
+MAX_LEDGER_REQUEST_RECORDS = 256
+_LEDGER_ENTRY_KEYS = frozenset(
+    {"vault_scope", "kind", "key", "request_id", "phase", "status", "updated_at"}
+)
+_LEDGER_KINDS = frozenset({"item", "folder", "rename"})
+_STRICT_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
 
 
 @dataclass(frozen=True)
@@ -413,6 +436,68 @@ def parse_bw_json(
     raise ValueError("bw_json_not_found")
 
 
+def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate_json_key")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonfinite_json_constant(_token: str) -> Any:
+    raise ValueError("non_finite_json_constant")
+
+
+def _parse_strict_bw_create_object(
+    raw: bytes,
+    *,
+    expected_name: str,
+    expected_item_type: int | None = None,
+    expected_object: str | None = None,
+) -> str:
+    """Strictly validate stdout of ``bw create folder`` or ``bw create item``.
+
+    Parses the entire stripped stdout as a single UTF-8 JSON object (rejecting
+    leading warnings, trailing noise, multi-object streams, and duplicate keys),
+    requires ``id`` to be a canonical 36-char UUID, requires ``name`` to match
+    ``expected_name`` exactly, and checks ``object``/``type`` attribution when
+    present.  Clears the parsed dict before returning so echoed fields do not
+    linger in memory.
+    """
+    text = raw.decode("utf-8", errors="strict").strip()
+    if not text.startswith("{") or not text.endswith("}"):
+        raise ValueError("bw_create_not_single_json_object")
+    doc = json.loads(
+        text,
+        object_pairs_hook=_no_duplicate_json_keys,
+        parse_constant=_reject_nonfinite_json_constant,
+    )
+    if not isinstance(doc, dict):
+        raise ValueError("bw_create_not_object")
+    try:
+        if expected_object is not None and "object" in doc:
+            if doc["object"] != expected_object:
+                raise ValueError("bw_create_object_mismatch")
+        raw_id = doc.get("id")
+        if not isinstance(raw_id, str) or _STRICT_UUID_RE.fullmatch(raw_id) is None:
+            raise ValueError("bw_create_invalid_uuid")
+        doc_name = doc.get("name")
+        if not isinstance(doc_name, str) or doc_name != expected_name:
+            raise ValueError("bw_create_name_mismatch")
+        if expected_item_type is not None and "type" in doc:
+            raw_type = doc["type"]
+            if (
+                isinstance(raw_type, bool)
+                or not isinstance(raw_type, int)
+                or raw_type != expected_item_type
+            ):
+                raise ValueError("bw_create_type_mismatch")
+        return raw_id
+    finally:
+        doc.clear()
+
+
 def extract_field_from_item(
     item: dict[str, Any],
     expected_name: str,
@@ -503,6 +588,7 @@ class VaultAdapter(Protocol):
         timeout_seconds: float,
         deadline: float | None = None,
         cancel_event: threading.Event | None = None,
+        request_id: str | None = None,
     ) -> str | None: ...
     def rename_item(
         self,
@@ -514,6 +600,7 @@ class VaultAdapter(Protocol):
         item_id: str | None = None,
         deadline: float | None = None,
         cancel_event: threading.Event | None = None,
+        request_id: str | None = None,
     ) -> dict[str, str]: ...
     def list_items(
         self,
@@ -580,6 +667,8 @@ class BitwardenCLIAdapter:
     - Never includes stdout/stderr payloads in exceptions or logs.
     """
 
+    _accepts_request_id: bool = True
+
     def __init__(
         self,
         config: GarakConfig,
@@ -609,6 +698,8 @@ class BitwardenCLIAdapter:
         self._sync_in_progress: bool = False
         self._op_deadline: float | None = None
         self._op_cancel_event: threading.Event | None = None
+        self._op_cancel_reason: str | None = None
+        self._on_before_spawn: Callable[[], None] | None = None
         self._bg_stop = threading.Event()
         self._bg_thread: threading.Thread | None = None
         self.background_sync_count: int = 0
@@ -619,7 +710,6 @@ class BitwardenCLIAdapter:
         self._health_sf_lock = threading.Lock()
         self._health_in_flight: _HealthProbeFlight | None = None
         self._health_probe_gen: int = 0
-        self._health_cached_gen: int = 0
         self._health_cached_result: tuple[bool, str] | None = None
         self._health_cached_basis: str | None = None
         self._health_cached_at: float | None = None
@@ -718,7 +808,8 @@ class BitwardenCLIAdapter:
     def _check_op_liveness_locked(self) -> float | None:
         cancel_event = getattr(self, "_op_cancel_event", None)
         if cancel_event is not None and cancel_event.is_set():
-            raise RequestCancelledError("cancelled_before_write")
+            reason = getattr(self, "_op_cancel_reason", None) or "cancelled_before_write"
+            raise RequestCancelledError(reason)
         op_deadline = getattr(self, "_op_deadline", None)
         if op_deadline is not None:
             rem = op_deadline - self._clock.monotonic()
@@ -726,6 +817,353 @@ class BitwardenCLIAdapter:
                 raise VaultUnavailableError("read_timeout")
             return rem
         return None
+
+    def _vault_scope(self) -> str:
+        raw = (
+            f"{_normalize_url(self._config.vault_url)}\x00"
+            f"{self._config.vault_account.strip().lower()}"
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def _ledger_utc_iso(self) -> str:
+        return (
+            self._clock.utc_now()
+            .astimezone(timezone.utc)
+            .strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        )
+
+    def _validate_ledger_entries(
+        self, raw_entries: Any
+    ) -> list[dict[str, str]]:
+        if not isinstance(raw_entries, list):
+            raise ValueError("invalid_ledger_list")
+        validated: list[dict[str, str]] = []
+        for entry in raw_entries:
+            if (
+                not isinstance(entry, dict)
+                or set(entry.keys()) != _LEDGER_ENTRY_KEYS
+                or entry.get("kind") not in _LEDGER_KINDS
+                or not all(isinstance(v, str) and v for v in entry.values())
+            ):
+                raise ValueError("invalid_ledger_entry")
+            validated.append(
+                {
+                    "vault_scope": entry["vault_scope"],
+                    "kind": entry["kind"],
+                    "key": entry["key"],
+                    "request_id": entry["request_id"],
+                    "phase": entry["phase"],
+                    "status": entry["status"],
+                    "updated_at": entry["updated_at"],
+                }
+            )
+        return validated
+
+    def _load_mutation_ledger_locked(
+        self, *, create_dirs: bool = False
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        path = self._config.pending_mutations_path
+        try:
+            if create_dirs:
+                ensure_private_dir(self._config.home_dir)
+                ensure_private_dir(self._config.state_dir, root=self._config.home_dir)
+            else:
+                if self._config.home_dir.is_symlink() or self._config.state_dir.is_symlink():
+                    raise SecurityPathError("path", "symlink")
+                if not self._config.state_dir.exists():
+                    return [], []
+                validate_private_dir(self._config.state_dir, root=self._config.home_dir)
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                return [], []
+            validate_private_file(path, root=self._config.home_dir)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(path), flags)
+            try:
+                st = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or st.st_uid != os.geteuid()
+                    or (stat.S_IMODE(st.st_mode) & 0o077)
+                    or st.st_size > MAX_LEDGER_BYTES
+                ):
+                    raise ValueError("unsafe_or_oversized_ledger")
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_LEDGER_BYTES:
+                        raise ValueError("oversized_ledger")
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+            finally:
+                os.close(fd)
+            doc = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=_no_duplicate_json_keys,
+                parse_constant=_reject_nonfinite_json_constant,
+            )
+            if not isinstance(doc, dict) or set(doc.keys()) != {
+                "reservations",
+                "requests",
+            }:
+                raise ValueError("invalid_ledger_shape")
+            reservations = self._validate_ledger_entries(doc["reservations"])
+            requests = self._validate_ledger_entries(doc["requests"])
+            return reservations, requests
+        except (OSError, SecurityPathError, UnicodeError, ValueError, TypeError):
+            raise VaultUnavailableError("pending_mutation_ledger_failed") from None
+
+    def _save_mutation_ledger_locked(
+        self,
+        reservations: list[dict[str, str]],
+        requests: list[dict[str, str]],
+    ) -> None:
+        path = self._config.pending_mutations_path
+        bounded_requests = requests[-MAX_LEDGER_REQUEST_RECORDS:]
+        payload = (
+            json.dumps(
+                {"reservations": reservations, "requests": bounded_requests},
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            + b"\n"
+        )
+        try:
+            ensure_private_dir(self._config.home_dir)
+            ensure_private_dir(self._config.state_dir, root=self._config.home_dir)
+            atomic_write_private_file(path, payload, root=self._config.home_dir)
+        except (OSError, SecurityPathError):
+            raise VaultUnavailableError("pending_mutation_ledger_failed") from None
+
+    def _make_ledger_entry(
+        self,
+        *,
+        kind: Literal["item", "folder", "rename"],
+        key: str,
+        request_id: str,
+        phase: str,
+        status: str,
+    ) -> dict[str, str]:
+        return {
+            "vault_scope": self._vault_scope(),
+            "kind": kind,
+            "key": key,
+            "request_id": request_id,
+            "phase": phase,
+            "status": status,
+            "updated_at": self._ledger_utc_iso(),
+        }
+
+    @staticmethod
+    def _upsert_request_entry(
+        requests: list[dict[str, str]], entry: dict[str, str]
+    ) -> list[dict[str, str]]:
+        filtered = [r for r in requests if r["request_id"] != entry["request_id"]]
+        filtered.append(entry)
+        return filtered[-MAX_LEDGER_REQUEST_RECORDS:]
+
+    def _record_spawn_reservation_locked(
+        self,
+        *,
+        kind: Literal["item", "folder"],
+        key: str,
+        request_id: str,
+        phase: str,
+    ) -> None:
+        reservations, requests = self._load_mutation_ledger_locked(create_dirs=True)
+        entry = self._make_ledger_entry(
+            kind=kind,
+            key=key,
+            request_id=request_id,
+            phase=phase,
+            status="unresolved",
+        )
+        scope = entry["vault_scope"]
+        reservations = [
+            r
+            for r in reservations
+            if not (
+                r["vault_scope"] == scope and r["kind"] == kind and r["key"] == key
+            )
+        ]
+        reservations.append(dict(entry))
+        requests = self._upsert_request_entry(requests, dict(entry))
+        self._save_mutation_ledger_locked(reservations, requests)
+
+    def _resolve_reservation_locked(
+        self,
+        *,
+        kind: Literal["item", "folder"],
+        key: str,
+        request_entry: dict[str, str] | None = None,
+    ) -> None:
+        reservations, requests = self._load_mutation_ledger_locked(create_dirs=True)
+        scope = self._vault_scope()
+        reservations = [
+            r
+            for r in reservations
+            if not (
+                r["vault_scope"] == scope and r["kind"] == kind and r["key"] == key
+            )
+        ]
+        if request_entry is not None:
+            requests = self._upsert_request_entry(requests, request_entry)
+        self._save_mutation_ledger_locked(reservations, requests)
+
+    def _record_request_phase_locked(
+        self,
+        *,
+        kind: Literal["item", "folder", "rename"],
+        key: str,
+        request_id: str,
+        phase: str,
+        status: str,
+    ) -> None:
+        reservations, requests = self._load_mutation_ledger_locked(create_dirs=True)
+        entry = self._make_ledger_entry(
+            kind=kind,
+            key=key,
+            request_id=request_id,
+            phase=phase,
+            status=status,
+        )
+        requests = self._upsert_request_entry(requests, entry)
+        self._save_mutation_ledger_locked(reservations, requests)
+
+    def _has_unresolved_reservation_locked(
+        self, *, kind: Literal["item", "folder"], key: str
+    ) -> bool:
+        reservations, _requests = self._load_mutation_ledger_locked(create_dirs=False)
+        scope = self._vault_scope()
+        return any(
+            r["vault_scope"] == scope
+            and r["kind"] == kind
+            and r["key"] == key
+            and r["status"] == "unresolved"
+            for r in reservations
+        )
+
+    def _reconcile_live_items_locked(
+        self, live_norm_names: set[str], *, strict: bool = False
+    ) -> None:
+        if not live_norm_names:
+            return
+        try:
+            reservations, requests = self._load_mutation_ledger_locked(create_dirs=False)
+        except VaultUnavailableError:
+            if strict:
+                raise
+            return
+        if not reservations:
+            return
+        scope = self._vault_scope()
+        matched_req_ids: set[str] = set()
+        remaining: list[dict[str, str]] = []
+        for entry in reservations:
+            if (
+                entry["vault_scope"] == scope
+                and entry["kind"] == "item"
+                and entry["key"] in live_norm_names
+            ):
+                matched_req_ids.add(entry["request_id"])
+            else:
+                remaining.append(entry)
+        if len(remaining) == len(reservations):
+            return
+        ts = self._ledger_utc_iso()
+        updated_requests: list[dict[str, str]] = []
+        for req in requests:
+            if req["request_id"] in matched_req_ids and req["status"] == "unresolved":
+                req = dict(req, phase="item_reconciled", status="reconciled", updated_at=ts)
+            updated_requests.append(req)
+        try:
+            self._save_mutation_ledger_locked(remaining, updated_requests)
+        except VaultUnavailableError:
+            if strict:
+                raise
+
+    def _reconcile_live_folder_locked(self, *, strict: bool = False) -> None:
+        try:
+            reservations, requests = self._load_mutation_ledger_locked(create_dirs=False)
+        except VaultUnavailableError:
+            if strict:
+                raise
+            return
+        if not reservations:
+            return
+        scope = self._vault_scope()
+        matched_req_ids: set[str] = set()
+        remaining: list[dict[str, str]] = []
+        for entry in reservations:
+            if (
+                entry["vault_scope"] == scope
+                and entry["kind"] == "folder"
+                and entry["key"] == AGENT_FOLDER_RESERVATION_KEY
+            ):
+                matched_req_ids.add(entry["request_id"])
+            else:
+                remaining.append(entry)
+        if len(remaining) == len(reservations):
+            return
+        ts = self._ledger_utc_iso()
+        updated_requests: list[dict[str, str]] = []
+        for req in requests:
+            if req["request_id"] in matched_req_ids and req["status"] == "unresolved":
+                req = dict(
+                    req, phase="folder_reconciled", status="reconciled", updated_at=ts
+                )
+            updated_requests.append(req)
+        try:
+            self._save_mutation_ledger_locked(remaining, updated_requests)
+        except VaultUnavailableError:
+            if strict:
+                raise
+
+    def _run_bw_mutation_locked(
+        self,
+        args: list[str],
+        *,
+        timeout: float,
+        session: str | None,
+        input_bytes: bytes,
+        on_before_spawn: Callable[[], None],
+        on_never_spawned: Callable[[], None],
+    ) -> tuple[int, bytes, bytes]:
+        spawn_hook_ran = False
+
+        def _hook() -> None:
+            nonlocal spawn_hook_ran
+            if not spawn_hook_ran:
+                on_before_spawn()
+                spawn_hook_ran = True
+
+        custom_run_bw = "_run_bw" in self.__dict__
+        if custom_run_bw and getattr(self, "_profile", None) is None:
+            self._check_op_liveness_locked()
+            _hook()
+        else:
+            self._on_before_spawn = _hook
+        try:
+            rc, out, err = self._run_bw(
+                args,
+                timeout=timeout,
+                session=session,
+                input_bytes=input_bytes,
+            )
+            if not spawn_hook_ran:
+                _hook()
+            return rc, out, err
+        except VaultUnavailableError as exc:
+            if spawn_hook_ran and exc.reason == "bw_exec_failed":
+                on_never_spawned()
+            raise
+        finally:
+            self._on_before_spawn = None
 
     def _run_bw(
         self,
@@ -744,6 +1182,10 @@ class BitwardenCLIAdapter:
         rem = self._check_op_liveness_locked()
         if rem is not None and rem < timeout:
             timeout = rem
+        hook = getattr(self, "_on_before_spawn", None)
+        self._on_before_spawn = None
+        if hook is not None:
+            hook()
         spawn_err: VaultError | None = None
         try:
             rc, stdout, stderr = self._spawn_bw(
@@ -1130,6 +1572,11 @@ class BitwardenCLIAdapter:
                 by_name.setdefault(missing_id_name, []).append("")
             self._index = by_name
             self._index_built_at = self._clock.monotonic()
+        if self._sync_ok and live_names:
+            self._reconcile_live_items_locked(
+                {existing.strip().casefold() for existing in live_names},
+                strict=False,
+            )
         return summaries, live_names, idless_names
 
     def _list_summaries_locked(self, deadline: float) -> list[ItemSummary]:
@@ -1513,7 +1960,6 @@ class BitwardenCLIAdapter:
                 if produced is not None:
                     my_flight.result = produced
                     my_flight.basis = produced_basis
-                    self._health_cached_gen = my_flight.gen
                     self._health_cached_result = produced
                     self._health_cached_basis = produced_basis
                     self._health_cached_at = self._clock.monotonic()
@@ -1621,7 +2067,14 @@ class BitwardenCLIAdapter:
         deadline: float | None = None,
         arrival_monotonic: float | None = None,
         cancel_event: threading.Event | None = None,
+        request_id: str | None = None,
     ) -> str:
+        req_id = (
+            request_id
+            if isinstance(request_id, str) and request_id
+            else f"req_{secrets.token_hex(12)}"
+        )
+        wanted = item["name"].strip().casefold()
         if deadline is not None:
             effective_deadline = deadline
         else:
@@ -1631,12 +2084,14 @@ class BitwardenCLIAdapter:
             ) + timeout_seconds
         self._acquire_op_lock_until(effective_deadline, cancel_event=cancel_event)
         flock_fd: int | None = None
+        phase_state: dict[str, str] = {"phase": "pre_spawn"}
         try:
             flock_fd = self._acquire_profile_flock(
                 deadline=effective_deadline, cancel_event=cancel_event
             )
             self._op_deadline = effective_deadline
             self._op_cancel_event = cancel_event
+            self._op_cancel_reason = "cancelled_before_write"
             try:
                 try:
                     self._guard_before_bw_locked("create")
@@ -1662,19 +2117,99 @@ class BitwardenCLIAdapter:
                         effective_deadline,
                         prelisted_folder_id=existing_folder_id,
                         prelisted=True,
+                        request_id=req_id,
+                        item_key=wanted,
+                        phase_state=phase_state,
                     )
                     return self._spawn_create_item_locked(
                         item,
                         folder_id=folder_id,
                         deadline=effective_deadline,
                         folder_created=folder_created,
+                        request_id=req_id,
+                        item_key=wanted,
+                        phase_state=phase_state,
                     )
+                except RequestCancelledError as exc:
+                    cancel_phase = (
+                        "cancelled_after_folder_create"
+                        if phase_state["phase"] == "folder_created"
+                        or exc.reason == "cancelled_after_folder_create"
+                        else "cancelled_before_write"
+                    )
+                    try:
+                        self._record_request_phase_locked(
+                            kind="item",
+                            key=wanted,
+                            request_id=req_id,
+                            phase=cancel_phase,
+                            status="aborted",
+                        )
+                    except VaultUnavailableError:
+                        pass
+                    if exc.reason != cancel_phase:
+                        raise RequestCancelledError(cancel_phase) from None
+                    raise
                 except VaultLockedError as exc:
                     self._on_terminal_vault_locked(exc)
+                    if phase_state["phase"] == "folder_created":
+                        exc.mutation_phase = "aborted_after_folder_create"  # type: ignore[attr-defined]
+                        try:
+                            self._record_request_phase_locked(
+                                kind="item",
+                                key=wanted,
+                                request_id=req_id,
+                                phase="aborted_after_folder_create",
+                                status="aborted",
+                            )
+                        except VaultUnavailableError:
+                            pass
+                    elif phase_state["phase"] in ("folder_spawned", "item_spawned"):
+                        exc.mutation_phase = phase_state["phase"]  # type: ignore[attr-defined]
+                    raise
+                except VaultError as exc:
+                    if phase_state["phase"] == "folder_created":
+                        exc.mutation_phase = "aborted_after_folder_create"  # type: ignore[attr-defined]
+                        if not isinstance(exc, VaultLowDiskError):
+                            try:
+                                self._record_request_phase_locked(
+                                    kind="item",
+                                    key=wanted,
+                                    request_id=req_id,
+                                    phase="aborted_after_folder_create",
+                                    status="aborted",
+                                )
+                            except VaultUnavailableError:
+                                pass
+                    elif phase_state["phase"] in ("folder_spawned", "item_spawned"):
+                        exc.mutation_phase = phase_state["phase"]  # type: ignore[attr-defined]
+                    elif (
+                        phase_state["phase"] == "pre_spawn"
+                        and not isinstance(exc, VaultLowDiskError)
+                        and exc.reason
+                        not in ("pending_mutation_ledger_failed", "profile_guard_failed")
+                    ):
+                        pre_phase = (
+                            "blocked_pending_mutation"
+                            if exc.reason == "pending_mutation_unreconciled"
+                            else "pre_spawn"
+                        )
+                        try:
+                            self._record_request_phase_locked(
+                                kind="item",
+                                key=wanted,
+                                request_id=req_id,
+                                phase=pre_phase,
+                                status="aborted",
+                            )
+                        except VaultUnavailableError:
+                            pass
                     raise
             finally:
                 self._op_deadline = None
                 self._op_cancel_event = None
+                self._op_cancel_reason = None
+                self._on_before_spawn = None
                 self._invalidate_health_cache()
                 assert flock_fd is not None
                 self._release_profile_flock(flock_fd)
@@ -1687,14 +2222,23 @@ class BitwardenCLIAdapter:
         wanted = item["name"].strip().casefold()
         live_names = self._list_live_names_locked(deadline)
         try:
-            has_duplicate = any(
-                existing.strip().casefold() == wanted for existing in live_names
-            )
+            live_norm_names = {existing.strip().casefold() for existing in live_names}
         finally:
             del live_names
-        if has_duplicate:
+        self._reconcile_live_items_locked(live_norm_names, strict=True)
+        if wanted in live_norm_names:
             raise FileExistsError("duplicate_item")
-        return self._find_agent_folder_id_locked(deadline)
+        if self._has_unresolved_reservation_locked(kind="item", key=wanted):
+            raise VaultUnavailableError("pending_mutation_unreconciled")
+        existing_folder_id = self._find_agent_folder_id_locked(deadline)
+        if existing_folder_id is not None:
+            self._reconcile_live_folder_locked(strict=True)
+            return existing_folder_id
+        if self._has_unresolved_reservation_locked(
+            kind="folder", key=AGENT_FOLDER_RESERVATION_KEY
+        ):
+            raise VaultUnavailableError("pending_mutation_unreconciled")
+        return None
 
     def _find_agent_folder_id_locked(self, deadline: float) -> str | None:
         rc, out, err = self._run_bw(
@@ -1723,16 +2267,51 @@ class BitwardenCLIAdapter:
         folder_id = folder.get("id")
         if not isinstance(folder_id, str) or not folder_id.strip():
             raise VaultUnavailableError("invalid_folder")
+        if self._sync_ok:
+            self._reconcile_live_folder_locked(strict=False)
         return folder_id
 
-    def _create_agent_folder_locked(self, deadline: float) -> str:
+    def _create_agent_folder_locked(
+        self,
+        deadline: float,
+        *,
+        request_id: str,
+        item_key: str,
+        phase_state: dict[str, str],
+    ) -> str:
         self._invalidate_vault_caches_locked()
+
+        def _before_spawn() -> None:
+            self._record_spawn_reservation_locked(
+                kind="folder",
+                key=AGENT_FOLDER_RESERVATION_KEY,
+                request_id=request_id,
+                phase="folder_spawned",
+            )
+            phase_state["phase"] = "folder_spawned"
+
+        def _never_spawned() -> None:
+            phase_state["phase"] = "pre_spawn"
+            self._resolve_reservation_locked(
+                kind="folder",
+                key=AGENT_FOLDER_RESERVATION_KEY,
+                request_entry=self._make_ledger_entry(
+                    kind="folder",
+                    key=AGENT_FOLDER_RESERVATION_KEY,
+                    request_id=request_id,
+                    phase="pre_spawn",
+                    status="aborted",
+                ),
+            )
+
         try:
-            rc, folder_out, folder_err = self._run_bw(
+            rc, folder_out, folder_err = self._run_bw_mutation_locked(
                 ["create", "folder", "--nointeraction"],
                 timeout=self._step_timeout(deadline, BW_EDIT_TIMEOUT),
                 session=self._session,
                 input_bytes=_encode_bw_payload({"name": "agent-created"}),
+                on_before_spawn=_before_spawn,
+                on_never_spawned=_never_spawned,
             )
         except (VaultLowDiskError, RequestCancelledError):
             raise
@@ -1754,30 +2333,34 @@ class BitwardenCLIAdapter:
             raise VaultUnavailableError("create_operation_failed")
 
         try:
-            folder = parse_bw_json(
-                folder_out, expected_start="{", decode_errors="strict"
+            folder_id = _parse_strict_bw_create_object(
+                folder_out,
+                expected_name="agent-created",
+                expected_object="folder",
             )
-        except Exception as exc:
+        except Exception:
             self._sync_ok = False
             self._sync_timed_out = False
             self._invalidate_vault_caches_locked()
             self._last_health_state = "vault_unavailable"
-            raise VaultUnavailableError("create_malformed_response") from exc
+            raise VaultUnavailableError("create_malformed_response") from None
         finally:
             del folder_out, folder_err
 
-        if (
-            not isinstance(folder, dict)
-            or folder.get("name") not in (None, "agent-created")
-            or not isinstance(folder.get("id"), str)
-            or not folder["id"].strip()
-        ):
-            self._sync_ok = False
-            self._sync_timed_out = False
-            self._invalidate_vault_caches_locked()
-            self._last_health_state = "vault_unavailable"
-            raise VaultUnavailableError("create_malformed_response")
-        return folder["id"]
+        self._resolve_reservation_locked(
+            kind="folder",
+            key=AGENT_FOLDER_RESERVATION_KEY,
+            request_entry=self._make_ledger_entry(
+                kind="item",
+                key=item_key,
+                request_id=request_id,
+                phase="folder_created",
+                status="in_progress",
+            ),
+        )
+        phase_state["phase"] = "folder_created"
+        self._op_cancel_reason = "cancelled_after_folder_create"
+        return folder_id
 
     def _resolve_agent_folder_id_locked(
         self,
@@ -1785,6 +2368,9 @@ class BitwardenCLIAdapter:
         *,
         prelisted_folder_id: str | None = None,
         prelisted: bool = False,
+        request_id: str,
+        item_key: str,
+        phase_state: dict[str, str],
     ) -> str:
         existing = (
             prelisted_folder_id
@@ -1793,7 +2379,12 @@ class BitwardenCLIAdapter:
         )
         if existing is not None:
             return existing
-        return self._create_agent_folder_locked(deadline)
+        return self._create_agent_folder_locked(
+            deadline,
+            request_id=request_id,
+            item_key=item_key,
+            phase_state=phase_state,
+        )
 
     def _spawn_create_item_locked(
         self,
@@ -1802,6 +2393,9 @@ class BitwardenCLIAdapter:
         folder_id: str,
         deadline: float,
         folder_created: bool = False,
+        request_id: str,
+        item_key: str,
+        phase_state: dict[str, str],
     ) -> str:
         payload = dict(item, folderId=folder_id)
         encoded = _encode_bw_payload(payload)
@@ -1809,12 +2403,43 @@ class BitwardenCLIAdapter:
         # Always drop the name->UUID index across and after bw create item so no
         # caller can resolve through an unverified in-place entry.
         self._invalidate_vault_caches_locked()
+
+        def _before_spawn() -> None:
+            self._record_spawn_reservation_locked(
+                kind="item",
+                key=item_key,
+                request_id=request_id,
+                phase="item_spawned",
+            )
+            phase_state["phase"] = "item_spawned"
+
+        def _never_spawned() -> None:
+            revert_phase = (
+                "aborted_after_folder_create" if folder_created else "pre_spawn"
+            )
+            phase_state["phase"] = (
+                "folder_created" if folder_created else "pre_spawn"
+            )
+            self._resolve_reservation_locked(
+                kind="item",
+                key=item_key,
+                request_entry=self._make_ledger_entry(
+                    kind="item",
+                    key=item_key,
+                    request_id=request_id,
+                    phase=revert_phase,
+                    status="aborted",
+                ),
+            )
+
         try:
-            rc, create_out, create_err = self._run_bw(
+            rc, create_out, create_err = self._run_bw_mutation_locked(
                 ["create", "item", "--nointeraction"],
                 timeout=self._step_timeout(deadline, BW_EDIT_TIMEOUT),
                 session=self._session,
                 input_bytes=encoded,
+                on_before_spawn=_before_spawn,
+                on_never_spawned=_never_spawned,
             )
         except (VaultLowDiskError, RequestCancelledError):
             if folder_created:
@@ -1841,34 +2466,36 @@ class BitwardenCLIAdapter:
             self._last_health_state = "vault_unavailable"
             raise VaultUnavailableError("create_operation_failed")
 
-        created_doc: Any = None
+        expected_type = item.get("type") if isinstance(item.get("type"), int) else None
         try:
-            try:
-                created_doc = parse_bw_json(
-                    create_out, expected_start="{", decode_errors="strict"
-                )
-            except Exception as exc:
-                self._sync_ok = False
-                self._sync_timed_out = False
-                self._invalidate_vault_caches_locked()
-                self._last_health_state = "vault_unavailable"
-                raise VaultUnavailableError("create_malformed_response") from exc
-            if (
-                not isinstance(created_doc, dict)
-                or created_doc.get("name") not in (None, item["name"])
-                or not isinstance(created_doc.get("id"), str)
-                or not created_doc["id"].strip()
-            ):
-                self._sync_ok = False
-                self._sync_timed_out = False
-                self._invalidate_vault_caches_locked()
-                self._last_health_state = "vault_unavailable"
-                raise VaultUnavailableError("create_malformed_response")
-            return created_doc["id"]
+            created_id = _parse_strict_bw_create_object(
+                create_out,
+                expected_name=item["name"],
+                expected_item_type=expected_type,
+                expected_object="item",
+            )
+        except Exception:
+            self._sync_ok = False
+            self._sync_timed_out = False
+            self._invalidate_vault_caches_locked()
+            self._last_health_state = "vault_unavailable"
+            raise VaultUnavailableError("create_malformed_response") from None
         finally:
             del create_out, create_err
-            if isinstance(created_doc, dict):
-                self._release_item(created_doc)
+
+        self._resolve_reservation_locked(
+            kind="item",
+            key=item_key,
+            request_entry=self._make_ledger_entry(
+                kind="item",
+                key=item_key,
+                request_id=request_id,
+                phase="item_created",
+                status="committed",
+            ),
+        )
+        phase_state["phase"] = "item_created"
+        return created_id
 
     def rename_item(
         self,
@@ -1880,6 +2507,7 @@ class BitwardenCLIAdapter:
         item_id: str | None = None,
         deadline: float | None = None,
         cancel_event: threading.Event | None = None,
+        request_id: str | None = None,
     ) -> dict[str, str]:
         """Rename exactly one live item, changing nothing but its name.
 
@@ -1890,6 +2518,11 @@ class BitwardenCLIAdapter:
         immediately invalidated before post-edit reconciliation runs, and the
         edit is never retried.
         """
+        req_id = (
+            request_id
+            if isinstance(request_id, str) and request_id
+            else f"req_{secrets.token_hex(12)}"
+        )
         effective_deadline = (
             (self._clock.monotonic() + timeout_seconds) if deadline is None else deadline
         )
@@ -1898,6 +2531,7 @@ class BitwardenCLIAdapter:
         pinned_state: dict[str, Any] = {
             "target_id": item_id,
             "edit_spawned": False,
+            "edit_committed": False,
         }
         try:
             flock_fd = self._acquire_profile_flock(
@@ -1905,6 +2539,7 @@ class BitwardenCLIAdapter:
             )
             self._op_deadline = effective_deadline
             self._op_cancel_event = cancel_event
+            self._op_cancel_reason = "cancelled_before_write"
             try:
                 try:
                     self._ensure_session_locked(effective_deadline)
@@ -1920,6 +2555,7 @@ class BitwardenCLIAdapter:
                             match_username=match_username,
                             item_id=item_id,
                             pinned_state=pinned_state,
+                            request_id=req_id,
                         )
                     except VaultLockedError:
                         if pinned_state["edit_spawned"]:
@@ -1933,6 +2569,7 @@ class BitwardenCLIAdapter:
                             match_username=match_username,
                             item_id=item_id,
                             pinned_state=pinned_state,
+                            request_id=req_id,
                         )
 
                     # Edit succeeded: immediately invalidate pre-edit freshness and
@@ -1943,17 +2580,55 @@ class BitwardenCLIAdapter:
                     self._invalidate_vault_caches_locked()
                     self._op_cancel_event = None
                     try:
-                        self._sync_locked(effective_deadline)
-                    except VaultLockedError:
-                        self._recover_once_locked(effective_deadline)
-                        self._sync_locked(effective_deadline)
+                        try:
+                            self._sync_locked(effective_deadline)
+                        except VaultLockedError:
+                            self._recover_once_locked(effective_deadline)
+                            self._sync_locked(effective_deadline)
+                    except VaultError as exc:
+                        exc.mutation_phase = "edit_committed_refresh_failed"  # type: ignore[attr-defined]
+                        if not isinstance(exc, VaultLowDiskError):
+                            try:
+                                self._record_request_phase_locked(
+                                    kind="rename",
+                                    key=target_id,
+                                    request_id=req_id,
+                                    phase="edit_committed_refresh_failed",
+                                    status="committed",
+                                )
+                            except VaultUnavailableError:
+                                pass
+                        raise
+                    self._record_request_phase_locked(
+                        kind="rename",
+                        key=target_id,
+                        request_id=req_id,
+                        phase="edit_reconciled",
+                        status="committed",
+                    )
                     return {"item_id": target_id, "old_name": name, "new_name": new_name}
                 except VaultLockedError as exc:
                     self._on_terminal_vault_locked(exc)
+                    if (
+                        pinned_state["edit_spawned"]
+                        and not pinned_state["edit_committed"]
+                        and not getattr(exc, "mutation_phase", None)
+                    ):
+                        exc.mutation_phase = "edit_spawned"  # type: ignore[attr-defined]
+                    raise
+                except VaultError as exc:
+                    if (
+                        pinned_state["edit_spawned"]
+                        and not pinned_state["edit_committed"]
+                        and not getattr(exc, "mutation_phase", None)
+                    ):
+                        exc.mutation_phase = "edit_spawned"  # type: ignore[attr-defined]
                     raise
             finally:
                 self._op_deadline = None
                 self._op_cancel_event = None
+                self._op_cancel_reason = None
+                self._on_before_spawn = None
                 self._invalidate_health_cache()
                 assert flock_fd is not None
                 self._release_profile_flock(flock_fd)
@@ -1969,19 +2644,25 @@ class BitwardenCLIAdapter:
         match_username: str | None,
         item_id: str | None,
         pinned_state: dict[str, Any],
+        request_id: str,
     ) -> str:
         summaries, _live_names, idless_names = self._list_items_locked(deadline)
         try:
-            pinned_id = pinned_state.get("target_id")
-            if pinned_id is None:
+            if item_id is None:
                 _check_no_idless_match(summaries, idless_names, name=name)
                 target = select_named_item(
                     summaries, name=name, match_username=match_username
                 )
-                target_id = target.item_id
-                pinned_state["target_id"] = target_id
+                pinned_id = pinned_state.get("target_id")
+                if pinned_id is None:
+                    target_id = target.item_id
+                    pinned_state["target_id"] = target_id
+                else:
+                    if target.item_id != pinned_id:
+                        raise ItemNotFoundError("item_not_found")
+                    target_id = pinned_id
             else:
-                target_id = pinned_id
+                target_id = item_id
 
             wanted = new_name.strip().casefold()
             if any(
@@ -2013,13 +2694,35 @@ class BitwardenCLIAdapter:
         # A mutation is about to be attempted: the name->UUID index must not
         # outlive it, whether the edit succeeds, fails, or the session drops.
         self._invalidate_vault_caches_locked()
-        pinned_state["edit_spawned"] = True
+
+        def _before_spawn() -> None:
+            pinned_state["edit_spawned"] = True
+            self._record_request_phase_locked(
+                kind="rename",
+                key=target_id,
+                request_id=request_id,
+                phase="edit_spawned",
+                status="unresolved",
+            )
+
+        def _never_spawned() -> None:
+            pinned_state["edit_spawned"] = False
+            self._record_request_phase_locked(
+                kind="rename",
+                key=target_id,
+                request_id=request_id,
+                phase="pre_spawn",
+                status="aborted",
+            )
+
         try:
-            rc, edit_stdout, edit_stderr = self._run_bw(
+            rc, edit_stdout, edit_stderr = self._run_bw_mutation_locked(
                 ["edit", "item", target_id, "--nointeraction"],
                 timeout=self._step_timeout(deadline, BW_EDIT_TIMEOUT),
                 session=self._session,
                 input_bytes=encoded,
+                on_before_spawn=_before_spawn,
+                on_never_spawned=_never_spawned,
             )
         except (VaultLowDiskError, RequestCancelledError):
             raise
@@ -2041,6 +2744,14 @@ class BitwardenCLIAdapter:
             self._last_health_state = "vault_unavailable"
             raise VaultUnavailableError("edit_operation_failed")
         del edit_stdout, edit_stderr
+        pinned_state["edit_committed"] = True
+        self._record_request_phase_locked(
+            kind="rename",
+            key=target_id,
+            request_id=request_id,
+            phase="edit_committed",
+            status="committed",
+        )
         return target_id
 
     def list_items(
@@ -2117,6 +2828,14 @@ class BitwardenCLIAdapter:
                 and isinstance(entry.get("name"), str)
             ):
                 names[entry["id"]] = entry["name"]
+        if kind == "folders" and self._sync_ok:
+            agent_matches = [
+                fid
+                for fid, fname in names.items()
+                if fname == "agent-created" and fid.strip()
+            ]
+            if len(agent_matches) == 1:
+                self._reconcile_live_folder_locked(strict=False)
         return names
 
     def start_background_sync(self) -> None:
@@ -2245,6 +2964,8 @@ class FakeVaultAdapter:
     with backoff, sync sharing, and cache-vs-upstream behavior without touching real bw.
     """
 
+    _accepts_request_id: bool = True
+
     def __init__(
         self,
         *,
@@ -2278,7 +2999,6 @@ class FakeVaultAdapter:
         self._health_sf_lock = threading.Lock()
         self._health_in_flight: _HealthProbeFlight | None = None
         self._health_probe_gen: int = 0
-        self._health_cached_gen: int = 0
         self._health_cached_result: tuple[bool, str] | None = None
         self._health_cached_at: float | None = None
         self.health_probe_count: int = 0
@@ -2603,7 +3323,6 @@ class FakeVaultAdapter:
             with self._health_sf_lock:
                 if produced is not None:
                     my_flight.result = produced
-                    self._health_cached_gen = my_flight.gen
                     self._health_cached_result = produced
                     self._health_cached_at = self._clock.monotonic()
                 self._health_in_flight = None
@@ -2707,6 +3426,7 @@ class FakeVaultAdapter:
         item_id: str | None = None,
         deadline: float | None = None,
         cancel_event: threading.Event | None = None,
+        request_id: str | None = None,
     ) -> dict[str, str]:
         effective_deadline = (
             (self._clock.monotonic() + timeout_seconds) if deadline is None else deadline

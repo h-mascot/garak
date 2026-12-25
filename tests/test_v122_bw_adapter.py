@@ -64,7 +64,7 @@ elif a[0] == "get":
     print(json.dumps(matches[0]))
 elif a[0] == "create":
     obj = json.loads(base64.b64decode(stdin))
-    obj["id"] = "created-" + str(len(state[a[1] + "s"]) + 1)
+    obj["id"] = "aaaaaaaa-aaaa-4aaa-8aaa-%012x" % (len(state[a[1] + "s"]) + 1)
     state[a[1] + "s"].append(obj)
     save()
     print(json.dumps(obj))
@@ -727,4 +727,165 @@ def test_get_item_not_found_marker_is_a_404_not_a_503(short_home: Path):
     with pytest.raises(ItemNotFoundError):
         _get(adapter, "apple.com", item_id=fx.uuid(777))
     assert _get(adapter, "Amex UK", item_id=fx.ID_AMEX) == fx.PW_AMEX
+
+
+def test_round4_important1_pre_edit_recovery_rechecks_source_ambiguity_and_idless_collision(
+    short_home: Path,
+):
+    """Round 4 IMPORTANT 1 (I4 pre-edit recovery on name-based rename) + NIT:
+    - During pre-edit recovery (when `bw get item A` loses session before `bw edit`), an originally
+      name-based rename MUST re-run full source ambiguity, ID-less collision, and username selection,
+      and require the sole selected ID to equal `pinned_id`.
+    - Retaining `A` + adding an ID-less live row with the same source name aborts with `AmbiguousMatchError`
+      and ZERO edits!
+    - Retaining `A` + adding a second valid live row `B` with the same source name aborts with
+      `AmbiguousMatchError` and ZERO edits!
+    - Removing `A` + leaving a lone ID-less live row aborts with `VaultMalformedResponseError` and ZERO edits!
+    - Username shift selecting `B != pinned_id` while `A` still exists aborts with `ItemNotFoundError` and ZERO edits!
+    - Explicit `item_id` rename is unaffected by same-name siblings during pre-edit recovery.
+    - Unused `_health_cached_gen` attribute is absent on both `BitwardenCLIAdapter` and `FakeVaultAdapter`.
+    """
+    from garak.errors import VaultMalformedResponseError
+    from garak.vault import FakeVaultAdapter
+
+    root = short_home.parent
+    state = root / "r4-i4-rename-vault.json"
+    calls = root / "r4-i4-rename-calls.jsonl"
+    binary = root / "fake-bw-r4-i4-rename"
+    config = GarakConfig(
+        home_dir=short_home,
+        listeners=(ListenerAddress("127.0.0.1", 18110),),
+        allowed_peers=frozenset({"127.0.0.1"}),
+        bw_binary=str(binary),
+        vault_url="https://127.0.0.1:8443",
+        vault_account="fixture@example.invalid",
+        min_free_disk_bytes=0,
+    )
+    id_a = fx.uuid(981)
+    id_b = fx.uuid(982)
+    binary.write_text(
+        f'''#!/usr/bin/env python3
+import base64, json, sys
+state_path = {str(state)!r}
+calls_path = {str(calls)!r}
+st = json.load(open(state_path, encoding="utf-8"))
+a = sys.argv[1:]
+stdin = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+with open(calls_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(a) + "\\n")
+if a[0] == "status":
+    print(json.dumps({{"serverUrl": {config.vault_url!r}, "userEmail": {config.vault_account!r}, "status": "locked"}}))
+elif a[0] == "unlock":
+    print("fixture-session-r4")
+elif a[0] == "sync":
+    print("Syncing complete.")
+elif a[0] == "list":
+    print(json.dumps(st[a[1]]))
+elif a[0] == "get":
+    mutation = st.get("on_first_get")
+    if mutation and a[2] == {id_a!r}:
+        st["on_first_get"] = None
+        if mutation == "retain_a_and_add_idless":
+            st["items"].append({{"id": "", "type": 1, "name": "target-svc", "login": {{"username": "other", "password": "pw-idless"}}}})
+        elif mutation == "retain_a_and_add_valid_b":
+            st["items"].append({{"id": {id_b!r}, "type": 1, "name": "target-svc", "login": {{"username": "u", "password": "pw-b"}}}})
+        elif mutation == "replace_a_with_lone_idless":
+            st["items"] = [{{"type": 1, "name": "target-svc", "login": {{"username": "u", "password": "pw-idless"}}}}]
+        elif mutation == "shift_username_to_b":
+            for it in st["items"]:
+                if it.get("id") == {id_a!r}:
+                    it["login"]["username"] = "moved-away"
+            st["items"].append({{"id": {id_b!r}, "type": 1, "name": "target-svc", "login": {{"username": "u", "password": "pw-b"}}}})
+        json.dump(st, open(state_path, "w"))
+        print("Vault is locked.", file=sys.stderr)
+        sys.exit(1)
+    matches = [it for it in st["items"] if it.get("id") == a[2]]
+    if not matches:
+        print("Not found.", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(matches[0]))
+elif a[0] == "edit":
+    obj = json.loads(base64.b64decode(stdin))
+    obj["id"] = a[2]
+    st["items"] = [obj if it.get("id") == a[2] else it for it in st["items"]]
+    json.dump(st, open(state_path, "w"))
+    print(json.dumps(obj))
+else:
+    sys.exit(1)
+''',
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+    master = FakeMasterProvider(master="fixture-master")
+    adapter = BitwardenCLIAdapter(config, master)
+    fake_adapter = FakeVaultAdapter(master_provider=master, expected_master="fixture-master")
+    assert not hasattr(adapter, "_health_cached_gen")
+    assert not hasattr(fake_adapter, "_health_cached_gen")
+
+    # 1. Retain A + add an ID-less live row with the same source name during pre-edit recovery -> AmbiguousMatchError, 0 edits!
+    state.write_text(json.dumps({
+        "items": [{"id": id_a, "type": 1, "name": "target-svc", "login": {"username": "u", "password": "pw-a"}}],
+        "folders": [],
+        "on_first_get": "retain_a_and_add_idless",
+    }))
+    calls.write_text("")
+    with pytest.raises(AmbiguousMatchError) as exc_idless:
+        adapter.rename_item(name="target-svc", new_name="renamed-svc", timeout_seconds=20.0)
+    assert exc_idless.value.reason == "ambiguous"
+    recorded_1 = [json.loads(ln) for ln in calls.read_text().splitlines()]
+    assert sum(cmd[0] == "list" for cmd in recorded_1) == 2
+    assert sum(cmd[0] == "get" for cmd in recorded_1) == 1  # aborts on second list before second get/edit!
+    assert not any(cmd[0] == "edit" for cmd in recorded_1)
+    assert next(it for it in json.loads(state.read_text())["items"] if it.get("id") == id_a)["name"] == "target-svc"
+
+    # 2. Retain A + add valid B with same source name & username during pre-edit recovery -> AmbiguousMatchError, 0 edits!
+    state.write_text(json.dumps({
+        "items": [{"id": id_a, "type": 1, "name": "target-svc", "login": {"username": "u", "password": "pw-a"}}],
+        "folders": [],
+        "on_first_get": "retain_a_and_add_valid_b",
+    }))
+    calls.write_text("")
+    with pytest.raises(AmbiguousMatchError) as exc_amb:
+        adapter.rename_item(name="target-svc", new_name="renamed-svc", match_username="u", timeout_seconds=20.0)
+    assert exc_amb.value.reason == "ambiguous_item"
+    assert not any(json.loads(ln)[0] == "edit" for ln in calls.read_text().splitlines())
+
+    # 3. Replace A with lone ID-less live row during pre-edit recovery -> VaultMalformedResponseError, 0 edits!
+    state.write_text(json.dumps({
+        "items": [{"id": id_a, "type": 1, "name": "target-svc", "login": {"username": "u", "password": "pw-a"}}],
+        "folders": [],
+        "on_first_get": "replace_a_with_lone_idless",
+    }))
+    calls.write_text("")
+    with pytest.raises(VaultMalformedResponseError):
+        adapter.rename_item(name="target-svc", new_name="renamed-svc", timeout_seconds=20.0)
+    assert not any(json.loads(ln)[0] == "edit" for ln in calls.read_text().splitlines())
+
+    # 4. Retain A (username shifted away) + add B matching `match_username="u"` -> selected B != pinned A -> ItemNotFoundError, 0 edits!
+    state.write_text(json.dumps({
+        "items": [{"id": id_a, "type": 1, "name": "target-svc", "login": {"username": "u", "password": "pw-a"}}],
+        "folders": [],
+        "on_first_get": "shift_username_to_b",
+    }))
+    calls.write_text("")
+    with pytest.raises(ItemNotFoundError):
+        adapter.rename_item(name="target-svc", new_name="renamed-svc", match_username="u", timeout_seconds=20.0)
+    assert not any(json.loads(ln)[0] == "edit" for ln in calls.read_text().splitlines())
+
+    # 5. Explicit `item_id=id_a` request differs from name-based lookup and renames `id_a` cleanly even if an ID-less sibling appears.
+    state.write_text(json.dumps({
+        "items": [{"id": id_a, "type": 1, "name": "target-svc", "login": {"username": "u", "password": "pw-a"}}],
+        "folders": [],
+        "on_first_get": "retain_a_and_add_idless",
+    }))
+    calls.write_text("")
+    res_exp = adapter.rename_item(
+        name="target-svc",
+        new_name="renamed-explicit",
+        item_id=id_a,
+        timeout_seconds=20.0,
+    )
+    assert res_exp["item_id"] == id_a
+    assert sum(json.loads(ln)[0] == "edit" for ln in calls.read_text().splitlines()) == 1
+
 

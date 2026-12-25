@@ -1482,7 +1482,6 @@ class GarakService:
         role = None
         name = None
         item_type = None
-        created_item_id: str | None = None
         def finish(
             status: int,
             reason: str,
@@ -1502,8 +1501,6 @@ class GarakService:
                 "outcome": outcome,
                 "role": role,
             }
-            if isinstance(created_item_id, str) and created_item_id:
-                extra["item_id"] = created_item_id
             if extra_fields:
                 extra.update(extra_fields)
             record = self._base_audit(request_id=request_id, operation="secret_create", result=outcome,
@@ -1620,16 +1617,27 @@ class GarakService:
                         if vault_clock is None or vault_clock is self.clock
                         else None
                     )
-                    created_result = self.vault.create_item(
-                        item,
-                        timeout_seconds=remaining,
-                        deadline=vault_deadline,
-                        cancel_event=cancel_event,
-                    )
-                    if isinstance(created_result, str) and created_result:
-                        created_item_id = created_result
-        except RequestCancelledError:
-            return finish(499, "cancelled_before_write")
+                    create_kw: dict[str, Any] = {
+                        "timeout_seconds": remaining,
+                        "deadline": vault_deadline,
+                        "cancel_event": cancel_event,
+                    }
+                    if getattr(self.vault, "_accepts_request_id", False):
+                        create_kw["request_id"] = request_id
+                    self.vault.create_item(item, **create_kw)
+        except RequestCancelledError as exc:
+            cancel_reason = (
+                exc.reason
+                if exc.reason
+                in ("cancelled_before_write", "cancelled_after_folder_create")
+                else "cancelled_before_write"
+            )
+            extra_cancel = (
+                {"mutation_phase": cancel_reason}
+                if cancel_reason == "cancelled_after_folder_create"
+                else None
+            )
+            return finish(499, cancel_reason, extra_fields=extra_cancel)
         except FileExistsError:
             return finish(409, "conflict")
         except VaultError as exc:
@@ -1638,10 +1646,17 @@ class GarakService:
                 "bw_timeout",
                 "profile_guard_failed",
                 "create_malformed_response",
+                "pending_mutation_unreconciled",
+                "pending_mutation_ledger_failed",
             )
             reason = exc.reason if exc.reason in preserved_reasons else exc.health_state
-            extra_err = {"vault_reason": exc.reason} if exc.reason != reason else None
-            return finish(503, reason, extra_fields=extra_err)
+            extra_err: dict[str, Any] = {}
+            if exc.reason != reason:
+                extra_err["vault_reason"] = exc.reason
+            mutation_phase = getattr(exc, "mutation_phase", None)
+            if isinstance(mutation_phase, str) and mutation_phase:
+                extra_err["mutation_phase"] = mutation_phase
+            return finish(503, reason, extra_fields=extra_err or None)
         except StateUnavailableError:
             return finish(503, "state_unavailable")
         return finish(201, "created")
@@ -2418,6 +2433,7 @@ class GarakService:
             public_code: str | None = None,
             candidates: list[dict[str, Any]] | None = None,
             retry_after: int | None = None,
+            extra_fields: dict[str, Any] | None = None,
         ) -> HttpResponse:
             if status == 200:
                 result, outcome = "ok", "renamed"
@@ -2435,6 +2451,8 @@ class GarakService:
                 # Structured 409: id/username/type only, capped at 25.  Audit
                 # records the count, never a username.
                 body, extra["candidate_count"] = ambiguous_item_body(request_id, candidates)
+            if extra_fields:
+                extra.update(extra_fields)
             audited = self._safe_audit(
                 self._base_audit(
                     request_id=request_id,
@@ -2614,15 +2632,18 @@ class GarakService:
                         if vault_clock is None or vault_clock is self.clock
                         else None
                     )
-                    result = self.vault.rename_item(
-                        name=name,
-                        new_name=new_name,
-                        match_username=request.match_username,
-                        item_id=request.item_id,
-                        timeout_seconds=remaining,
-                        deadline=vault_deadline,
-                        cancel_event=cancel_event,
-                    )
+                    rename_kw: dict[str, Any] = {
+                        "name": name,
+                        "new_name": new_name,
+                        "match_username": request.match_username,
+                        "item_id": request.item_id,
+                        "timeout_seconds": remaining,
+                        "deadline": vault_deadline,
+                        "cancel_event": cancel_event,
+                    }
+                    if getattr(self.vault, "_accepts_request_id", False):
+                        rename_kw["request_id"] = request_id
+                    result = self.vault.rename_item(**rename_kw)
             except RequestCancelledError:
                 return finish(499, "cancelled_before_write")
             except ItemNotFoundError as exc:
@@ -2632,8 +2653,23 @@ class GarakService:
             except (TargetNameExistsError, FileExistsError):
                 return finish(409, "target_name_exists")
             except VaultError as exc:
+                mutation_phase = getattr(exc, "mutation_phase", None)
+                if mutation_phase == "edit_committed_refresh_failed":
+                    return finish(
+                        503,
+                        "edit_committed_refresh_failed",
+                        extra_fields={
+                            "mutation_phase": "edit_committed_refresh_failed",
+                            "vault_reason": exc.reason,
+                        },
+                    )
                 reason = "read_timeout" if exc.reason == "read_timeout" else exc.health_state
-                return finish(503, reason)
+                extra_rename = (
+                    {"mutation_phase": mutation_phase}
+                    if isinstance(mutation_phase, str) and mutation_phase
+                    else None
+                )
+                return finish(503, reason, extra_fields=extra_rename)
         assert result is not None
         renamed_item_id = result["item_id"]
         return finish(200, "ok")
