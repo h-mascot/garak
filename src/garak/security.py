@@ -13,6 +13,7 @@ import socket
 import stat
 import struct
 import sys
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -20,6 +21,17 @@ from garak.errors import SecurityPathError
 
 KEY_ID_PREFIX = "gk_"
 KEY_SECRET_BYTES = 32  # 256-bit cryptographically random secret
+_LIBSYSTEM_LOCK = threading.Lock()
+_LIBSYSTEM: ctypes.CDLL | None = None
+
+
+def _get_darwin_libsystem() -> ctypes.CDLL:
+    global _LIBSYSTEM
+    if _LIBSYSTEM is None:
+        with _LIBSYSTEM_LOCK:
+            if _LIBSYSTEM is None:
+                _LIBSYSTEM = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    return _LIBSYSTEM
 
 
 class AtomicWritePostReplaceError(OSError):
@@ -269,7 +281,7 @@ def compute_name_digest(verifier_key: bytes, raw_name: str) -> str:
 def get_unix_peer_uid(conn: socket.socket) -> int:
     """Return the kernel peer effective UID for a connected Unix domain socket."""
     if sys.platform == "darwin":
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc = _get_darwin_libsystem()
         uid = ctypes.c_uint32()
         gid = ctypes.c_uint32()
         rc = libc.getpeereid(conn.fileno(), ctypes.byref(uid), ctypes.byref(gid))

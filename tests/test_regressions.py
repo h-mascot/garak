@@ -301,3 +301,170 @@ def test_hermes_fetch_works_in_posix_dash_if_installed(tmp_path: Path):
         )
         assert result.returncode == 0
         assert result.stdout == b""
+
+
+def test_disconnect_monitor_detects_eof_and_wakes_immediately_without_50ms_stall():
+    import socket
+    from garak.http_server import _DisconnectMonitor, _start_disconnect_watcher
+
+    monitor = _DisconnectMonitor()
+    try:
+        # 1. Normal completion unregisters immediately (far below the old 50ms select stall).
+        s1, s2 = socket.socketpair()
+        try:
+            t0 = time.monotonic()
+            with monitor.watch(s1) as cancel_event:
+                assert not cancel_event.is_set()
+            elapsed = time.monotonic() - t0
+            assert not cancel_event.is_set()
+            assert elapsed < 0.04
+        finally:
+            s1.close()
+            s2.close()
+
+        # 2. Peer EOF triggers cancel_event promptly.
+        s1, s2 = socket.socketpair()
+        try:
+            with monitor.watch(s1) as cancel_event:
+                s2.close()
+                assert cancel_event.wait(timeout=1.0)
+        finally:
+            s1.close()
+            try:
+                s2.close()
+            except OSError:
+                pass
+    finally:
+        monitor.stop()
+
+    # 3. Standalone wakeup-pipe fallback also exits promptly without stalling 50ms
+    # and never writes to a closed/reused fd if stop_ev.set() is called after EOF.
+    s1, s2 = socket.socketpair()
+    try:
+        cancel_ev, stop_ev, thread = _start_disconnect_watcher(s1)
+        t0 = time.monotonic()
+        stop_ev.set()
+        thread.join(timeout=1.0)
+        assert not thread.is_alive()
+        assert not cancel_ev.is_set()
+        assert (time.monotonic() - t0) < 0.04
+    finally:
+        s1.close()
+        s2.close()
+
+    # 4. EOF closes fallback pipes; subsequent stop_ev.set() must not inject bytes
+    # into a newly opened replacement pipe sharing the recycled fd.
+    s1, s2 = socket.socketpair()
+    r_rep = w_rep = None
+    try:
+        cancel_ev, stop_ev, thread = _start_disconnect_watcher(s1)
+        s2.close()
+        assert cancel_ev.wait(timeout=1.0)
+        thread.join(timeout=1.0)
+        r_rep, w_rep = os.pipe()
+        os.set_blocking(r_rep, False)
+        stop_ev.set()
+        try:
+            leaked = os.read(r_rep, 16)
+        except BlockingIOError:
+            leaked = b""
+        assert leaked == b""
+    finally:
+        s1.close()
+        for fd in (r_rep, w_rep):
+            if fd is not None:
+                os.close(fd)
+
+    # 5. Monitor selector failure fails closed: cancels active and future watches.
+    failing_monitor = _DisconnectMonitor()
+    s1, s2 = socket.socketpair()
+    try:
+        def boom(*_args, **_kwargs):
+            raise OSError("synthetic selector failure")
+
+        failing_monitor._selector.select = boom  # type: ignore[method-assign]
+        with failing_monitor.watch(s1) as cancel_ev:
+            assert cancel_ev.wait(timeout=1.0)
+        with failing_monitor.watch(s1) as post_fail_ev:
+            assert post_fail_ev.is_set()
+    finally:
+        failing_monitor.stop()
+        s1.close()
+        s2.close()
+
+
+def test_invalid_credentials_fetch_stays_401_when_alert_storage_fails(
+    harness, monkeypatch
+):
+    def explode(*_args, **_kwargs):
+        raise OSError("synthetic alert disk failure")
+
+    monkeypatch.setattr(harness.alerts, "record_auth_or_scope_denial", explode)
+    status, _headers, body = harness.http_request(
+        "POST",
+        "/v1/secrets/fetch",
+        body=b'{"name":"sample/credential"}',
+        headers={
+            "Authorization": f"Bearer gk_0123456789abcdef.{'A' * 43}",
+            "Content-Type": "application/json",
+        },
+    )
+    assert status == 401
+    assert body["error"]["code"] == "unauthorized"
+
+
+def test_keystore_role_bulk_lookup_and_db_error_boundary(harness):
+    import sqlite3
+    from garak.errors import StateUnavailableError
+
+    uid = os.geteuid()
+    harness.service.admin_create_key(
+        agent_id="Agent-Alpha", agent_name="Alpha", scopes=["*"], peer_uid=uid
+    )
+    harness.service.admin_create_key(
+        agent_id="Agent-Beta", agent_name="Beta", scopes=["*"], peer_uid=uid
+    )
+    harness.service.admin_set_role(
+        agent_id="Agent-Alpha", role="read-write", peer_uid=uid
+    )
+
+    assert harness.keystore.get_agent_roles_for_agents(["Agent-Alpha", "Agent-Beta"]) == {
+        "agent-alpha": "read-write"
+    }
+    roles = harness.keystore.list_roles()
+    assert roles == [
+        {"agent_id": "agent-alpha", "role": "read-write"},
+        {"agent_id": "agent-beta", "role": "read-only"},
+    ]
+    listed = harness.service.admin_list_keys(peer_uid=uid)
+    by_agent = {row["agent_id"]: row["role"] for row in listed["keys"]}
+    assert by_agent == {"Agent-Alpha": "read-write", "Agent-Beta": "read-only"}
+
+    # Simulate SQLite read error on role lookup: must fail closed to StateUnavailableError.
+    class BrokenConn:
+        def execute(self, *_args, **_kwargs):
+            raise sqlite3.DatabaseError("synthetic corruption")
+
+        def close(self):
+            pass
+
+    harness.keystore._conn = BrokenConn()  # type: ignore[assignment]
+    with pytest.raises(StateUnavailableError):
+        harness.keystore.get_agent_role("agent-alpha")
+    assert not harness.keystore.is_healthy
+
+
+def test_rate_limiter_evicts_expired_buckets():
+    from garak.clock import FakeClock
+    from garak.ratelimit import SlidingWindowRateLimiter
+
+    clock = FakeClock(monotonic_start=100.0)
+    limiter = SlidingWindowRateLimiter(max_requests=5, window_seconds=60.0, clock=clock)
+    for i in range(300):
+        allowed, retry = limiter.check_and_record(f"gk_{i:016x}")
+        assert allowed and retry == 0
+    assert len(limiter._buckets) == 300
+    clock.advance(61.0)
+    allowed, retry = limiter.check_and_record("gk_fresh_00000001")
+    assert allowed and retry == 0
+    assert list(limiter._buckets.keys()) == ["gk_fresh_00000001"]

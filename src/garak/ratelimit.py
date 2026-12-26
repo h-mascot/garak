@@ -24,11 +24,28 @@ class SlidingWindowRateLimiter:
         self._clock = clock or SystemClock()
         self._lock = threading.Lock()
         self._buckets: dict[str, deque[float]] = {}
+        self._last_prune: float = self._clock.monotonic()
+
+    def _prune_stale_locked(self, now: float) -> None:
+        """Evict buckets whose newest entry is outside the rolling window."""
+        stale_keys = [
+            k
+            for k, q in self._buckets.items()
+            if not q or (now - q[-1]) >= self._window_seconds
+        ]
+        for k in stale_keys:
+            del self._buckets[k]
+        self._last_prune = now
 
     def check_and_record(self, key_id: str) -> tuple[bool, int]:
         """Return (allowed, retry_after_seconds)."""
         with self._lock:
             now = self._clock.monotonic()
+            if (
+                len(self._buckets) > 256
+                and (now - self._last_prune) >= self._window_seconds
+            ):
+                self._prune_stale_locked(now)
             q = self._buckets.get(key_id)
             if q is None:
                 q = deque()

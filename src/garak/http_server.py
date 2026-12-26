@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import email.message
 import json
+import os
 import queue
 import secrets
 import select
+import selectors
 import socket
 import threading
 import time
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 from garak.config import ListenerAddress
@@ -44,43 +48,345 @@ def _new_transport_request_id() -> str:
     return f"req_{secrets.token_hex(12)}"
 
 
+@dataclass
+class _WatchEntry:
+    conn: socket.socket
+    fd: int
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    removed_event: threading.Event = field(default_factory=threading.Event)
+    removed: bool = False
+    registered: bool = False
+    rearm_at: float | None = None
+
+
+class _DisconnectMonitor:
+    """Shared selector-based client disconnect monitor with instant wakeup.
+
+    Avoids spawning a thread and stalling up to 50ms in select() on every POST
+    request while preserving prompt EOF/RST cancellation and preventing fd-reuse
+    races by unregistering before the handler closes the socket.
+    """
+
+    def __init__(self) -> None:
+        self._selector = selectors.DefaultSelector()
+        wake_r, wake_w = os.pipe()
+        self._wake_r: int | None = wake_r
+        self._wake_w: int | None = wake_w
+        self._lock = threading.Lock()
+        self._pending_add: list[_WatchEntry] = []
+        self._pending_remove: list[_WatchEntry] = []
+        self._active: dict[int, _WatchEntry] = {}
+        self._rearm: list[_WatchEntry] = []
+        self._stopped = False
+        try:
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
+            self._selector.register(wake_r, selectors.EVENT_READ, data=None)
+            self._thread = threading.Thread(
+                target=self._run, name="garak-disconnect-monitor", daemon=True
+            )
+            self._thread.start()
+        except Exception:
+            self._stopped = True
+            try:
+                self._selector.close()
+            except Exception:
+                pass
+            self._close_wake_fds_locked()
+            raise
+
+    def _close_wake_fds_locked(self) -> None:
+        for attr in ("_wake_w", "_wake_r"):
+            fd = getattr(self, attr)
+            if fd is not None:
+                setattr(self, attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _wake_locked(self) -> None:
+        fd = self._wake_w
+        if fd is None:
+            return
+        try:
+            os.write(fd, b"\x01")
+        except (BlockingIOError, OSError):
+            pass
+
+    def _drain_wake(self) -> None:
+        fd = self._wake_r
+        if fd is None:
+            return
+        while True:
+            try:
+                if not os.read(fd, 4096):
+                    break
+            except (BlockingIOError, OSError):
+                break
+
+    def _unregister_entry(self, entry: _WatchEntry) -> None:
+        if entry.registered:
+            try:
+                self._selector.unregister(entry.fd)
+            except (KeyError, ValueError, OSError):
+                pass
+            entry.registered = False
+        if self._active.get(entry.fd) is entry:
+            del self._active[entry.fd]
+
+    def _run(self) -> None:
+        local_to_add: list[_WatchEntry] = []
+        try:
+            while True:
+                with self._lock:
+                    stopped = self._stopped
+                    to_remove = self._pending_remove
+                    self._pending_remove = []
+                    to_add = self._pending_add
+                    self._pending_add = []
+                local_to_add = to_add
+
+                for entry in to_remove:
+                    self._unregister_entry(entry)
+                    entry.rearm_at = None
+                    entry.removed_event.set()
+
+                if stopped:
+                    break
+
+                local_to_add = []
+                for entry in to_add:
+                    if entry.removed:
+                        entry.removed_event.set()
+                        continue
+                    existing = self._active.get(entry.fd)
+                    if existing is not None:
+                        self._unregister_entry(existing)
+                        existing.removed_event.set()
+                    try:
+                        self._selector.register(
+                            entry.fd, selectors.EVENT_READ, data=entry
+                        )
+                        entry.registered = True
+                        self._active[entry.fd] = entry
+                    except (OSError, ValueError, KeyError):
+                        entry.cancel_event.set()
+                        entry.removed_event.set()
+
+                now = time.monotonic()
+                timeout: float | None = None
+                if self._rearm:
+                    still_waiting: list[_WatchEntry] = []
+                    next_due: float | None = None
+                    for entry in self._rearm:
+                        if entry.removed or entry.cancel_event.is_set():
+                            continue
+                        assert entry.rearm_at is not None
+                        if now >= entry.rearm_at:
+                            entry.rearm_at = None
+                            try:
+                                self._selector.register(
+                                    entry.fd, selectors.EVENT_READ, data=entry
+                                )
+                                entry.registered = True
+                                self._active[entry.fd] = entry
+                            except (OSError, ValueError, KeyError):
+                                entry.cancel_event.set()
+                        else:
+                            still_waiting.append(entry)
+                            if next_due is None or entry.rearm_at < next_due:
+                                next_due = entry.rearm_at
+                    self._rearm = still_waiting
+                    if next_due is not None:
+                        timeout = max(0.001, next_due - now)
+
+                try:
+                    ready = self._selector.select(timeout=timeout)
+                except (OSError, ValueError):
+                    break
+
+                for key, _events in ready:
+                    if key.data is None:
+                        self._drain_wake()
+                        continue
+                    entry = key.data
+                    if entry.removed:
+                        self._unregister_entry(entry)
+                        entry.removed_event.set()
+                        continue
+                    try:
+                        peeked = entry.conn.recv(
+                            1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+                        )
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        if not entry.removed:
+                            entry.cancel_event.set()
+                        self._unregister_entry(entry)
+                        continue
+                    if peeked == b"":
+                        if not entry.removed:
+                            entry.cancel_event.set()
+                        self._unregister_entry(entry)
+                    else:
+                        # Unexpected extra bytes on a Connection: close socket;
+                        # back off briefly so we never busy-spin on readable data.
+                        self._unregister_entry(entry)
+                        entry.rearm_at = time.monotonic() + 0.05
+                        self._rearm.append(entry)
+        finally:
+            with self._lock:
+                self._stopped = True
+                pending_add = self._pending_add
+                self._pending_add = []
+                pending_remove = self._pending_remove
+                self._pending_remove = []
+                self._close_wake_fds_locked()
+            for entry in pending_remove:
+                self._unregister_entry(entry)
+                entry.rearm_at = None
+                entry.removed_event.set()
+            for entry in (*local_to_add, *pending_add):
+                if not entry.removed:
+                    entry.cancel_event.set()
+                entry.removed_event.set()
+            for entry in list(self._active.values()):
+                self._unregister_entry(entry)
+                if not entry.removed:
+                    entry.cancel_event.set()
+                entry.removed_event.set()
+            for entry in self._rearm:
+                if not entry.removed:
+                    entry.cancel_event.set()
+                entry.removed_event.set()
+            self._rearm.clear()
+            try:
+                self._selector.close()
+            except Exception:
+                pass
+
+    @contextlib.contextmanager
+    def watch(self, conn: socket.socket) -> Iterator[threading.Event]:
+        try:
+            fd = conn.fileno()
+        except OSError:
+            fd = -1
+        if fd < 0:
+            ev = threading.Event()
+            ev.set()
+            yield ev
+            return
+
+        entry = _WatchEntry(conn=conn, fd=fd)
+        with self._lock:
+            if self._stopped or not self._thread.is_alive():
+                entry.cancel_event.set()
+                entry.removed_event.set()
+                yield entry.cancel_event
+                return
+            self._pending_add.append(entry)
+            self._wake_locked()
+        try:
+            yield entry.cancel_event
+        finally:
+            with self._lock:
+                entry.removed = True
+                if not self._stopped:
+                    self._pending_remove.append(entry)
+                    self._wake_locked()
+                    should_wait = self._thread.is_alive()
+                else:
+                    entry.removed_event.set()
+                    should_wait = False
+            if should_wait:
+                entry.removed_event.wait(timeout=0.5)
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            self._wake_locked()
+        self._thread.join(timeout=1.0)
+
+
 def _start_disconnect_watcher(
     conn: socket.socket,
 ) -> tuple[threading.Event, threading.Event, threading.Thread]:
-    """Monitor client socket for EOF/reset so queued or pre-release reads cancel promptly."""
+    """Monitor client socket for EOF/reset with an immediate wakeup pipe."""
     cancel_event = threading.Event()
     stop_event = threading.Event()
+    wake_r, wake_w = os.pipe()
+    pipe_lock = threading.Lock()
+    wake_fds: list[int | None] = [wake_r, wake_w]
+    orig_set = stop_event.set
+
+    def _close_pipes() -> None:
+        with pipe_lock:
+            for idx in (1, 0):
+                fd = wake_fds[idx]
+                if fd is not None:
+                    wake_fds[idx] = None
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    def _wake_and_set() -> None:
+        orig_set()
+        with pipe_lock:
+            fd = wake_fds[1]
+            if fd is not None:
+                try:
+                    os.write(fd, b"\x01")
+                except (BlockingIOError, OSError):
+                    pass
+
+    stop_event.set = _wake_and_set  # type: ignore[method-assign]
 
     def _watch() -> None:
-        while not stop_event.is_set():
-            try:
-                rlist, _wlist, xlist = select.select([conn], [], [conn], 0.05)
-            except (OSError, ValueError):
-                if not stop_event.is_set():
-                    cancel_event.set()
-                break
-            if stop_event.is_set():
-                break
-            if xlist:
-                cancel_event.set()
-                break
-            if rlist:
+        try:
+            while not stop_event.is_set():
                 try:
-                    peeked = conn.recv(1, socket.MSG_PEEK)
-                except BlockingIOError:
-                    continue
-                except OSError:
+                    rlist, _wlist, xlist = select.select([conn, wake_r], [], [conn], 0.05)
+                except (OSError, ValueError):
                     if not stop_event.is_set():
                         cancel_event.set()
                     break
-                if peeked == b"":
+                if stop_event.is_set():
+                    break
+                if xlist:
                     cancel_event.set()
                     break
-                # Unexpected extra bytes on a Connection: close socket; avoid busy-spinning.
-                stop_event.wait(0.05)
+                if conn in rlist:
+                    try:
+                        peeked = conn.recv(
+                            1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+                        )
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        if not stop_event.is_set():
+                            cancel_event.set()
+                        break
+                    if peeked == b"":
+                        cancel_event.set()
+                        break
+                    # Unexpected extra bytes on a Connection: close socket; avoid busy-spinning.
+                    stop_event.wait(0.05)
+        finally:
+            _close_pipes()
 
-    t = threading.Thread(target=_watch, name="garak-disconnect-watch", daemon=True)
-    t.start()
+    try:
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        t = threading.Thread(target=_watch, name="garak-disconnect-watch", daemon=True)
+        t.start()
+    except Exception:
+        _close_pipes()
+        raise
     return cancel_event, stop_event, t
 
 
@@ -108,8 +414,23 @@ class _GarakHTTPServer(ThreadingHTTPServer):
             name="garak-denied-peer-audit",
             daemon=True,
         )
-        self._denied_worker.start()
-        super().__init__(server_address, _GarakRequestHandler)
+        self._disconnect_monitor: _DisconnectMonitor | None = None
+        denied_started = False
+        try:
+            self._denied_worker.start()
+            denied_started = True
+            self._disconnect_monitor = _DisconnectMonitor()
+            super().__init__(server_address, _GarakRequestHandler)
+        except Exception:
+            if self._disconnect_monitor is not None:
+                self._disconnect_monitor.stop()
+            if denied_started:
+                try:
+                    self._denied_queue.put_nowait(None)
+                except queue.Full:
+                    pass
+                self._denied_worker.join(timeout=1.0)
+            raise
 
     def _run_denied_peer_worker(self) -> None:
         while True:
@@ -159,6 +480,8 @@ class _GarakHTTPServer(ThreadingHTTPServer):
             self._conn_sem.release()
 
     def server_close(self) -> None:
+        if self._disconnect_monitor is not None:
+            self._disconnect_monitor.stop()
         try:
             self._denied_queue.put_nowait(None)
         except queue.Full:
@@ -456,21 +779,32 @@ class _GarakRequestHandler(BaseHTTPRequestHandler):
                 else:
                     raw_body = b""
 
-            cancel_event, stop_watch, watcher = _start_disconnect_watcher(
-                self.connection
-            )
-            try:
-                handler = getattr(service, handler_name)
-                resp = handler(
-                    peer_ip=peer_ip,
-                    auth_header=self.headers.get("Authorization"),
-                    content_type=self.headers.get("Content-Type"),
-                    raw_body=raw_body,
-                    cancel_event=cancel_event,
+            handler = getattr(service, handler_name)
+            monitor = getattr(self.server, "_disconnect_monitor", None)
+            if monitor is not None:
+                with monitor.watch(self.connection) as cancel_event:
+                    resp = handler(
+                        peer_ip=peer_ip,
+                        auth_header=self.headers.get("Authorization"),
+                        content_type=self.headers.get("Content-Type"),
+                        raw_body=raw_body,
+                        cancel_event=cancel_event,
+                    )
+            else:
+                cancel_event, stop_watch, watcher = _start_disconnect_watcher(
+                    self.connection
                 )
-            finally:
-                stop_watch.set()
-                watcher.join(timeout=0.5)
+                try:
+                    resp = handler(
+                        peer_ip=peer_ip,
+                        auth_header=self.headers.get("Authorization"),
+                        content_type=self.headers.get("Content-Type"),
+                        raw_body=raw_body,
+                        cancel_event=cancel_event,
+                    )
+                finally:
+                    stop_watch.set()
+                    watcher.join(timeout=0.5)
 
             if not cancel_event.is_set():
                 self._send_http_response(resp)
