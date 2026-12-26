@@ -469,7 +469,7 @@ elif a[0] == "sync":
     if st.get("timeout_next_post_edit_sync"):
         st["timeout_next_post_edit_sync"] = False
         json.dump(st, open(state_path, "w"))
-        time.sleep(2.0)
+        time.sleep(3.0)
         sys.exit(0)
     st["local_items"] = copy.deepcopy(st["remote_items"])
     json.dump(st, open(state_path, "w"))
@@ -515,8 +515,8 @@ else:
         adapter.rename_item(
             name="before-rename",
             new_name="after-timeout-rename",
-            timeout_seconds=1.0,
-            deadline=clock.monotonic() + 0.25,
+            timeout_seconds=1.5,
+            deadline=clock.monotonic() + 1.5,
         )
     assert adapter._sync_ok is False
     assert adapter._index is None

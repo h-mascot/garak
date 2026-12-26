@@ -478,8 +478,39 @@ class KeyStore:
     def get_agent_role(self, agent_id: str) -> str:
         with self._lock:
             conn, _ = self._require_healthy()
-            row = conn.execute("SELECT role FROM agent_roles WHERE agent_id = ?", (agent_id.strip().casefold(),)).fetchone()
+            try:
+                row = conn.execute(
+                    "SELECT role FROM agent_roles WHERE agent_id = ?",
+                    (agent_id.strip().casefold(),),
+                ).fetchone()
+            except sqlite3.DatabaseError as exc:
+                self._fail_state("db_read_error")
+                raise StateUnavailableError("db_read_error") from exc
             return row[0] if row else "read-only"
+
+    def get_agent_roles_for_agents(self, agent_ids: list[str] | set[str] | tuple[str, ...]) -> dict[str, str]:
+        """Bulk-load normalized agent_id -> role mapping for a bounded set of agents."""
+        normalized = sorted({a.strip().casefold() for a in agent_ids if isinstance(a, str) and a.strip()})
+        if not normalized:
+            return {}
+        with self._lock:
+            conn, _ = self._require_healthy()
+            result: dict[str, str] = {}
+            try:
+                # Chunk IN-clause safely below SQLite's parameter limit.
+                for start in range(0, len(normalized), 256):
+                    chunk = normalized[start : start + 256]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT agent_id, role FROM agent_roles WHERE agent_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for row in rows:
+                        result[row[0]] = row[1]
+            except sqlite3.DatabaseError as exc:
+                self._fail_state("db_read_error")
+                raise StateUnavailableError("db_read_error") from exc
+            return result
 
     # Every vault mutation is listed here; anything else is denied for every role.
     WRITE_ACTIONS = frozenset({"secret_create", "secret_rename"})
@@ -494,9 +525,25 @@ class KeyStore:
     def list_roles(self) -> list[dict[str, str]]:
         with self._lock:
             conn, _ = self._require_healthy()
-            agents = {row[0].strip().casefold() for row in conn.execute("SELECT agent_id FROM keys")}
-            agents.update(row[0] for row in conn.execute("SELECT agent_id FROM agent_roles"))
-            return [{"agent_id": agent, "role": self.get_agent_role(agent)} for agent in sorted(agents)]
+            try:
+                agents = {
+                    row[0].strip().casefold()
+                    for row in conn.execute("SELECT agent_id FROM keys").fetchall()
+                }
+                roles_map = {
+                    row[0]: row[1]
+                    for row in conn.execute(
+                        "SELECT agent_id, role FROM agent_roles"
+                    ).fetchall()
+                }
+            except sqlite3.DatabaseError as exc:
+                self._fail_state("db_read_error")
+                raise StateUnavailableError("db_read_error") from exc
+            agents.update(roles_map.keys())
+            return [
+                {"agent_id": agent, "role": roles_map.get(agent, "read-only")}
+                for agent in sorted(agents)
+            ]
 
     def set_agent_role(self, agent_id: str, role: str, *, peer_uid: int, request_id: str, created_at_iso: str) -> dict[str, Any]:
         if not isinstance(agent_id, str) or not agent_id.strip():
@@ -508,18 +555,30 @@ class KeyStore:
             conn, _ = self._require_healthy()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                old_role = self.get_agent_role(agent_id)
+                row = conn.execute(
+                    "SELECT role FROM agent_roles WHERE agent_id = ?", (agent_id,)
+                ).fetchone()
+                old_role = row[0] if row else "read-only"
                 op_id = "role:" + request_id
                 payload = {"op_id": op_id, "request_id": request_id, "agent_id": agent_id, "old_role": old_role, "new_role": role, "peer_uid": peer_uid}
                 conn.execute("INSERT INTO agent_roles VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET role = excluded.role", (agent_id, role))
                 conn.execute("INSERT INTO pending_admin_events VALUES (?, 'role_set', ?, ?)", (op_id, json.dumps(payload, separators=(",", ":")), created_at_iso))
-                conn.execute("COMMIT")
                 self._enforce_db_permissions()
+                conn.execute("COMMIT")
                 return payload
             except sqlite3.DatabaseError as exc:
-                conn.execute("ROLLBACK")
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.DatabaseError:
+                    pass
                 self._fail_state("db_write_error")
                 raise StateUnavailableError("db_write_error") from exc
+            except OSError:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.DatabaseError:
+                    pass
+                raise
 
     def authenticate_token(self, raw_token: str | None) -> AuthResult:
         with self._lock:

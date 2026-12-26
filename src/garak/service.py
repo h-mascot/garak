@@ -1781,8 +1781,10 @@ class GarakService:
                         peer_ip=peer_ip,
                     )
                 )
-                self.alerts.record_auth_or_scope_denial(
-                    peer_ip=peer_ip, request_id=request_id
+                self._safe_alert(
+                    self.alerts.record_auth_or_scope_denial,
+                    peer_ip=peer_ip,
+                    request_id=request_id,
                 )
                 self._record_fetch_result(401, reason)
             return self._error_response(401, "unauthorized", request_id)
@@ -3461,6 +3463,13 @@ class GarakService:
             "truncated": False,
         }
 
+        get_roles_batch = getattr(self.keystore, "get_agent_roles_for_agents", None)
+
+        def _batch_roles(public_rows: list[dict[str, Any]]) -> dict[str, str] | None:
+            if not callable(get_roles_batch):
+                return None
+            return get_roles_batch([row["agent_id"] for row in public_rows])
+
         if limit is None:
             # Keep the legacy bare shape, but never ask SQLite to materialize
             # an unbounded table before the wire budget is known.  A row that
@@ -3470,6 +3479,7 @@ class GarakService:
             scan_offset = offset
             row_bytes = 0
             wire_over_budget = False
+            bare_empty_size = _admin_key_list_empty_envelope_size(bare_data)
             while True:
                 records = self.keystore.list_keys(
                     limit=ADMIN_KEY_LIST_FETCH_BATCH,
@@ -3477,14 +3487,19 @@ class GarakService:
                 )
                 if not records:
                     break
-                for record in records:
-                    public = record.to_public_dict()
-                    public["role"] = self.keystore.get_agent_role(public["agent_id"])
+                public_batch = [record.to_public_dict() for record in records]
+                roles_map = _batch_roles(public_batch)
+                for public in public_batch:
+                    public["role"] = (
+                        roles_map.get(public["agent_id"].strip().casefold(), "read-only")
+                        if roles_map is not None
+                        else self.keystore.get_agent_role(public["agent_id"])
+                    )
                     encoded_row = json.dumps(
                         public, separators=(",", ":"), ensure_ascii=False
                     ).encode("utf-8")
                     candidate_size = (
-                        _admin_key_list_empty_envelope_size(bare_data)
+                        bare_empty_size
                         + row_bytes
                         + len(encoded_row)
                         + len(keys)
@@ -3509,6 +3524,7 @@ class GarakService:
             row_bytes = 0
             truncated = False
             wire_over_budget = False
+            page_empty_size = _admin_key_list_empty_envelope_size(page_data)
             while len(keys) <= page_limit:
                 fetch_limit = min(
                     ADMIN_KEY_LIST_FETCH_BATCH,
@@ -3520,9 +3536,14 @@ class GarakService:
                 )
                 if not records:
                     break
-                for index, record in enumerate(records):
-                    public = record.to_public_dict()
-                    public["role"] = self.keystore.get_agent_role(public["agent_id"])
+                public_batch = [record.to_public_dict() for record in records]
+                roles_map = _batch_roles(public_batch)
+                for index, public in enumerate(public_batch):
+                    public["role"] = (
+                        roles_map.get(public["agent_id"].strip().casefold(), "read-only")
+                        if roles_map is not None
+                        else self.keystore.get_agent_role(public["agent_id"])
+                    )
                     encoded_row = json.dumps(
                         public, separators=(",", ":"), ensure_ascii=False
                     ).encode("utf-8")
@@ -3543,7 +3564,7 @@ class GarakService:
                         final_row = index == len(records) - 1 and len(records) < fetch_limit
                         if final_row:
                             final_size = (
-                                _admin_key_list_empty_envelope_size(page_data)
+                                page_empty_size
                                 + row_bytes
                                 + len(encoded_row)
                                 + len(keys)

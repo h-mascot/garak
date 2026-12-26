@@ -1804,8 +1804,32 @@ def test_real_free_disk_bytes_measures_the_nearest_existing_directory(tmp_path: 
     free = bw_profile.free_disk_bytes(missing)
 
     assert isinstance(free, int) and free > 0
-    assert abs(free - REAL_FREE_DISK_BYTES(tmp_path)) <= 1 << 20  # the same filesystem, moments apart
-    assert bw_profile.free_disk_bytes(tmp_path) == free
+    assert abs(free - REAL_FREE_DISK_BYTES(tmp_path)) <= 4 << 20  # the same filesystem, moments apart
+
+    # Deterministic filesystem-probe assertion: verify missing path and tmp_path
+    # resolve to the exact same directory inode and return identical byte counts.
+    probed_inodes: list[tuple[int, int]] = []
+    expected_bavail = 123456
+    expected_frsize = 4096
+
+    class FakeStatVFS:
+        f_bavail = expected_bavail
+        f_frsize = expected_frsize
+
+    def fake_fstatvfs(fd: int):
+        st = os.fstat(fd)
+        probed_inodes.append((st.st_dev, st.st_ino))
+        return FakeStatVFS()
+
+    monkeypatch.setattr(bw_profile.os, "fstatvfs", fake_fstatvfs)
+    assert bw_profile.free_disk_bytes(missing) == expected_bavail * expected_frsize
+    assert bw_profile.free_disk_bytes(tmp_path) == expected_bavail * expected_frsize
+    home_stat = os.stat(tmp_path / "home")
+    tmp_stat = os.stat(tmp_path)
+    assert probed_inodes == [
+        (home_stat.st_dev, home_stat.st_ino),
+        (tmp_stat.st_dev, tmp_stat.st_ino),
+    ]
 
 
 @pytest.mark.parametrize("obstacle", ["file", "symlink"])

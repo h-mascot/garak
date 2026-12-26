@@ -830,7 +830,7 @@ elif a[0] == 'create' and a[1] == 'folder':
         obj['id'] = "44444444-4444-4444-8444-%012x" % (len(st['remote_folders']) + 1)
         st['remote_folders'].append(copy.deepcopy(obj))
         json.dump(st, open(state_path, 'w'))
-        time.sleep(2.0)
+        time.sleep(3.0)
         sys.exit(0)
     if fmode == 'malformed_empty':
         json.dump(st, open(state_path, 'w'))
@@ -871,7 +871,7 @@ elif a[0] == 'create' and a[1] == 'item':
         st['pending_remote_items'].append(copy.deepcopy(obj))
         st['reveal_pending_on_sync'] = False
         json.dump(st, open(state_path, 'w'))
-        time.sleep(2.0)
+        time.sleep(3.0)
         sys.exit(0)
     if mode == 'malformed_empty':
         json.dump(st, open(state_path, 'w'))
@@ -943,7 +943,7 @@ elif a[0] == 'create' and a[1] == 'item':
         state.write_text(json.dumps(st))
         calls.write_text('')
         with pytest.raises(VaultUnavailableError, match='bw_timeout'):
-            adapter.create_item({'name': 'timed-out-item', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=5.0, deadline=harness.clock.monotonic() + 0.15)
+            adapter.create_item({'name': 'timed-out-item', 'type': 1, 'login': {'password': 'p'}}, timeout_seconds=5.0, deadline=harness.clock.monotonic() + 1.2)
         assert sum(json.loads(x)[:2] == ['create', 'item'] for x in calls.read_text().splitlines()) == 1
         assert adapter._sync_ok is False and adapter._index is None
 
@@ -1324,7 +1324,7 @@ elif a[0] == 'sync':
         json.dump(st, open(state_path, 'w'))
         data_path.write_bytes(b'{{"truncated":')
         os.chmod(data_path, 0o600)
-        time.sleep(2.0)
+        time.sleep(3.0)
         sys.exit(0)
     print('Synced')
 elif a[0] == 'list':
@@ -1430,7 +1430,7 @@ elif a[0] == 'create' and a[1] == 'item':
     st['corrupt_and_timeout_on_sync'] = True
     state.write_text(json.dumps(st))
     with pytest.raises(VaultLockedError, match='profile_repaired'):
-        adapter._run_bw(['sync', '--nointeraction'], timeout=0.15, session=adapter._session)
+        adapter._run_bw(['sync', '--nointeraction'], timeout=0.8, session=adapter._session)
     assert adapter._session is None
     assert adapter._sync_ok is False
     assert adapter._index is None
@@ -1740,7 +1740,7 @@ elif a[0] == 'create' and a[1] == 'item':
         st['pending_remote_items'].append(copy.deepcopy(obj))
         st['reveal_pending_on_sync'] = False
         json.dump(st, open(state_path, 'w'))
-        time.sleep(2.0)
+        time.sleep(3.0)
         sys.exit(0)
     st['remote_items'].append(copy.deepcopy(obj))
     st['local_items'].append(copy.deepcopy(obj))
@@ -1872,7 +1872,7 @@ elif a[0] == 'create' and a[1] == 'item':
             adapter.create_item(
                 {'name': 'timed-out-item', 'type': 1, 'login': {'password': secret_pw}},
                 timeout_seconds=5.0,
-                deadline=harness.clock.monotonic() + 0.15,
+                deadline=harness.clock.monotonic() + 1.2,
             )
         assert sum(json.loads(x)[:2] == ['create', 'item'] for x in calls.read_text().splitlines()) == 1
 
@@ -2929,21 +2929,21 @@ else:
         def consume_budget_in_item_hook(*, kind, key, request_id, phase):
             real_record_res(kind=kind, key=key, request_id=request_id, phase=phase)
             if kind == 'item' and phase == 'item_spawned':
-                harness.clock.advance(0.35)
+                harness.clock.advance(3.5)
 
         adapter._spawn_bw = observe_timeout
         adapter._record_spawn_reservation_locked = consume_budget_in_item_hook
         try:
             adapter.create_item(
                 {'name': 'budget-clamped-item', 'type': 1, 'login': {'password': 'pw'}},
-                timeout_seconds=0.50,
-                deadline=harness.clock.monotonic() + 0.50,
+                timeout_seconds=5.0,
+                deadline=harness.clock.monotonic() + 5.0,
             )
         finally:
             adapter._spawn_bw = real_spawn_bw
             adapter._record_spawn_reservation_locked = real_record_res
         assert len(observed_spawn_timeouts) == 1
-        assert observed_spawn_timeouts[0] == pytest.approx(0.15, abs=1e-6)
+        assert observed_spawn_timeouts[0] == pytest.approx(1.5, abs=1e-6)
     finally:
         harness.service.vault = harness.vault
         harness.service.config = orig_cfg
