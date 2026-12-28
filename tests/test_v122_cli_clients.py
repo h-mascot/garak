@@ -25,18 +25,18 @@ from tests import v122_helpers as fx
 
 def test_parser_get_and_rename_item_selectors() -> None:
     parser = _build_parser()
-    args = parser.parse_args(["get", "apple.com", "--match-username", "henrino3@gmail.com"])
+    args = parser.parse_args(["get", "apple.com", "--match-username", fx.USERNAME_BOB])
     assert (args.name, args.match_username, args.item_id, args.field_name, args.username) == (
-        "apple.com", "henrino3@gmail.com", None, None, False
+        "apple.com", fx.USERNAME_BOB, None, None, False
     )
-    args = parser.parse_args(["get", "apple.com", "--item-id", fx.ID_APPLE_N3.upper(), "--username", "--check"])
-    assert args.item_id == fx.ID_APPLE_N3 and args.username and args.check
-    args = parser.parse_args(["rename", "apple.com", "apple.com (n3)", "--item-id", fx.ID_APPLE_N3])
-    assert (args.name, args.new_name, args.item_id, args.match_username) == ("apple.com", "apple.com (n3)", fx.ID_APPLE_N3, None)
+    args = parser.parse_args(["get", "apple.com", "--item-id", fx.ID_APPLE_BOB.upper(), "--username", "--check"])
+    assert args.item_id == fx.ID_APPLE_BOB and args.username and args.check
+    args = parser.parse_args(["rename", "apple.com", "apple.com (bob)", "--item-id", fx.ID_APPLE_BOB])
+    assert (args.name, args.new_name, args.item_id, args.match_username) == ("apple.com", "apple.com (bob)", fx.ID_APPLE_BOB, None)
     for argv in (
-        ["get", "apple.com", "--match-username", "a", "--item-id", fx.ID_APPLE_N3],
+        ["get", "apple.com", "--match-username", "a", "--item-id", fx.ID_APPLE_BOB],
         ["get", "apple.com", "--item-id", "not-a-uuid"],
-        ["rename", "a", "b", "--match-username", "a", "--item-id", fx.ID_APPLE_N3],
+        ["rename", "a", "b", "--match-username", "a", "--item-id", fx.ID_APPLE_BOB],
         ["search", "--limit", "0"],
         ["search", "--limit", "201"],
         ["list", "--limit", "1001"],
@@ -69,8 +69,8 @@ def _env() -> dict[str, str]:
 
 def test_get_prints_structured_candidates_to_stderr_and_exits_4(monkeypatch) -> None:
     candidates = (
-        {"item_id": fx.ID_APPLE_HENRY, "username": fx.USERNAME_HENRY, "item_type": "login"},
-        {"item_id": fx.ID_APPLE_N3, "username": fx.USERNAME_N3, "item_type": "login"},
+        {"item_id": fx.ID_APPLE_ALICE, "username": fx.USERNAME_ALICE, "item_type": "login"},
+        {"item_id": fx.ID_APPLE_BOB, "username": fx.USERNAME_BOB, "item_type": "login"},
     )
 
     def fake_fetch(**kwargs):
@@ -83,8 +83,8 @@ def test_get_prints_structured_candidates_to_stderr_and_exits_4(monkeypatch) -> 
     assert code == 4 and out.getvalue() == b""
     lines = err.getvalue().splitlines()
     assert lines[0] == "ambiguous_item request_id=req_5123456789abcdef01234567"
-    assert lines[1] == f"  candidate 1: item_id={fx.ID_APPLE_HENRY} item_type=login username={fx.USERNAME_HENRY}"
-    assert lines[2] == f"  candidate 2: item_id={fx.ID_APPLE_N3} item_type=login username={fx.USERNAME_N3}"
+    assert lines[1] == f"  candidate 1: item_id={fx.ID_APPLE_ALICE} item_type=login username={fx.USERNAME_ALICE}"
+    assert lines[2] == f"  candidate 2: item_id={fx.ID_APPLE_BOB} item_type=login username={fx.USERNAME_BOB}"
     assert lines[3] == "hint: retry with --match-username USERNAME or --item-id UUID"
 
 
@@ -93,13 +93,13 @@ def test_get_passes_selectors_and_keeps_legacy_error_lines(monkeypatch) -> None:
 
     def fake_fetch(**kwargs):
         seen.update(kwargs)
-        return ClientResult(EXIT_OK, 200, "req_5123456789abcdef01234567", "ok", value=fx.PW_APPLE_N3, ok=True)
+        return ClientResult(EXIT_OK, 200, "req_5123456789abcdef01234567", "ok", value=fx.PW_APPLE_BOB, ok=True)
 
     monkeypatch.setattr(client, "fetch_secret", fake_fetch)
     out, err = io.BytesIO(), io.StringIO()
-    code = client.run_get_command(item_name="apple.com", match_username="henrino3@gmail.com", env=_env(), stdout_bin=out, stderr_txt=err, stdout_is_tty=False)
-    assert code == 0 and out.getvalue() == fx.PW_APPLE_N3.encode()
-    assert seen["match_username"] == "henrino3@gmail.com" and seen["item_id"] is None
+    code = client.run_get_command(item_name="apple.com", match_username=fx.USERNAME_BOB, env=_env(), stdout_bin=out, stderr_txt=err, stdout_is_tty=False)
+    assert code == 0 and out.getvalue() == fx.PW_APPLE_BOB.encode()
+    assert seen["match_username"] == fx.USERNAME_BOB and seen["item_id"] is None
     # The legacy single-line failure format is unchanged for non-structured errors.
     monkeypatch.setattr(client, "fetch_secret", lambda **_k: ClientResult(EXIT_AUTH_OR_SOURCE, 403, None, "role_denied"))
     err = io.StringIO()
@@ -113,14 +113,14 @@ def test_rename_command_output_and_exit_codes(monkeypatch) -> None:
     def ok(**kwargs):
         seen.update(kwargs)
         return ClientResult(EXIT_OK, 200, "req_5123456789abcdef01234567", "renamed", ok=True, data={
-            "item_id": fx.ID_APPLE_N3, "old_name": "apple.com", "new_name": "apple.com (n3)", "request_id": "req_5123456789abcdef01234567"})
+            "item_id": fx.ID_APPLE_BOB, "old_name": "apple.com", "new_name": "apple.com (bob)", "request_id": "req_5123456789abcdef01234567"})
 
     monkeypatch.setattr(client, "rename_secret", ok)
     out, err = io.StringIO(), io.StringIO()
-    code = client.run_rename_command(item_name="apple.com", new_name="apple.com (n3)", item_id=fx.ID_APPLE_N3, env=_env(), stdout_txt=out, stderr_txt=err)
+    code = client.run_rename_command(item_name="apple.com", new_name="apple.com (bob)", item_id=fx.ID_APPLE_BOB, env=_env(), stdout_txt=out, stderr_txt=err)
     assert code == 0 and err.getvalue() == ""
-    assert out.getvalue() == f"renamed item_id={fx.ID_APPLE_N3} old_name=apple.com new_name=apple.com (n3) request_id=req_5123456789abcdef01234567\n"
-    assert seen["item_id"] == fx.ID_APPLE_N3 and seen["match_username"] is None
+    assert out.getvalue() == f"renamed item_id={fx.ID_APPLE_BOB} old_name=apple.com new_name=apple.com (bob) request_id=req_5123456789abcdef01234567\n"
+    assert seen["item_id"] == fx.ID_APPLE_BOB and seen["match_username"] is None
     for result, expected in (
         (ClientResult(EXIT_AUTH_OR_SOURCE, 403, None, "role_denied"), (3, "role_denied\n")),
         (ClientResult(EXIT_AUTH_OR_SOURCE, 403, None, "scope_denied"), (3, "scope_denied\n")),
@@ -139,7 +139,7 @@ def test_rename_command_output_and_exit_codes(monkeypatch) -> None:
 def test_search_and_list_command_rendering(monkeypatch) -> None:
     payload = {
         "matches": [
-            {"item_id": fx.ID_APPLE_HENRY, "name": "apple.com", "item_type": "login", "username": fx.USERNAME_HENRY, "folder": "Personal", "tags": ["personal", "email"], "duplicate_name": True},
+            {"item_id": fx.ID_APPLE_ALICE, "name": "apple.com", "item_type": "login", "username": fx.USERNAME_ALICE, "folder": "Personal", "tags": ["personal", "email"], "duplicate_name": True},
             {"item_id": fx.ID_ENV_NOTE, "name": "env note", "item_type": "secure_note", "username": None, "folder": None, "tags": [], "duplicate_name": False},
         ],
         "total_matched": 3,
@@ -157,7 +157,7 @@ def test_search_and_list_command_rendering(monkeypatch) -> None:
     code = client.run_search_command(query="apple", tag="personal", limit=2, env=_env(), stdout_txt=out, stderr_txt=err)
     assert code == 0
     assert out.getvalue().splitlines() == [
-        f"apple.com\tlogin\t{fx.USERNAME_HENRY}\tPersonal\tpersonal,email [duplicate]",
+        f"apple.com\tlogin\t{fx.USERNAME_ALICE}\tPersonal\tpersonal,email [duplicate]",
         "env note\tsecure_note\t-\t-\t-",
     ]
     assert err.getvalue().startswith("matched 3 items, showing 2 (truncated")
@@ -169,7 +169,7 @@ def test_search_and_list_command_rendering(monkeypatch) -> None:
     list_payload = {
         "summary": {"visible_total": 2, "readable_by_garak": 2, "readable_unambiguous": 1, "login_with_username": 1, "duplicate_name_groups": 1, "duplicate_items_total": 1, "vault_total": None},
         "items": [
-            {"item_id": fx.ID_APPLE_HENRY, "name": "apple.com", "item_type": "login", "username": fx.USERNAME_HENRY, "readable_by_garak": True, "readable_fields": ["password", "username"], "duplicate_name": True, "unreadable_reason": None},
+            {"item_id": fx.ID_APPLE_ALICE, "name": "apple.com", "item_type": "login", "username": fx.USERNAME_ALICE, "readable_by_garak": True, "readable_fields": ["password", "username"], "duplicate_name": True, "unreadable_reason": None},
             {"item_id": fx.ID_EMPTY_CARD, "name": "empty card", "item_type": "card", "username": None, "readable_by_garak": False, "readable_fields": [], "duplicate_name": False, "unreadable_reason": "unsupported_item_type"},
         ],
         "truncated": False,
@@ -181,7 +181,7 @@ def test_search_and_list_command_rendering(monkeypatch) -> None:
     assert code == 0
     lines = out.getvalue().splitlines()
     assert lines[0] == "visible_total=2 readable_by_garak=2 readable_unambiguous=1 login_with_username=1 duplicate_name_groups=1 duplicate_items_total=1 vault_total=none"
-    assert lines[1] == f"apple.com\tlogin\t{fx.USERNAME_HENRY}\treadable\tpassword,username\t- [duplicate]"
+    assert lines[1] == f"apple.com\tlogin\t{fx.USERNAME_ALICE}\treadable\tpassword,username\t- [duplicate]"
     assert lines[2] == "empty card\tcard\t-\tunreadable\t-\tunsupported_item_type"
     assert err.getvalue() == "filter=duplicates request_id=req_5123456789abcdef01234567\n"
     out, err = io.StringIO(), io.StringIO()
@@ -206,7 +206,7 @@ def test_search_requires_a_filter_at_the_cli_level(monkeypatch) -> None:
 
 def test_client_validation_labels_before_any_socket() -> None:
     base = {"broker_url": "http://127.0.0.1:18110", "api_key": "gk_x"}
-    assert rename_secret(**base, item_name="a", new_name="b", match_username="u", item_id=fx.ID_APPLE_N3).label == "conflicting_item_selector"
+    assert rename_secret(**base, item_name="a", new_name="b", match_username="u", item_id=fx.ID_APPLE_BOB).label == "conflicting_item_selector"
     assert rename_secret(**base, item_name="a", new_name="").label == "missing_new_name"
     assert search_secrets(**base).label == "missing_search_filter"
     assert search_secrets(**base, query="a", limit=0).label == "invalid_limit"
@@ -217,7 +217,7 @@ def test_client_validation_labels_before_any_socket() -> None:
     assert list_secrets(**base, offset=-1).label == "invalid_offset"
     assert list_secrets(broker_url="http://127.0.0.1:18110", api_key="").label == "missing_configuration"
     for result in (
-        rename_secret(**base, item_name="a", new_name="b", match_username="u", item_id=fx.ID_APPLE_N3),
+        rename_secret(**base, item_name="a", new_name="b", match_username="u", item_id=fx.ID_APPLE_BOB),
         search_secrets(**base),
         list_secrets(**base, item_filter="nope"),
     ):
@@ -233,7 +233,7 @@ def test_client_error_envelope_parsing_and_candidate_sanitizing() -> None:
     raw = {
         "error": "ambiguous_item",
         "candidates": [
-            {"item_id": fx.ID_APPLE_N3, "username": fx.USERNAME_N3, "item_type": "login"},
+            {"item_id": fx.ID_APPLE_BOB, "username": fx.USERNAME_BOB, "item_type": "login"},
             {"item_id": "bad id with spaces", "username": "x", "item_type": "login"},
             {"item_id": fx.ID_AMEX, "username": 5, "item_type": "weird"},
             "not a dict",
@@ -242,7 +242,7 @@ def test_client_error_envelope_parsing_and_candidate_sanitizing() -> None:
     }
     candidates, truncated = client._safe_candidates(raw)
     assert candidates == (
-        {"item_id": fx.ID_APPLE_N3, "username": fx.USERNAME_N3, "item_type": "login"},
+        {"item_id": fx.ID_APPLE_BOB, "username": fx.USERNAME_BOB, "item_type": "login"},
         {"item_id": fx.ID_AMEX, "username": None, "item_type": "other"},
     )
     assert truncated is False
@@ -277,10 +277,10 @@ class _FakeResponse:
 
 
 def test_client_posts_exact_payloads_to_the_new_routes(monkeypatch) -> None:
-    conn = _FakeConnection(_FakeResponse(200, json.dumps({"item_id": fx.ID_APPLE_N3, "old_name": "a", "new_name": "b", "request_id": "req_5123456789abcdef01234567"}).encode()))
+    conn = _FakeConnection(_FakeResponse(200, json.dumps({"item_id": fx.ID_APPLE_BOB, "old_name": "a", "new_name": "b", "request_id": "req_5123456789abcdef01234567"}).encode()))
     monkeypatch.setattr(client.http.client, "HTTPConnection", lambda *_a, **_k: conn)
     result = rename_secret(broker_url="http://127.0.0.1:18110", api_key="gk_x", item_name="a", new_name="b")
-    assert result.exit_code == 0 and result.ok and result.data["item_id"] == fx.ID_APPLE_N3
+    assert result.exit_code == 0 and result.ok and result.data["item_id"] == fx.ID_APPLE_BOB
     assert conn.requests == [("/v1/secrets/rename", {"name": "a", "new_name": "b", "match_username": None, "item_id": None})]
 
     conn = _FakeConnection(_FakeResponse(200, json.dumps({"matches": [], "total_matched": 0, "truncated": False, "request_id": "req_5123456789abcdef01234567"}).encode()))
@@ -302,10 +302,10 @@ def test_client_posts_exact_payloads_to_the_new_routes(monkeypatch) -> None:
     assert result.exit_code == EXIT_TRANSIENT_OR_TRANSPORT and result.label == "invalid_response"
 
     # A structured 409 reaches the caller with candidates; other 4xx keep codes.
-    conn = _FakeConnection(_FakeResponse(409, json.dumps({"error": "ambiguous_item", "message": "m", "request_id": "req_5123456789abcdef01234567", "candidates": [{"item_id": fx.ID_APPLE_N3, "username": fx.USERNAME_N3, "item_type": "login"}], "truncated": False}).encode()))
+    conn = _FakeConnection(_FakeResponse(409, json.dumps({"error": "ambiguous_item", "message": "m", "request_id": "req_5123456789abcdef01234567", "candidates": [{"item_id": fx.ID_APPLE_BOB, "username": fx.USERNAME_BOB, "item_type": "login"}], "truncated": False}).encode()))
     monkeypatch.setattr(client.http.client, "HTTPConnection", lambda *_a, **_k: conn)
     result = rename_secret(broker_url="http://127.0.0.1:18110", api_key="gk_x", item_name="a", new_name="b")
-    assert result.exit_code == 4 and result.label == "ambiguous_item" and result.candidates[0]["item_id"] == fx.ID_APPLE_N3
+    assert result.exit_code == 4 and result.label == "ambiguous_item" and result.candidates[0]["item_id"] == fx.ID_APPLE_BOB
     conn = _FakeConnection(_FakeResponse(403, b'{"error":{"code":"role_denied"},"request_id":"req_5123456789abcdef01234567"}'))
     monkeypatch.setattr(client.http.client, "HTTPConnection", lambda *_a, **_k: conn)
     result = search_secrets(broker_url="http://127.0.0.1:18110", api_key="gk_x", query="a")

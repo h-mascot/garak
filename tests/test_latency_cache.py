@@ -259,7 +259,7 @@ def test_health_grace_default_off(short_home: Path):
     assert adapter._run_health_probe_locked()[0] is False
 
 
-def test_health_stays_ready_during_and_between_background_syncs_with_enterprise_config(
+def test_health_stays_ready_during_and_between_background_syncs_with_large_window_config(
     short_home: Path,
 ):
     import threading
@@ -275,7 +275,7 @@ def test_health_stays_ready_during_and_between_background_syncs_with_enterprise_
         vault_ca_cert=None,
         vault_account="fixture@example.invalid",
         # Default sync_health_max_age_seconds (60.0) is intentionally left unset
-        # as on Enterprise while fetch/background/grace windows are larger.
+        # as on a large installation while fetch/background/grace windows are larger.
         fetch_sync_max_age_seconds=300.0,
         item_index_ttl_seconds=600.0,
         background_sync_interval_seconds=120.0,
@@ -303,7 +303,7 @@ def test_health_stays_ready_during_and_between_background_syncs_with_enterprise_
         assert _calls(calls) == []
 
         # At t+90s (past 60s sync_health_max_age_seconds, before 120s bg sync),
-        # with the Enterprise background warmer running, uncontended /health
+        # with the background warmer running, uncontended /health
         # honestly reports (True, "ready_stale_sync") WITHOUT spawning a doomed 10s probe.
         clock.advance(45.0)
         assert adapter.check_health() == (True, "ready_stale_sync")
@@ -691,7 +691,7 @@ def test_important3_honest_sync_health_max_age_no_warmer_zero_grace_and_terminal
 def test_round2_i3_nonsync_lock_stopped_warmer_and_singleflight_probe_generation(
     short_home: Path,
 ):
-    """Round 2 I3:
+    """Review pass 2 I3:
     1. Non-sync `_op_lock` holder (`list`, `_sync_in_progress == False`) without a running warmer
        at sync age 90s (sync_health_max_age=60, grace=300) returns `(False, "busy")`, NEVER `ready_stale_sync`.
     2. Stopped warmer invalidates cached `ready_stale_sync` immediately on cache revalidation (even within 5s TTL).
@@ -869,7 +869,7 @@ def test_round2_i3_nonsync_lock_stopped_warmer_and_singleflight_probe_generation
 def test_round10_i2_concurrent_health_callers_agree_when_sync_max_age_is_zero(
     short_home: Path,
 ):
-    """Round 10 IMPORTANT 2:
+    """Review pass 10 IMPORTANT 2:
     With `sync_health_max_age_seconds=0.0`, a leader executing a live probe and a
     coalesced waiter joining that same in-flight probe MUST both observe `ready`
     consistently (HTTP 200 / `(True, "ready")`) on a single sync probe, while a

@@ -32,9 +32,9 @@ def test_create_authorization_validation_audit_alerts(short_home):
     service = GarakService(cfg, vault=vault, keystore=store, audit=audit, alerts=alerts, clock=clock)
     def key(agent, **kw):
         return service.admin_create_key(agent_id=agent, agent_name=agent, scopes=[], peer_uid=os.geteuid(), **kw)
-    writer = key('data')
-    service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
-    reader = key('book')
+    writer = key('writer')
+    service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
+    reader = key('reader')
     assert reader['key']['role'] == 'read-only'
     with pytest.raises(ValueError):
         service.admin_set_role(agent_id='other', role='invalid', peer_uid=os.geteuid())
@@ -191,13 +191,13 @@ elif a[0] == 'create':
     client = AdminClient(cfg.admin_socket_path)
     secret = 'never-expose-password-3819'
     try:
-        writers = [client.key_create(agent_id=a, agent_name=a, scopes=[]) for a in ('Data', 'Book')]
-        for agent in ('Data', 'Book'):
+        writers = [client.key_create(agent_id=a, agent_name=a, scopes=[]) for a in ('WriterA', 'WriterB')]
+        for agent in ('WriterA', 'WriterB'):
             client.role_set(agent_id=agent, role='read-write')
-        reader = client.key_create(agent_id='Worf', agent_name='Worf', scopes=[])
+        reader = client.key_create(agent_id='Auditor', agent_name='Auditor', scopes=[])
         with pytest.raises(AdminClientError):
-            client.role_set(agent_id='Worf', role='invalid')
-        assert any(r['agent_id'] == 'worf' and r['role'] == 'read-only' for r in client.role_list()['roles'])
+            client.role_set(agent_id='Auditor', role='invalid')
+        assert any(r['agent_id'] == 'auditor' and r['role'] == 'read-only' for r in client.role_list()['roles'])
         def post(token, value):
             raw = value if isinstance(value, bytes) else json.dumps(value).encode()
             status, _, body = harness.http_request('POST', '/v1/secrets/create', body=raw, headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
@@ -242,7 +242,7 @@ def test_existing_keystore_migrates_with_write_disabled(short_home):
     import sqlite3
     cfg = GarakConfig(home_dir=short_home)
     store = KeyStore(cfg.db_path, cfg.verifier_key_path, root=cfg.home_dir)
-    record, token = store.create_key(agent_id='Data', agent_name='Data', scopes=[], created_at_iso='2026-01-01')
+    record, token = store.create_key(agent_id='Writer', agent_name='Writer', scopes=[], created_at_iso='2026-01-01')
     store.close()
     with sqlite3.connect(cfg.db_path) as conn:
         conn.execute('DROP TABLE agent_roles')
@@ -259,13 +259,13 @@ def test_tampered_capability_and_audit_failure_fail_closed(harness, monkeypatch)
     service = harness.service
     vault = Vault()
     service.vault = vault
-    worf = service.admin_create_key(agent_id='Worf', agent_name='Worf', scopes=[], peer_uid=os.geteuid())
-    writer = service.admin_create_key(agent_id='Data', agent_name='Data', scopes=[], peer_uid=os.geteuid())
-    service.admin_set_role(agent_id='Data', role='read-write', peer_uid=os.geteuid())
+    auditor = service.admin_create_key(agent_id='Auditor', agent_name='Auditor', scopes=[], peer_uid=os.geteuid())
+    writer = service.admin_create_key(agent_id='Writer', agent_name='Writer', scopes=[], peer_uid=os.geteuid())
+    service.admin_set_role(agent_id='Writer', role='read-write', peer_uid=os.geteuid())
     body = json.dumps({'name': 'test', 'type': 'login', 'password': 'hidden'}).encode()
     def send(token):
         return service.handle_create(peer_ip='127.0.0.1', auth_header='Bearer ' + token, content_type='application/json', raw_body=body)
-    assert send(worf['token']).status == 403
+    assert send(auditor['token']).status == 403
     def fail(record):
         raise AuditUnavailableError('unavailable')
     monkeypatch.setattr(service.audit, 'write', fail)
@@ -273,7 +273,7 @@ def test_tampered_capability_and_audit_failure_fail_closed(harness, monkeypatch)
     assert not vault.items
     service.vault = harness.vault
 
-@pytest.mark.parametrize('agent', ['data', 'book', 'henry', 'worf'])
+@pytest.mark.parametrize('agent', ['reader', 'writer', 'owner', 'auditor'])
 def test_role_change_applies_to_existing_keys_and_is_audited(harness, agent):
     from garak.admin_client import AdminClient
     from garak.admin_socket import AdminSocketServer
@@ -309,7 +309,7 @@ def test_legacy_write_flag_migrates(short_home):
     import sqlite3
     cfg = GarakConfig(home_dir=short_home)
     store = KeyStore(cfg.db_path, cfg.verifier_key_path, root=cfg.home_dir)
-    store.create_key(agent_id='Worf', agent_name='Worf', scopes=[], created_at_iso='2026-01-01')
+    store.create_key(agent_id='Auditor', agent_name='Auditor', scopes=[], created_at_iso='2026-01-01')
     store.close()
     with sqlite3.connect(cfg.db_path) as conn:
         conn.execute('DROP TABLE agent_roles')
@@ -317,7 +317,7 @@ def test_legacy_write_flag_migrates(short_home):
         conn.execute('UPDATE keys SET can_write = 1')
     store = KeyStore(cfg.db_path, cfg.verifier_key_path, root=cfg.home_dir)
     try:
-        assert store.get_agent_role(' WORF ') == 'read-write'
+        assert store.get_agent_role(' AUDITOR ') == 'read-write'
         assert 'can_write' not in {r[1] for r in store._conn.execute('PRAGMA table_info(keys)')}
     finally:
         store.close()
@@ -328,7 +328,7 @@ def test_encode_bw_payload_matches_bw_encode_utf8_json():
     from garak.vault import _encode_bw_payload
 
     sample = {
-        'name': 'Entity default-org machine credential — Worf',
+        'name': 'writer machine credential — Auditor',
         'type': 2,
         'secureNote': {'type': 0},
         'notes': 'TOKEN="alpha=1"\nUNICODE=🔐café\n',
@@ -342,14 +342,14 @@ def test_encode_bw_payload_matches_bw_encode_utf8_json():
     assert decoded_utf8 == json.dumps(sample, separators=(',', ':'), ensure_ascii=False)
 
 
-def test_warm_enterprise_create_uses_fresh_sync_and_live_checks_without_encode(harness):
+def test_warm_create_uses_fresh_sync_and_live_checks_without_encode(harness):
     from dataclasses import replace
     from garak.vault import BitwardenCLIAdapter
 
     root = harness.home_dir.parent
-    script = root / 'bw-enterprise-create'
-    state = root / 'enterprise-vault.json'
-    calls = root / 'enterprise-calls.jsonl'
+    script = root / 'bw-create'
+    state = root / 'vault-state.json'
+    calls = root / 'calls.jsonl'
     seed_items = [{'id': '11111111-1111-4111-8111-000000000001', 'type': 1, 'name': 'seed/login', 'login': {'password': 'seed-pw'}}]
     seed_folders = [{'id': 'folder-orig', 'name': 'agent-created'}]
     state.write_text(json.dumps({
@@ -368,7 +368,7 @@ with open({str(calls)!r}, 'a') as f:
 if a[0] == 'status':
     print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
 elif a[0] == 'unlock':
-    print('enterprise-session')
+    print('unlocked-session')
 elif a[0] == 'sync':
     state['local_items'] = copy.deepcopy(state['remote_items'])
     state['local_folders'] = copy.deepcopy(state['remote_folders'])
@@ -420,9 +420,9 @@ else:
     harness.service.vault = adapter
     try:
         key = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}
 
         st, _, fetched = harness.http_request(
@@ -432,17 +432,17 @@ else:
         assert adapter._index is not None
         calls.write_text('')
 
-        # Warm Enterprise create: runs 4 clean subprocesses (sync, list items, list folders, create item),
+        # Warm create: runs 4 clean subprocesses (sync, list items, list folders, create item),
         # with 0 bw encode subprocesses and 0 redundant post-create bw sync subprocesses.
         harness.clock.advance(45.0)
-        worf_secret = 'fixture-worf-token-9928'
+        auditor_secret = 'fixture-auditor-token-9928'
         st, _, _ = harness.http_request(
             'POST',
             '/v1/secrets/create',
             body=json.dumps({
-                'name': 'Entity default-org machine credential - Worf',
+                'name': 'writer machine credential - Auditor',
                 'type': 'secure_note',
-                'notes': f'MACHINE_TOKEN={worf_secret}',
+                'notes': f'MACHINE_TOKEN={auditor_secret}',
             }).encode(),
             headers=headers,
         )
@@ -468,12 +468,12 @@ else:
             'POST',
             '/v1/secrets/fetch',
             body=json.dumps({
-                'name': 'Entity default-org machine credential - Worf',
+                'name': 'writer machine credential - Auditor',
                 'selector': {'kind': 'custom', 'name': 'MACHINE_TOKEN'},
             }).encode(),
             headers=headers,
         )
-        assert st == 200 and got['value'] == worf_secret
+        assert st == 200 and got['value'] == auditor_secret
         recorded_fetch = [json.loads(line) for line in calls.read_text().splitlines()]
         assert [c[:2] for c in recorded_fetch] == [
             ['sync', '--nointeraction'],
@@ -487,12 +487,12 @@ else:
             'POST',
             '/v1/secrets/fetch',
             body=json.dumps({
-                'name': 'Entity default-org machine credential - Worf',
+                'name': 'writer machine credential - Auditor',
                 'selector': {'kind': 'custom', 'name': 'MACHINE_TOKEN'},
             }).encode(),
             headers=headers,
         )
-        assert st2 == 200 and got2['value'] == worf_secret
+        assert st2 == 200 and got2['value'] == auditor_secret
         recorded_fetch_2 = [json.loads(line) for line in calls.read_text().splitlines()]
         assert [c[:2] for c in recorded_fetch_2] == [['get', 'item']]
 
@@ -502,7 +502,7 @@ else:
             'POST',
             '/v1/secrets/create',
             body=json.dumps({
-                'name': '  entity default-org machine credential - worf  ',
+                'name': '  writer machine credential - auditor  ',
                 'type': 'secure_note',
                 'notes': 'MACHINE_TOKEN=other',
             }).encode(),
@@ -599,9 +599,9 @@ elif a[0] == 'create' and a[1] == 'item':
     harness.service.vault = adapter
     try:
         key = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}
 
         # Warm session, index, and folder cache.
@@ -655,9 +655,9 @@ def test_create_deadlines_bound_all_locks_and_respect_cancellation(harness):
 
     service = harness.service
     key = service.admin_create_key(
-        agent_id='data', agent_name='Data', scopes=[], peer_uid=os.geteuid()
+        agent_id='writer', agent_name='Writer', scopes=[], peer_uid=os.geteuid()
     )['token']
-    service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+    service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
     raw = json.dumps({'name': 'bounded-item', 'type': 'login', 'password': 'secret'}).encode()
 
     orig_cfg = service.config
@@ -764,7 +764,7 @@ def test_create_deadlines_bound_all_locks_and_respect_cancellation(harness):
 def test_blocker1_b2_i1_never_replays_spawned_create_and_validates_returned_id(
     harness, monkeypatch
 ):
-    """Round 2 B2 + I1 + I2:
+    """Review pass 2 B2 + I1 + I2:
     - Separate remote vs local vault state (bw list reads local; only bw sync copies remote -> local).
     - Once `bw create item` or `bw create folder` spawns, NEVER auto-replay it on ANY error:
       HTTP 502, mixed session-key diagnostic, Vault is locked, missing-folder text, bw_timeout
@@ -1018,9 +1018,9 @@ elif a[0] == 'create' and a[1] == 'item':
 
         # 5. I1: Exit 0 malformed output on `bw create item` returns HTTP 503 (never 201) and clears `_sync_ok` + `_index`.
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         for bad_mode in ('malformed_empty', 'malformed_missing_id'):
             adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=harness.clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536)
             assert adapter._sync_ok is True and adapter._index is not None
@@ -1084,7 +1084,7 @@ elif a[0] == 'create' and a[1] == 'item':
 def test_blocker1_and_important2_separate_local_remote_collide_deletion_and_folder_changes(
     harness,
 ):
-    """Round 2 B1 + I2 + I4:
+    """Review pass 2 B1 + I2 + I4:
     - Separate local vs remote state in fake bw (list reads local; only sync copies remote -> local).
     - External insertion of `collide` in remote within the 300s warm reuse window:
       `POST /v1/secrets/create` for `collide` MUST return 409 conflict with ZERO `bw create item` submissions!
@@ -1168,9 +1168,9 @@ elif a[0] == 'create' and a[1] == 'item':
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # Populate local profile AND warm _index via fetch_field + initial create.
@@ -1399,7 +1399,7 @@ elif a[0] == 'create' and a[1] == 'item':
     assert sum(it['name'] == 'no-replay' for it in json.loads(state.read_text())['items']) == 1
     assert json.loads((profile_dir / 'data.json').read_bytes()) == good_doc  # LKG restored!
 
-    # 1b. Round 2 I2: Post-command after_bw repair on `bw create folder` ALSO never replays
+    # 1b. Review pass 2 I2: Post-command after_bw repair on `bw create folder` ALSO never replays
     # `bw create folder`, never spawns `bw create item`, and clears session + _sync_ok + _index!
     assert adapter.fetch_field('seed', FieldSelector('password'), arrival_monotonic=clock.monotonic(), timeout_seconds=30.0, max_value_bytes=65536) == 'pw'
     st = json.loads(state.read_text())
@@ -1451,9 +1451,9 @@ def test_important5_6_8_pre_spawn_liveness_utf8_surrogates_and_authorize_state_e
 
     service = harness.service
     writer = service.admin_create_key(
-        agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+        agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
     )['token']
-    service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+    service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
 
     # --- IMPORTANT 6: Lone UTF-16 surrogates in EVERY supplied string field return audited 400 before side effects ---
     vault = Vault()
@@ -1636,7 +1636,7 @@ elif a[0] in ('create', 'edit'):
 def test_round4_blocker1_durable_pending_mutation_ledger_blocks_until_reconciled(
     harness,
 ):
-    """Round 4 BLOCKER 1 (B2/I2):
+    """Review pass 4 BLOCKER 1 (B2/I2):
     - When `reveal_pending_on_sync=False` across multiple successful syncs AND across adapter
       restart, uncertain `bw create item` submissions (mixed session error, timeout, 502) and
       uncertain `bw create folder` submissions fail closed with HTTP 503 (`pending_mutation_unreconciled`)
@@ -1763,9 +1763,9 @@ elif a[0] == 'create' and a[1] == 'item':
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # --- 1. Mixed session error with reveal_pending_on_sync=False across multiple syncs & restart ---
@@ -1966,7 +1966,7 @@ elif a[0] == 'create' and a[1] == 'item':
 def test_round4_blocker2_strict_cli_create_validation_and_zero_audit_disclosure(
     harness,
 ):
-    """Round 4 BLOCKER 2 (I1 audit disclosure & strict CLI response validation):
+    """Review pass 4 BLOCKER 2 (I1 audit disclosure & strict CLI response validation):
     - `GarakService.handle_create` NEVER persists `item_id` or raw subprocess fields in audit records.
     - `bw create item` and `bw create folder` parse the ENTIRE stripped stdout as a single JSON object,
       require canonical UUID `id`, exact `name` match, and expected `type`/`object` attribution.
@@ -2042,9 +2042,9 @@ elif a[0] == 'create' and a[1] == 'item':
     harness.alerts._start_delivery_worker()
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # 1. Valid 201 create succeeds AND never writes `item_id` into audit records.
@@ -2136,7 +2136,7 @@ elif a[0] == 'create' and a[1] == 'item':
 def test_round4_important2_mutation_phases_cancel_between_mutations_and_post_edit_refresh_failure(
     harness, monkeypatch
 ):
-    """Round 4 IMPORTANT 2 (I1 mutation phase):
+    """Review pass 4 IMPORTANT 2 (I1 mutation phase):
     - Cancellation after `bw create folder` succeeds and before `bw create item` spawns records
       `cancelled_after_folder_create` (NOT `cancelled_before_write`) in both audit/metrics and
       the durable per-request ledger, without spawning `bw create item`.
@@ -2231,9 +2231,9 @@ elif a[0] == 'edit' and a[1] == 'item':
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
 
         # 1. Cancellation AFTER `bw create folder` succeeds and BEFORE `bw create item` spawns:
         cancel_between = threading.Event()
@@ -2345,7 +2345,7 @@ elif a[0] == 'edit' and a[1] == 'item':
 def test_round5_blocker1_edit_committed_ledger_failure_invalidates_freshness_and_preserves_commit_audit(
     harness,
 ):
-    """Round 5 BLOCKER 1:
+    """Review pass 5 BLOCKER 1:
     - Immediately after `bw edit item` confirms success, clear `_sync_ok` / sync freshness and
       invalidate read caches BEFORE calling any fallible ledger save (`edit_committed`).
     - Injecting `pending_mutation_ledger_failed` only at `edit_committed` write preserves the known
@@ -2423,9 +2423,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # 1. Warm sync freshness and name->UUID index by fetching old-secret-name.
@@ -2520,7 +2520,7 @@ else:
 def test_round5_blocker2_service_rename_blocks_unresolved_item_reservations_across_restart(
     harness,
 ):
-    """Round 5 BLOCKER 2 (service integration):
+    """Review pass 5 BLOCKER 2 (service integration):
     - HTTP `/v1/secrets/rename` (both name-based and explicit `item_id`) across adapter restart
       aborts with HTTP 503 (`pending_mutation_unreconciled`) and 0 edits while an unresolved `"item"`
       reservation exists for the normalized destination name, then returns HTTP 409 `target_name_exists`
@@ -2605,9 +2605,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         st_c, _, _ = harness.http_request(
@@ -2664,7 +2664,7 @@ else:
 def test_round5_important1_post_hook_cancel_and_deadline_recheck_before_popen(
     harness,
 ):
-    """Round 5 IMPORTANT 1:
+    """Review pass 5 IMPORTANT 1:
     - Recheck cancellation and remaining deadline budget immediately AFTER the pre-spawn ledger hook
       returns, right before `Popen`.
     - When cancelled or expired inside/after the hook (folder create, item create before/after folder
@@ -2738,9 +2738,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
 
         real_record_res = adapter._record_spawn_reservation_locked
         real_record_phase = adapter._record_request_phase_locked
@@ -2952,7 +2952,7 @@ else:
 def test_round5_important2_ledger_serialized_byte_size_guard_and_reconciliation_headroom(
     harness,
 ):
-    """Round 5 IMPORTANT 2:
+    """Review pass 5 IMPORTANT 2:
     - Guard `pending_mutations.json` UTF-8 serialized byte size BEFORE atomic replacement.
     - New reservations fail closed (`VaultUnavailableError("pending_mutation_ledger_full")`) BEFORE
       spawning `bw` when crossing `MAX_LEDGER_RESERVATION_BYTES` (`MAX_LEDGER_BYTES - 64 KiB`),
@@ -3019,9 +3019,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         assert MAX_LEDGER_RESERVATION_BYTES == MAX_LEDGER_BYTES - 64 * 1024
@@ -3160,7 +3160,7 @@ else:
 def test_round6_folder_created_ledger_resolution_failure_preserves_phase_and_reconciles(
     harness,
 ):
-    """Round 6 IMPORTANT 1 (folder_created ledger resolution failure):
+    """Review pass 6 IMPORTANT 1 (folder_created ledger resolution failure):
     - Advancing in-memory phase to `folder_created` BEFORE `_resolve_reservation_locked` preserves
       `mutation_phase == "folder_created"` and `reason == "pending_mutation_ledger_failed"` in the
       final audit when the post-create ledger save fails.
@@ -3249,9 +3249,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
         create_body = json.dumps({
             'name': 'folder-ledger-fail-secret',
@@ -3367,7 +3367,7 @@ else:
 def test_round6_item_created_ledger_resolution_failure_preserves_phase_and_reconciles(
     harness,
 ):
-    """Round 6 IMPORTANT 1 (item_created ledger resolution failure):
+    """Review pass 6 IMPORTANT 1 (item_created ledger resolution failure):
     - Advancing in-memory phase to `item_created` BEFORE `_resolve_reservation_locked` and carrying
       `item_created` through `create_item`'s exception handler records `mutation_phase == "item_created"`
       and `reason == "pending_mutation_ledger_failed"` in the final audit when the post-create ledger
@@ -3451,9 +3451,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # Warm sync freshness and name->UUID index first.
@@ -3592,7 +3592,7 @@ else:
 def test_round7_b1_post_replace_fsync_failure_retains_create_guards_across_restart(
     harness, monkeypatch
 ):
-    """Round 6/7 B1 (post-replace directory fsync failure):
+    """Review pass 6/7 B1 (post-replace directory fsync failure):
     - When `os.replace` succeeds on post-create ledger confirmation (`folder_created` or `item_created`)
       and directory `os.fsync` fails afterward (`AtomicWritePostReplaceError`), `pending_mutations.json`
       on disk STILL retains a durable create guard recording the confirmed UUID (`target_id`).
@@ -3687,9 +3687,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
         create_body = json.dumps({
             'name': 'r7-b1-fsync-secret',
@@ -3834,7 +3834,7 @@ else:
 def test_round7_b1_final_audit_failure_retains_create_guards_across_restart(
     harness, monkeypatch
 ):
-    """Round 6/7 B1 (final audit failure after item save):
+    """Review pass 6/7 B1 (final audit failure after item save):
     - When `create_item` completes (`folder_created` + `item_created` saved durably) and final
       `audit.write` fails in `GarakService.handle_create` (HTTP 503 `audit_unavailable_after_commit`),
       the durable create guards for both the created folder UUID and created item UUID remain retained.
@@ -3930,9 +3930,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
         create_body = json.dumps({
             'name': 'r7-b1-audit-secret',
@@ -4037,7 +4037,7 @@ else:
 def test_round7_b2_uncertain_rename_reserves_destination_against_create_and_rename_across_restart(
     harness,
 ):
-    """Round 6/7 B2 (reserve normalized destination on uncertain rename):
+    """Review pass 6/7 B2 (reserve normalized destination on uncertain rename):
     - Before spawning `bw edit item <id>`, reserve the normalized destination name (`kind="rename"`,
       `key=normalized_dest`, `target_id=pinned_uuid`).
     - On delayed edit + CLI error + adapter restart, while the pinned item has not yet reconciled on
@@ -4136,9 +4136,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # 1. Uncertain rename: delayed edit queued upstream + CLI non-zero exit.
@@ -4253,7 +4253,7 @@ else:
 def test_round7_b3_rename_rejects_non_uuid_selected_and_fetched_ids_with_zero_leakage(
     harness,
 ):
-    """Round 6/7 B3 (strict UUID validation in rename):
+    """Review pass 6/7 B3 (strict UUID validation in rename):
     - Rejects malformed non-UUID `id` values in `bw list items` (lone match or ambiguous candidate set)
       BEFORE persisting to `pending_mutations.json`, passing to `bw get`/`bw edit` argv, or returning
       in HTTP 200 / 409 responses.
@@ -4317,9 +4317,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # 1. Lone matching item with non-UUID secret string in `id`: rejected before `get`/`edit`/ledger!
@@ -4450,7 +4450,7 @@ else:
 def test_round7_i1_post_replace_fsync_error_on_initial_reservation_cleans_up_without_wedge(
     harness, monkeypatch
 ):
-    """Round 6/7 I1 (`AtomicWritePostReplaceError` on never-launched initial reservation save):
+    """Review pass 6/7 I1 (`AtomicWritePostReplaceError` on never-launched initial reservation save):
     - When `os.replace` succeeds on initial reservation save (`folder_spawned`, `item_spawned`, or
       rename `edit_spawned`) and directory `os.fsync` fails afterward (`AtomicWritePostReplaceError`),
       no `bw` mutation child process is spawned and the matching never-launched reservation is cleaned
@@ -4528,9 +4528,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         real_fsync = os.fsync
@@ -4684,7 +4684,7 @@ else:
 
 
 def test_round8_b1_malformed_listings_never_release_create_reservations(harness):
-    """Round 8 BLOCKER 1:
+    """Review pass 8 BLOCKER 1:
     - Malformed `deletedDate` values (e.g. `"false"`, `False`, `0`, `""`, `"not-a-date"`,
       `"2026-02-30"`) NEVER count as trashed and NEVER retire `committed` or `unresolved`
       reservations, while still blocking duplicate name collisions.
@@ -4745,9 +4745,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         def _set_list_raw(raw_text: str) -> None:
@@ -4928,7 +4928,7 @@ else:
 
 
 def test_round8_b2_rename_strict_utf8_and_unique_key_single_object_json(harness):
-    """Round 8 BLOCKER 2:
+    """Review pass 8 BLOCKER 2:
     - On the rename full-item write path (`bw get item` before `bw edit item`), invalid UTF-8
       bytes (e.g. `0xff` inside the fetched password), duplicate JSON keys (top-level or nested),
       leading warnings, trailing garbage, or multi-object streams MUST raise
@@ -4974,9 +4974,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         valid_prefix = (
@@ -5047,7 +5047,7 @@ else:
 
 
 def test_round8_b3_strict_uuid_validated_before_index_and_on_all_fetch_paths(harness):
-    """Round 8 BLOCKER 3:
+    """Review pass 8 BLOCKER 3:
     - Validate `_is_strict_uuid` BEFORE inserting into `self._index`; keep malformed
       name matches as collision blockers (`""`), NEVER usable fetch entries.
     - Extending B3: with 60s index TTL + sync reuse, supply a synthetic secret canary as
@@ -5233,7 +5233,7 @@ else:
 
 
 def test_round9_b1_json_scalars_before_or_after_array_never_retire_reservations(harness):
-    """Round 9 BLOCKER 1:
+    """Review pass 9 BLOCKER 1:
     - Any extra JSON document — including JSON scalars (`null`, `0`, `"x"`, `true`, `false`)
       before OR after a listing array — MUST be rejected by `parse_bw_json()` and MUST NEVER
       retire either create (`committed`) or rename (`unresolved`) reservations.
@@ -5312,9 +5312,9 @@ else:
     harness.service.config = cfg
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         def _update_state(**updates):
@@ -5444,7 +5444,7 @@ else:
 
 
 def test_round9_b2_invalid_iso_timezone_offsets_stay_malformed_and_retain_guards(harness):
-    """Round 9 BLOCKER 2:
+    """Review pass 9 BLOCKER 2:
     - `_classify_deleted_date()` rejects out-of-range timezone offset hours (>23) and minutes (>59)
       for both `+` and `-` signs (e.g. `+01:99`, `-01:99`, `+24:00`, `-25:00`) BEFORE `fromisoformat()`.
     - Such rows stay classified as `"malformed"`, retain collision-blocking, and NEVER retire
@@ -5538,9 +5538,9 @@ else:
     harness.service.config = cfg
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         def _update_state(**updates):
@@ -5670,7 +5670,7 @@ else:
 
 
 def test_round9_b3_non_rfc8259_whitespace_and_control_bytes_rejected(harness):
-    """Round 9 BLOCKER 3:
+    """Review pass 9 BLOCKER 3:
     - Trailing/leading control bytes like `0x1e` (record separator) and `0x0b` (vertical tab),
       as well as `0x0c` and U+00A0, MUST NOT be stripped by Python `.strip()`.
     - On rename (`bw get item`), they raise `VaultMalformedResponseError` immediately with
@@ -5796,7 +5796,7 @@ else:
 
 
 def test_round9_i1_fetch_verifies_returned_uuid_on_all_paths(harness):
-    """Round 9 IMPORTANT 1:
+    """Review pass 9 IMPORTANT 1:
     - On explicit ID fetch, cold lookup, and warm lookup, `bw get item <UUID_A>` returning an
       item with the same name and `<UUID_B>` (or absent/malformed `id`) MUST fail closed with
       `VaultMalformedResponseError`, NEVER return item B's secret, and invalidate stale `_index`.
@@ -5968,7 +5968,7 @@ else:
 
 
 def test_round9_i2_nonfinite_float_overflow_rejected_on_parse_and_encode(harness):
-    """Round 9 IMPORTANT 2:
+    """Review pass 9 IMPORTANT 2:
     - JSON float overflow (e.g. `"extra":1e400`, `-1e400`, nested overflow) is rejected on
       strict parse AND `parse_bw_json()`.
     - `_encode_bw_payload()` serializes with `allow_nan=False`, and `rename_item` translates
@@ -6055,7 +6055,7 @@ else:
 
 
 def test_round10_b1_malformed_truncated_json_with_embedded_empty_array_rejected(harness):
-    """Round 10 BLOCKER 1:
+    """Review pass 10 BLOCKER 1:
     - Truncated/malformed JSON containing an embedded `[]` (or `{}`) on a subsequent line
       MUST be rejected by `parse_bw_json()` instead of scanning inside the broken document
       and returning `[]`.
@@ -6122,9 +6122,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         for payload in malformed_listings[:4]:
@@ -6146,7 +6146,7 @@ else:
 def test_round10_i1_committed_rename_reservation_retires_on_reconcile_and_external_rename(
     harness,
 ):
-    """Round 10 IMPORTANT 1 (updated for Round 11 BLOCKER 1):
+    """Review pass 10 IMPORTANT 1 (updated for Review pass 11 BLOCKER 1):
     - Part 1: A successful rename A -> B keeps its committed rename reservation after
       post-edit sync (which does not verify the listing). After an external client renames
       that UUID B -> C and Garak restarts, reconciliation observes C (!= source_key A and
@@ -6236,9 +6236,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # --- Part 1: Successful rename item-A -> item-B keeps reservation until listing reconciles ---
@@ -6355,7 +6355,7 @@ else:
 
 
 def test_round10_i3_post_create_list_and_fetch_never_reuse_pre_mutation_sync(harness):
-    """Round 10 IMPORTANT 3:
+    """Review pass 10 IMPORTANT 3:
     - With `fetch_sync_max_age_seconds > 0`, a successful creation clears
       `_synced_since_last_mutation`, so an immediate `list_items` or `fetch_field`
       MUST run a fresh `bw sync` rather than reusing the pre-mutation sync and returning
@@ -6432,9 +6432,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # Warm adapter so _sync_ok is True and _last_sync_completed_at is fresh.
@@ -6492,7 +6492,7 @@ else:
 def test_round11_b1_stale_post_edit_sync_keeps_committed_rename_reservation_and_blocks_create_after_restart(
     harness,
 ):
-    """Round 11 BLOCKER 1:
+    """Review pass 11 BLOCKER 1:
     - Rename A -> B succeeds (`bw edit item` succeeds and post-edit `bw sync` succeeds),
       but due to replication lag the post-edit sync listing still shows source name A.
     - The committed rename reservation MUST remain in the ledger (not prematurely retired
@@ -6574,9 +6574,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # Rename A -> B with successful (but stale/lagged) post-edit sync still listing A.
@@ -6634,7 +6634,7 @@ else:
 def test_round11_i1_legacy_committed_rename_reservation_without_source_key_stays_protected(
     harness,
 ):
-    """Round 11 IMPORTANT 1:
+    """Review pass 11 IMPORTANT 1:
     - Legacy committed rename reservations without `source_key` (None / omitted) MUST NOT
       retire via the subsequent-external-rename branch while the server still lists A
       (or any non-destination live name).
@@ -6713,9 +6713,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # Create two committed rename reservations while server still lists their source names.
@@ -6802,8 +6802,8 @@ else:
         harness.service.config = orig_cfg
 
 
-def test_worf_h1_whitespace_new_name_rejected_and_ledger_validated_before_write(harness):
-    """Worf audit [H-1]:
+def test_auditor_h1_whitespace_new_name_rejected_and_ledger_validated_before_write(harness):
+    """Security audit [H-1]:
     - HTTP POST /v1/secrets/rename rejects whitespace-only new_name with 400 bad_request
       and never touches bw or pending_mutations.json.
     - BitwardenCLIAdapter guards empty/whitespace-only names in create_item, rename_item,
@@ -6826,9 +6826,9 @@ def test_worf_h1_whitespace_new_name_rejected_and_ledger_validated_before_write(
             )
 
     root = harness.home_dir.parent
-    script = root / 'bw-worf-h1'
-    state = root / 'worf-h1-state.json'
-    calls = root / 'worf-h1-calls.jsonl'
+    script = root / 'bw-auditor-h1'
+    state = root / 'auditor-h1-state.json'
+    calls = root / 'auditor-h1-calls.jsonl'
     folder_uuid = 'aaaa1111-1111-4111-8111-000000002001'
     src_uuid = '11111111-1111-4111-8111-000000002002'
     state.write_text(json.dumps({
@@ -6848,7 +6848,7 @@ with open({str(calls)!r}, 'a') as f:
 if a[0] == 'status':
     print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
 elif a[0] == 'unlock':
-    print('sess-worf-h1')
+    print('sess-auditor-h1')
 elif a[0] == 'sync':
     print('Synced')
 elif a[0] == 'list':
@@ -6879,9 +6879,9 @@ else:
     harness.service.vault = adapter
     try:
         writer = harness.service.admin_create_key(
-            agent_id='data', agent_name='Data', scopes=['*'], peer_uid=os.geteuid()
+            agent_id='writer', agent_name='Writer', scopes=['*'], peer_uid=os.geteuid()
         )['token']
-        harness.service.admin_set_role(agent_id='data', role='read-write', peer_uid=os.geteuid())
+        harness.service.admin_set_role(agent_id='writer', role='read-write', peer_uid=os.geteuid())
         headers = {'Authorization': 'Bearer ' + writer, 'Content-Type': 'application/json'}
 
         # 1) HTTP rename with whitespace-only new_name -> 400 bad_request, 0 bw calls, no ledger corruption.
@@ -6968,8 +6968,8 @@ else:
         harness.service.config = orig_cfg
 
 
-def test_worf_m1_invalid_utf8_bw_stdout_does_not_leak_secrets_on_exception_chain(harness):
-    """Worf audit [M-1]:
+def test_auditor_m1_invalid_utf8_bw_stdout_does_not_leak_secrets_on_exception_chain(harness):
+    """Security audit [M-1]:
     - Strict UTF-8 decode failures in parse_bw_json and _parse_strict_json_object raise
       ValueError('bw_json_invalid_utf8') from None without retaining raw stdout bytes.
     - All strict parse VaultUnavailableError sites raise from None so exc.__cause__ is None
@@ -6984,16 +6984,16 @@ def test_worf_m1_invalid_utf8_bw_stdout_does_not_leak_secrets_on_exception_chain
         parse_bw_json,
     )
 
-    secret_str = 'SUPER-SECRET-M1-SENTINEL-98765'
+    secret_str = 'SUPER-SECRET-X1-SENTINEL-98765'
     secret_bytes = secret_str.encode('ascii')
     item_uuid = '11111111-1111-4111-8111-000000003001'
     bad_obj_stdout = (
-        json.dumps({'id': item_uuid, 'type': 1, 'name': 'm1-item', 'login': {'password': secret_str}})
+        json.dumps({'id': item_uuid, 'type': 1, 'name': 'x1-item', 'login': {'password': secret_str}})
         .encode('utf-8')
         + b'\xff\n'
     )
     bad_list_stdout = (
-        json.dumps([{'id': item_uuid, 'type': 1, 'name': 'm1-item', 'login': {'password': secret_str}}])
+        json.dumps([{'id': item_uuid, 'type': 1, 'name': 'x1-item', 'login': {'password': secret_str}}])
         .encode('utf-8')
         + b'\xff\n'
     )
@@ -7035,8 +7035,8 @@ def test_worf_m1_invalid_utf8_bw_stdout_does_not_leak_secrets_on_exception_chain
     assert s_exc.value.__context__ is None
 
     root = harness.home_dir.parent
-    script = root / 'bw-worf-m1'
-    mode_path = root / 'worf-m1-mode.txt'
+    script = root / 'bw-auditor-m1'
+    mode_path = root / 'auditor-m1-mode.txt'
     mode_path.write_text('bad_get_item')
     script.write_text(f'''#!/usr/bin/env python3
 import json, sys
@@ -7045,7 +7045,7 @@ a = sys.argv[1:]
 if a[0] == 'status':
     print(json.dumps({{'serverUrl': {harness.config.vault_url!r}, 'userEmail': {harness.config.vault_account!r}, 'status': 'locked'}}))
 elif a[0] == 'unlock':
-    print('sess-worf-m1')
+    print('sess-auditor-m1')
 elif a[0] == 'sync':
     print('Synced')
 elif a[0] == 'list' and a[1] == 'items':
@@ -7053,7 +7053,7 @@ elif a[0] == 'list' and a[1] == 'items':
         sys.stdout.buffer.write({bad_list_stdout!r})
         sys.stdout.buffer.flush()
     else:
-        print(json.dumps([{{'id': {item_uuid!r}, 'type': 1, 'name': 'm1-item'}}]))
+        print(json.dumps([{{'id': {item_uuid!r}, 'type': 1, 'name': 'x1-item'}}]))
 elif a[0] == 'list' and a[1] in ('folders', 'collections'):
     if mode == 'bad_list_folders':
         sys.stdout.buffer.write({bad_list_stdout!r})
@@ -7096,11 +7096,11 @@ else:
     _assert_no_secret_on_exc_chain(e_get.value)
 
     # 3) _lookup_field_locked indexed fast path (bw get item invalid UTF-8)
-    adapter._index = {'m1-item': [item_uuid]}
+    adapter._index = {'x1-item': [item_uuid]}
     adapter._index_built_at = harness.clock.monotonic()
     with pytest.raises(VaultUnavailableError) as e_lookup:
         adapter._lookup_field_locked(
-            'm1-item',
+            'x1-item',
             FieldSelector(kind='password', name=None),
             deadline=deadline,
             max_value_bytes=4096,
@@ -7123,8 +7123,8 @@ else:
     _assert_no_secret_on_exc_chain(e_names.value)
 
 
-def test_worf_l1_parent_dir_fsync_uses_o_directory_and_o_nofollow(short_home, monkeypatch):
-    """Worf audit [L-1]: parent dir fsync opens use O_DIRECTORY | O_NOFOLLOW."""
+def test_auditor_l1_parent_dir_fsync_uses_o_directory_and_o_nofollow(short_home, monkeypatch):
+    """Security audit [L-1]: parent dir fsync opens use O_DIRECTORY | O_NOFOLLOW."""
     from garak.security import atomic_write_private_file, ensure_private_dir
     from garak.vault import BitwardenCLIAdapter
 
@@ -7159,8 +7159,8 @@ def test_worf_l1_parent_dir_fsync_uses_o_directory_and_o_nofollow(short_home, mo
     assert adapter._state_dir_sync_needed is False
 
 
-def test_worf_l2_communicate_bounded_reap_uses_brief_floor(monkeypatch):
-    """Worf audit [L-2]: post-SIGKILL reaping uses a brief bounded floor (>= 0.05s)."""
+def test_auditor_l2_communicate_bounded_reap_uses_brief_floor(monkeypatch):
+    """Security audit [L-2]: post-SIGKILL reaping uses a brief bounded floor (>= 0.05s)."""
     import subprocess
     import time
     from garak.master import _communicate_bounded

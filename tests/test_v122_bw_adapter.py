@@ -149,12 +149,12 @@ def _get(adapter: BitwardenCLIAdapter, name: str, **kwargs) -> str:
 
 def test_qualified_fetch_call_sequences(short_home: Path):
     adapter, _state, calls = _setup(short_home)
-    assert _get(adapter, "apple.com", match_username=fx.USERNAME_N3.upper()) == fx.PW_APPLE_N3
-    assert _argv(calls) == [STATUS, UNLOCK, SYNC, LIST_ITEMS, _get_item(fx.ID_APPLE_N3)]
+    assert _get(adapter, "apple.com", match_username=fx.USERNAME_BOB.upper()) == fx.PW_APPLE_BOB
+    assert _argv(calls) == [STATUS, UNLOCK, SYNC, LIST_ITEMS, _get_item(fx.ID_APPLE_BOB)]
     _calls(calls)
     calls.unlink()
-    assert _get(adapter, "apple.com", item_id=fx.ID_APPLE_HENRY) == fx.PW_APPLE_HENRY
-    assert _argv(calls) == [SYNC, _get_item(fx.ID_APPLE_HENRY)]  # no listing for an explicit id
+    assert _get(adapter, "apple.com", item_id=fx.ID_APPLE_ALICE) == fx.PW_APPLE_ALICE
+    assert _argv(calls) == [SYNC, _get_item(fx.ID_APPLE_ALICE)]  # no listing for an explicit id
     calls.unlink()
     with pytest.raises(ItemNotFoundError) as exc:
         _get(adapter, "apple.com", item_id=fx.uuid(404))
@@ -171,7 +171,7 @@ def test_qualified_fetch_call_sequences(short_home: Path):
     with pytest.raises(AmbiguousMatchError) as exc:
         _get(adapter, "apple.com")
     assert exc.value.reason == "ambiguous_item"
-    assert [c["item_id"] for c in exc.value.candidates] == [fx.ID_APPLE_HENRY, fx.ID_APPLE_N3]
+    assert [c["item_id"] for c in exc.value.candidates] == [fx.ID_APPLE_ALICE, fx.ID_APPLE_BOB]
     # Only ids, usernames, and types were ever retained from the listing.
     assert all(set(c) == {"item_id", "username", "item_type"} for c in exc.value.candidates)
 
@@ -181,47 +181,47 @@ def test_rename_edits_only_the_name_over_stdin_and_invalidates_index(short_home:
     original = json.loads(state.read_text())["items"]
     # Warm the name->UUID index through a normal fetch.
     assert _get(adapter, "Amex UK") == fx.PW_AMEX
-    assert adapter._index is not None and adapter._index.get("apple.com") == [fx.ID_APPLE_HENRY, fx.ID_APPLE_N3]
+    assert adapter._index is not None and adapter._index.get("apple.com") == [fx.ID_APPLE_ALICE, fx.ID_APPLE_BOB]
     calls.unlink()
 
     result = adapter.rename_item(
         name="apple.com",
-        new_name="apple.com (n3)",
-        match_username=fx.USERNAME_N3,
+        new_name="apple.com (bob)",
+        match_username=fx.USERNAME_BOB,
         timeout_seconds=20.0,
     )
-    assert result == {"item_id": fx.ID_APPLE_N3, "old_name": "apple.com", "new_name": "apple.com (n3)"}
+    assert result == {"item_id": fx.ID_APPLE_BOB, "old_name": "apple.com", "new_name": "apple.com (bob)"}
     assert adapter._index is None  # dropped before anything else could resolve through it
-    assert _argv(calls) == [SYNC, LIST_ITEMS, _get_item(fx.ID_APPLE_N3), _edit_item(fx.ID_APPLE_N3), SYNC]
+    assert _argv(calls) == [SYNC, LIST_ITEMS, _get_item(fx.ID_APPLE_BOB), _edit_item(fx.ID_APPLE_BOB), SYNC]
 
     logged = _calls(calls)
     edit_call = next(c for c in logged if c["argv"][:2] == ["edit", "item"])
-    assert edit_call["argv"] == _edit_item(fx.ID_APPLE_N3)
+    assert edit_call["argv"] == _edit_item(fx.ID_APPLE_BOB)
     # The log stores each call's stdin base64-wrapped; the edit's stdin is
     # itself the base64-encoded UTF-8 JSON payload, hence the second decode.
     encoded = base64.b64decode(edit_call["stdin"]).decode()
     sent = json.loads(base64.b64decode(encoded))
-    source = next(item for item in original if item["id"] == fx.ID_APPLE_N3)
-    assert sent == {**source, "name": "apple.com (n3)"}  # full item, name only changed
+    source = next(item for item in original if item["id"] == fx.ID_APPLE_BOB)
+    assert sent == {**source, "name": "apple.com (bob)"}  # full item, name only changed
     assert base64.b64decode(encoded) == json.dumps(sent, separators=(",", ":"), ensure_ascii=False).encode()
     # The encoded (secret-bearing) item never travels in argv.
     assert all(encoded[:24] not in " ".join(c["argv"]) for c in logged)
-    assert all(base64.b64encode(fx.PW_APPLE_N3.encode()).decode()[:20] not in " ".join(c["argv"]) for c in logged)
+    assert all(base64.b64encode(fx.PW_APPLE_BOB.encode()).decode()[:20] not in " ".join(c["argv"]) for c in logged)
 
     stored = json.loads(state.read_text())["items"]
-    renamed = next(item for item in stored if item["id"] == fx.ID_APPLE_N3)
-    assert renamed == {**source, "name": "apple.com (n3)"}
-    assert [item for item in stored if item["id"] != fx.ID_APPLE_N3] == [item for item in original if item["id"] != fx.ID_APPLE_N3]
+    renamed = next(item for item in stored if item["id"] == fx.ID_APPLE_BOB)
+    assert renamed == {**source, "name": "apple.com (bob)"}
+    assert [item for item in stored if item["id"] != fx.ID_APPLE_BOB] == [item for item in original if item["id"] != fx.ID_APPLE_BOB]
 
     # Post-rename lookups use a fresh listing: new name unique, old name resolves to the other item.
-    assert _get(adapter, "apple.com (n3)") == fx.PW_APPLE_N3
-    assert _get(adapter, "apple.com") == fx.PW_APPLE_HENRY
+    assert _get(adapter, "apple.com (bob)") == fx.PW_APPLE_BOB
+    assert _get(adapter, "apple.com") == fx.PW_APPLE_ALICE
 
 
 def test_rename_conflicts_and_failures(short_home: Path):
     adapter, state, calls = _setup(short_home)
     with pytest.raises(TargetNameExistsError):
-        adapter.rename_item(name="apple.com", new_name="amex uk", match_username=fx.USERNAME_N3, timeout_seconds=20.0)
+        adapter.rename_item(name="apple.com", new_name="amex uk", match_username=fx.USERNAME_BOB, timeout_seconds=20.0)
     with pytest.raises(ItemNotFoundError):
         adapter.rename_item(name="missing", new_name="x", timeout_seconds=20.0)
     with pytest.raises(ItemNotFoundError) as exc:
@@ -236,12 +236,12 @@ def test_rename_conflicts_and_failures(short_home: Path):
 
     # A failing edit surfaces as a vault error and leaves the index gone.
     data = json.loads(state.read_text())
-    data["edit_fail_ids"] = [fx.ID_APPLE_HENRY]
+    data["edit_fail_ids"] = [fx.ID_APPLE_ALICE]
     state.write_text(json.dumps(data))
     from garak.errors import VaultError
 
     with pytest.raises(VaultError) as exc2:
-        adapter.rename_item(name="apple.com", new_name="apple.com (henry)", match_username=fx.USERNAME_HENRY, timeout_seconds=20.0)
+        adapter.rename_item(name="apple.com", new_name="apple.com (alice)", match_username=fx.USERNAME_ALICE, timeout_seconds=20.0)
     assert exc2.value.reason == "edit_operation_failed"
     assert adapter._index is None
 
@@ -251,21 +251,21 @@ def test_rename_recovers_when_post_edit_sync_loses_the_session(short_home: Path)
     data = json.loads(state.read_text())
     data["invalidate_sync_after_edit"] = 1
     state.write_text(json.dumps(data))
-    result = adapter.rename_item(name="apple.com", new_name="apple.com (n3)", match_username=fx.USERNAME_N3, timeout_seconds=20.0)
-    assert result["item_id"] == fx.ID_APPLE_N3
+    result = adapter.rename_item(name="apple.com", new_name="apple.com (bob)", match_username=fx.USERNAME_BOB, timeout_seconds=20.0)
+    assert result["item_id"] == fx.ID_APPLE_BOB
     argv = _argv(calls)
-    assert argv.count(_edit_item(fx.ID_APPLE_N3)) == 1  # never retries bw edit item post-commit
+    assert argv.count(_edit_item(fx.ID_APPLE_BOB)) == 1  # never retries bw edit item post-commit
     assert argv.count(UNLOCK) == 2  # status + unlock recovery
     assert argv[-3:] == [STATUS, UNLOCK, SYNC]  # strictly read-only post-edit sync reconciliation
     assert argv[6:9] == [SYNC, STATUS, UNLOCK]  # failed sync, then recovery
-    renamed = next(item for item in json.loads(state.read_text())["items"] if item["id"] == fx.ID_APPLE_N3)
-    assert renamed["name"] == "apple.com (n3)" and renamed["login"]["password"] == fx.PW_APPLE_N3
+    renamed = next(item for item in json.loads(state.read_text())["items"] if item["id"] == fx.ID_APPLE_BOB)
+    assert renamed["name"] == "apple.com (bob)" and renamed["login"]["password"] == fx.PW_APPLE_BOB
 
 
 def test_rename_b3_replacement_explicit_id_disconnect_and_precommit_pinning(
     short_home: Path,
 ):
-    """Round 2 B3:
+    """Review pass 2 B3:
     - Post-edit recovery when original row A is replaced by row B holding the old name:
       completes read-only sync reconciliation, edits A once and B ZERO times!
     - Explicit `item_id` rename succeeds cleanly when post-edit sync loses session (no item_name_mismatch).
@@ -420,7 +420,7 @@ else:
 def test_rename_i5_post_edit_sync_timeout_or_deadline_expiry_invalidates_freshness(
     short_home: Path,
 ):
-    """Round 2 I5:
+    """Review pass 2 I5:
     - Separate remote vs local snapshots (list/get read local; only sync copies remote -> local).
     - Once `bw edit item` commits to remote, pre-edit `_sync_ok` and `_index` are cleared BEFORE
       post-edit sync runs. If post-edit sync times out OR deadline expires before post-edit sync spawns,
@@ -560,7 +560,7 @@ else:
 def test_round2_i4_idless_collisions_rejected_cold_and_warm_across_fetch_rename_create(
     short_home: Path,
 ):
-    """Round 2 I4:
+    """Review pass 2 I4:
     - Mixed valid + ID-less live rows (`mixed-dup`) and lone ID-less live rows (`solo-idless`)
       are rejected consistently across `fetch_field` (unqualified & match_username, cold & warm),
       `rename_item` (source `name` and target `new_name`), `create_item`, and `FakeVaultAdapter`.
@@ -708,11 +708,11 @@ def test_list_items_builds_value_free_catalog(short_home: Path):
     assert catalog.folder_names == {"folder-personal": "Personal"}
     assert catalog.collection_names == {}
     by_id = {s.item_id: s for s in catalog.items}
-    assert set(by_id) == {fx.ID_APPLE_HENRY, fx.ID_APPLE_N3, fx.ID_AMEX, fx.ID_ENV_NOTE, fx.ID_EMPTY_CARD, fx.ID_HIDDEN_ONLY, fx.ID_EMPTY_LOGIN}
-    assert by_id[fx.ID_APPLE_HENRY].tags == ("personal", "email")
-    assert by_id[fx.ID_APPLE_N3].tags == ()  # hidden field never indexed
+    assert set(by_id) == {fx.ID_APPLE_ALICE, fx.ID_APPLE_BOB, fx.ID_AMEX, fx.ID_ENV_NOTE, fx.ID_EMPTY_CARD, fx.ID_HIDDEN_ONLY, fx.ID_EMPTY_LOGIN}
+    assert by_id[fx.ID_APPLE_ALICE].tags == ("personal", "email")
+    assert by_id[fx.ID_APPLE_BOB].tags == ()  # hidden field never indexed
     assert by_id[fx.ID_ENV_NOTE].tags == ("env",) and by_id[fx.ID_ENV_NOTE].has_env_notes
-    assert by_id[fx.ID_APPLE_HENRY].text_fields == ("tags",) and by_id[fx.ID_APPLE_HENRY].has_hidden_fields
+    assert by_id[fx.ID_APPLE_ALICE].text_fields == ("tags",) and by_id[fx.ID_APPLE_ALICE].has_hidden_fields
     assert by_id[fx.ID_AMEX].collection_ids == ("coll-work",)
     assert not any(sentinel in repr(catalog) for sentinel in fx.SECRET_SENTINELS)
     calls.unlink()
@@ -732,7 +732,7 @@ def test_get_item_not_found_marker_is_a_404_not_a_503(short_home: Path):
 def test_round4_important1_pre_edit_recovery_rechecks_source_ambiguity_and_idless_collision(
     short_home: Path,
 ):
-    """Round 4 IMPORTANT 1 (I4 pre-edit recovery on name-based rename) + NIT:
+    """Review pass 4 IMPORTANT 1 (I4 pre-edit recovery on name-based rename) + NIT:
     - During pre-edit recovery (when `bw get item A` loses session before `bw edit`), an originally
       name-based rename MUST re-run full source ambiguity, ID-less collision, and username selection,
       and require the sole selected ID to equal `pinned_id`.
@@ -892,7 +892,7 @@ else:
 def test_round5_blocker2_rename_checks_unresolved_item_reservations_across_restart_and_recovery(
     short_home: Path,
 ):
-    """Round 5 BLOCKER 2:
+    """Review pass 5 BLOCKER 2:
     - Both name-based and explicit `item_id` renames (including pre-edit recovery passes) check
       the normalized destination name against unresolved `"item"` reservations under the profile lock.
     - Across adapter restart while pending: abort with `VaultUnavailableError("pending_mutation_unreconciled")`

@@ -30,12 +30,12 @@ def test_search_query_is_case_insensitive_substring_on_name(harness: TestHarness
     status, headers, body = fx.post(harness, SEARCH, {"query": "APPLE"}, keys["star"])
     assert status == 200 and headers["cache-control"] == "no-store"
     assert body["total_matched"] == 2 and body["truncated"] is False
-    assert [m["item_id"] for m in body["matches"]] == [fx.ID_APPLE_HENRY, fx.ID_APPLE_N3]
+    assert [m["item_id"] for m in body["matches"]] == [fx.ID_APPLE_ALICE, fx.ID_APPLE_BOB]
     assert body["matches"][0] == {
-        "item_id": fx.ID_APPLE_HENRY,
+        "item_id": fx.ID_APPLE_ALICE,
         "name": "apple.com",
         "item_type": "login",
-        "username": fx.USERNAME_HENRY,
+        "username": fx.USERNAME_ALICE,
         "folder": "Personal",
         "tags": ["personal", "email"],
         "duplicate_name": True,
@@ -54,9 +54,9 @@ def test_search_tag_matches_folder_collection_or_non_hidden_custom_tag(harness: 
     status, _, body = fx.post(harness, SEARCH, {"tag": "PERSONAL"}, keys["star"])
     # Both apple.com items are in the "Personal" folder; the hidden "tag" value on
     # the second item is not what matched it, and nothing else matches.
-    assert [m["item_id"] for m in body["matches"]] == [fx.ID_APPLE_HENRY, fx.ID_APPLE_N3]
+    assert [m["item_id"] for m in body["matches"]] == [fx.ID_APPLE_ALICE, fx.ID_APPLE_BOB]
     status, _, body = fx.post(harness, SEARCH, {"tag": "email"}, keys["star"])
-    assert [m["item_id"] for m in body["matches"]] == [fx.ID_APPLE_HENRY]
+    assert [m["item_id"] for m in body["matches"]] == [fx.ID_APPLE_ALICE]
     status, _, body = fx.post(harness, SEARCH, {"tag": "work"}, keys["star"])
     assert [m["item_id"] for m in body["matches"]] == [fx.ID_AMEX]
     status, _, body = fx.post(harness, SEARCH, {"tag": "env"}, keys["star"])
@@ -86,7 +86,7 @@ def test_search_tag_matches_folder_collection_or_non_hidden_custom_tag(harness: 
 def test_search_query_and_tag_are_anded(harness: TestHarness):
     keys = _setup(harness)
     status, _, body = fx.post(harness, SEARCH, {"query": "apple", "tag": "personal"}, keys["star"])
-    assert [m["item_id"] for m in body["matches"]] == [fx.ID_APPLE_HENRY, fx.ID_APPLE_N3]
+    assert [m["item_id"] for m in body["matches"]] == [fx.ID_APPLE_ALICE, fx.ID_APPLE_BOB]
     status, _, body = fx.post(harness, SEARCH, {"query": "amex", "tag": "personal"}, keys["star"])
     assert body["matches"] == [] and body["total_matched"] == 0
     status, _, body = fx.post(harness, SEARCH, {"query": "amex", "tag": "work"}, keys["star"])
@@ -104,7 +104,7 @@ def test_search_is_scope_filtered_before_counting(harness: TestHarness):
     # duplicate pair and is told so; the trashed third copy stays invisible.
     status, _, body = fx.post(harness, SEARCH, {"query": "apple"}, keys["one_apple"])
     assert body["total_matched"] == 2
-    assert {m["item_id"] for m in body["matches"]} == {fx.ID_APPLE_HENRY, fx.ID_APPLE_N3}
+    assert {m["item_id"] for m in body["matches"]} == {fx.ID_APPLE_ALICE, fx.ID_APPLE_BOB}
     assert all(m["duplicate_name"] is True for m in body["matches"])
     # An empty scope sees nothing, without error.
     status, _, body = fx.post(harness, SEARCH, {"query": "apple"}, keys["empty"])
@@ -198,11 +198,11 @@ def test_list_summary_items_and_filters(harness: TestHarness):
     assert names == sorted(names, key=str.casefold) == ["Amex UK", "apple.com", "apple.com", "empty card", "empty login", "env note", "hidden only"]
     assert len(body["items"]) == 7  # deleted item is never listed
     by_id = {item["item_id"]: item for item in body["items"]}
-    assert by_id[fx.ID_APPLE_HENRY] == {
-        "item_id": fx.ID_APPLE_HENRY,
+    assert by_id[fx.ID_APPLE_ALICE] == {
+        "item_id": fx.ID_APPLE_ALICE,
         "name": "apple.com",
         "item_type": "login",
-        "username": fx.USERNAME_HENRY,
+        "username": fx.USERNAME_ALICE,
         "readable_by_garak": True,
         "readable_fields": ["password", "username", "tags"],
         "duplicate_name": True,
@@ -224,7 +224,7 @@ def test_list_summary_items_and_filters(harness: TestHarness):
     status, _, body = fx.post(harness, LIST, {"filter": "unreadable"}, keys["star"])
     assert {item["name"] for item in body["items"]} == {"empty card", "empty login"}
     status, _, body = fx.post(harness, LIST, {"filter": "duplicates"}, keys["star"])
-    assert [item["item_id"] for item in body["items"]] == [fx.ID_APPLE_HENRY, fx.ID_APPLE_N3]
+    assert [item["item_id"] for item in body["items"]] == [fx.ID_APPLE_ALICE, fx.ID_APPLE_BOB]
     record = [r for r in harness.read_all_audit_records() if r["operation"] == "list"][-1]
     assert record["result"] == "ok" and record["filter"] == "duplicates" and record["returned"] == 2
 
@@ -337,8 +337,8 @@ def test_admin_inventory_over_unix_socket(harness: TestHarness):
                 "name": "apple.com",
                 "count": 2,
                 "items": [
-                    {"item_id": fx.ID_APPLE_HENRY, "item_type": "login"},
-                    {"item_id": fx.ID_APPLE_N3, "item_type": "login"},
+                    {"item_id": fx.ID_APPLE_ALICE, "item_type": "login"},
+                    {"item_id": fx.ID_APPLE_BOB, "item_type": "login"},
                 ],
             }
         ]
@@ -360,7 +360,7 @@ def test_admin_inventory_over_unix_socket(harness: TestHarness):
                 capture_output=True, text=True, env=env, timeout=30,
             )
             assert proc.returncode == 0, proc.stderr
-            assert fx.ID_APPLE_N3 in proc.stdout and fx.PW_APPLE_N3 not in proc.stdout
+            assert fx.ID_APPLE_BOB in proc.stdout and fx.PW_APPLE_BOB not in proc.stdout
             fx.assert_no_secrets(proc.stdout + proc.stderr, "cli report --inventory")
             assert all(u not in proc.stdout for u in fx.USERNAMES)
             if extra == ["--json"]:

@@ -30,8 +30,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-URL_FILE = "/Users/enterprise/.garak/alert-webhook.url"
-LOG_FILE = "/Users/enterprise/.garak/logs/discord-alert-adapter.log"
+# Owner-only files under the invoking user's Garak home.
+_GARAK_HOME = os.path.join(os.path.expanduser("~"), ".garak")
+URL_FILE = os.path.join(_GARAK_HOME, "alert-webhook.url")
+LOG_FILE = os.path.join(_GARAK_HOME, "logs", "discord-alert-adapter.log")
 ALLOWED_HOSTS = ("discord.com",)
 URL_PATH_PREFIX = "/api/webhooks/"
 DEADLINE_SECONDS = 12.0
@@ -145,7 +147,7 @@ _HEALTH_GLOSS = {
     "unknown": "the broker reports an unknown health state",
 }
 _HEALTH_ACTION = {
-    "busy": "run `garak status`; if it stays stuck, restart ai.enterprise.garak",
+    "busy": "run `garak status`; if it stays stuck, restart the Garak daemon",
     "locked": "unlock Bitwarden (or check the keychain helper); the broker recovers on its own",
     "vault_unavailable": "check the vault URL, CA cert and Bitwarden reachability",
     "wrong_server": "check vault_url and vault_account in ~/.garak/config.json",
@@ -153,7 +155,7 @@ _HEALTH_ACTION = {
     "master_unavailable": "check the keychain helper item and its ACL",
     "audit_unavailable": "check permissions and free space on ~/.garak/audit",
     "state_unavailable": "check permissions and free space on ~/.garak/state",
-    "shutting_down": "expected while ai.enterprise.garak restarts",
+    "shutting_down": "expected while the Garak daemon restarts",
     "unknown": "run `garak status` and check the daemon log",
 }
 
@@ -261,7 +263,7 @@ def format_message(payload):
     elif rule == "unknown_source":
         headline = f"blocked a request from an unlisted IP — {peer or 'unknown peer'}"
         what = "the peer is not in allowed_peers, so the request was refused"
-        action = "if this IP is expected, add it to allowed_peers in ~/.garak/config.json and restart ai.enterprise.garak"
+        action = "if this IP is expected, add it to allowed_peers in ~/.garak/config.json and restart the Garak daemon"
     elif rule == "repeated_denials":
         headline = f"{count if count is not None else 'repeated'} denials in 60s — {subject or 'unknown caller'}"
         what = "the caller is refused repeatedly: a wrong or revoked key, or a scope it does not hold (scope denials look like 'not found' to the caller)"

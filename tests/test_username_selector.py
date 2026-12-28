@@ -16,11 +16,11 @@ def test_extract_username_from_login_item() -> None:
         "id": "item-1",
         "type": BW_ITEM_LOGIN,
         "name": "Amex UK",
-        "login": {"username": "henry.user", "password": "secret-password"},
+        "login": {"username": "alice.user", "password": "secret-password"},
     }
     assert (
         extract_field_from_item(item, "Amex UK", FieldSelector(kind="username"))
-        == "henry.user"
+        == "alice.user"
     )
     assert (
         extract_field_from_item(item, "Amex UK", FieldSelector(kind="password"))

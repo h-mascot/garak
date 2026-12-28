@@ -20,8 +20,8 @@ def uuid(n: int) -> str:
     return f"{UUID_PREFIX}{n:012d}"
 
 
-ID_APPLE_HENRY = uuid(1)
-ID_APPLE_N3 = uuid(2)
+ID_APPLE_ALICE = uuid(1)
+ID_APPLE_BOB = uuid(2)
 ID_AMEX = uuid(3)
 ID_ENV_NOTE = uuid(4)
 ID_EMPTY_CARD = uuid(5)
@@ -29,12 +29,12 @@ ID_DELETED = uuid(6)
 ID_HIDDEN_ONLY = uuid(7)
 ID_EMPTY_LOGIN = uuid(8)
 
-USERNAME_HENRY = "henryimascot@gmail.com"
-USERNAME_N3 = "henrino3@gmail.com"
+USERNAME_ALICE = "alice.user@example.invalid"
+USERNAME_BOB = "bob.user@example.invalid"
 USERNAME_AMEX = "amex-user@example.invalid"
 
-PW_APPLE_HENRY = "fixture-pw-apple-henry-5f1"
-PW_APPLE_N3 = "fixture-pw-apple-n3-5f2"
+PW_APPLE_ALICE = "fixture-pw-apple-alice-5f1"
+PW_APPLE_BOB = "fixture-pw-apple-bob-5f2"
 PW_AMEX = "fixture-pw-amex-5f3"
 PW_DELETED = "fixture-pw-deleted-5f4"
 HIDDEN_VALUE = "fixture-hidden-value-5f5"
@@ -42,14 +42,14 @@ ENV_VALUE = "fixture-env-value-5f6"
 ENV_KEY = "FIXTURE_API_KEY"
 
 SECRET_SENTINELS = (
-    PW_APPLE_HENRY,
-    PW_APPLE_N3,
+    PW_APPLE_ALICE,
+    PW_APPLE_BOB,
     PW_AMEX,
     PW_DELETED,
     HIDDEN_VALUE,
     ENV_VALUE,
 )
-USERNAMES = (USERNAME_HENRY, USERNAME_N3, USERNAME_AMEX)
+USERNAMES = (USERNAME_ALICE, USERNAME_BOB, USERNAME_AMEX)
 
 
 def standard_items() -> list[dict[str, Any]]:
@@ -57,10 +57,10 @@ def standard_items() -> list[dict[str, Any]]:
     unreadable card, plus deleted/hidden-only/empty edge items."""
     return [
         {
-            "id": ID_APPLE_HENRY,
+            "id": ID_APPLE_ALICE,
             "type": 1,
             "name": "apple.com",
-            "login": {"username": USERNAME_HENRY, "password": PW_APPLE_HENRY},
+            "login": {"username": USERNAME_ALICE, "password": PW_APPLE_ALICE},
             "folderId": "folder-personal",
             "fields": [
                 {"name": "tags", "type": 0, "value": "personal, email"},
@@ -68,10 +68,10 @@ def standard_items() -> list[dict[str, Any]]:
             ],
         },
         {
-            "id": ID_APPLE_N3,
+            "id": ID_APPLE_BOB,
             "type": 1,
             "name": "apple.com",
-            "login": {"username": USERNAME_N3, "password": PW_APPLE_N3},
+            "login": {"username": USERNAME_BOB, "password": PW_APPLE_BOB},
             "folderId": "folder-personal",
             "fields": [
                 {"name": "tag", "type": 1, "value": "personal-hidden-not-a-tag"},

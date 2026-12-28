@@ -65,8 +65,8 @@ PROFILE_SENTINELS = (
     "fixture-refresh-token-sentinel-7a2",
     "fixture-private-key-sentinel-7a3",
     "fixture-user-key-sentinel-7a4",
-    fx.PW_APPLE_HENRY,
-    fx.PW_APPLE_N3,
+    fx.PW_APPLE_ALICE,
+    fx.PW_APPLE_BOB,
     fx.PW_AMEX,
 )
 
@@ -1066,8 +1066,8 @@ def test_backup_is_never_left_half_written(make_rig: Callable[..., Rig]) -> None
     rig.attach_service()
     for _ in range(2):
         assert rig.fetch() == fx.PW_AMEX
-    assert rig.fetch("apple.com", match_username=fx.USERNAME_HENRY) == fx.PW_APPLE_HENRY
-    rig.adapter.rename_item(name="apple.com", new_name="apple.com (n3)", match_username=fx.USERNAME_N3, timeout_seconds=20.0)
+    assert rig.fetch("apple.com", match_username=fx.USERNAME_ALICE) == fx.PW_APPLE_ALICE
+    rig.adapter.rename_item(name="apple.com", new_name="apple.com (bob)", match_username=fx.USERNAME_BOB, timeout_seconds=20.0)
     rig.adapter.lock_on_shutdown()
 
     assert sorted(p.name for p in rig.profile_dir.iterdir()) == [PROFILE_FILE_NAME, LKG_FILE_NAME]
@@ -1457,7 +1457,7 @@ def test_profile_events_and_audit_never_carry_profile_or_vault_contents(make_rig
     rig.set_flag("blank")
     assert rig.fetch() == fx.PW_AMEX
     rig.write_profile(rig.blank_profile())
-    assert rig.fetch("apple.com", match_username=fx.USERNAME_HENRY) == fx.PW_APPLE_HENRY
+    assert rig.fetch("apple.com", match_username=fx.USERNAME_ALICE) == fx.PW_APPLE_ALICE
     rig.set_free(0)
     rig.clock.advance(120.0)
     service.handle_fetch(

@@ -22,30 +22,30 @@ def _setup(harness: TestHarness) -> dict[str, str]:
 
 def test_match_username_selects_one_of_two_duplicates_case_insensitively(harness: TestHarness):
     keys = _setup(harness)
-    for supplied in (fx.USERNAME_N3, fx.USERNAME_N3.upper(), f"  {fx.USERNAME_N3}  "):
+    for supplied in (fx.USERNAME_BOB, fx.USERNAME_BOB.upper(), f"  {fx.USERNAME_BOB}  "):
         status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "match_username": supplied}, keys["star"])
         assert status == 200
-        assert body == {"value": fx.PW_APPLE_N3, "request_id": body["request_id"]}
+        assert body == {"value": fx.PW_APPLE_BOB, "request_id": body["request_id"]}
     status, _, body = fx.post(
         harness,
         FETCH,
-        {"name": "apple.com", "match_username": fx.USERNAME_HENRY, "selector": {"kind": "username"}},
+        {"name": "apple.com", "match_username": fx.USERNAME_ALICE, "selector": {"kind": "username"}},
         keys["narrow_ro"],
     )
-    assert status == 200 and body["value"] == fx.USERNAME_HENRY
+    assert status == 200 and body["value"] == fx.USERNAME_ALICE
     status, _, body = fx.post(
-        harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_HENRY, "check": True}, keys["narrow_ro"]
+        harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_ALICE, "check": True}, keys["narrow_ro"]
     )
     assert status == 200 and body["ok"] is True and "value" not in body
 
 
 def test_item_id_selects_item_but_requires_matching_name(harness: TestHarness):
     keys = _setup(harness)
-    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "item_id": fx.ID_APPLE_N3}, keys["star"])
-    assert status == 200 and body["value"] == fx.PW_APPLE_N3
+    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "item_id": fx.ID_APPLE_BOB}, keys["star"])
+    assert status == 200 and body["value"] == fx.PW_APPLE_BOB
     # Uppercase UUID is accepted and normalised.
-    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "item_id": fx.ID_APPLE_HENRY.upper()}, keys["star"])
-    assert status == 200 and body["value"] == fx.PW_APPLE_HENRY
+    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "item_id": fx.ID_APPLE_ALICE.upper()}, keys["star"])
+    assert status == 200 and body["value"] == fx.PW_APPLE_ALICE
     # An item id whose item carries a different name is indistinguishable from absent.
     status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "item_id": fx.ID_AMEX}, keys["star"])
     assert status == 404 and body["error"] == {"code": "not_found"}
@@ -57,7 +57,7 @@ def test_item_id_selects_item_but_requires_matching_name(harness: TestHarness):
 
 def test_zero_matches_and_username_not_found_are_plain_404s(harness: TestHarness):
     keys = _setup(harness)
-    status, _, body = fx.post(harness, FETCH, {"name": "nope.example", "match_username": fx.USERNAME_N3}, keys["star"])
+    status, _, body = fx.post(harness, FETCH, {"name": "nope.example", "match_username": fx.USERNAME_BOB}, keys["star"])
     assert status == 404 and body["error"] == {"code": "not_found"}
     status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "match_username": "nobody@example.invalid"}, keys["star"])
     assert status == 404 and body["error"] == {"code": "not_found"}
@@ -72,16 +72,16 @@ def test_non_login_items_are_ignored_by_match_username(harness: TestHarness):
     # A secure note sharing the name does not make a unique login ambiguous...
     harness.vault.add_secure_note("note-apple", "apple.com", "NOTE-VALUE-NOT-A-CANDIDATE")
     status, _, body = fx.post(
-        harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_N3}, keys["star"]
+        harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_BOB}, keys["star"]
     )
-    assert status == 200 and body["value"] == fx.PW_APPLE_N3
+    assert status == 200 and body["value"] == fx.PW_APPLE_BOB
     # ...and a note alone can never satisfy a username selector.
     harness.vault.set_items(
         [{"id": "note-only", "type": 2, "name": "apple.com", "notes": "x"}]
     )
     harness.clock.advance(1.0)
     status, _, body = fx.post(
-        harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_N3}, keys["star"]
+        harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_BOB}, keys["star"]
     )
     assert status == 404 and body["error"] == {"code": "not_found"}
 
@@ -99,8 +99,8 @@ def test_plain_name_ambiguity_returns_structured_409_with_value_free_candidates(
     assert body["request_id"].startswith("req_")
     assert isinstance(body["message"], str) and "match_username" in body["message"]
     assert body["candidates"] == [
-        {"item_id": fx.ID_APPLE_HENRY, "username": fx.USERNAME_HENRY, "item_type": "login"},
-        {"item_id": fx.ID_APPLE_N3, "username": fx.USERNAME_N3, "item_type": "login"},
+        {"item_id": fx.ID_APPLE_ALICE, "username": fx.USERNAME_ALICE, "item_type": "login"},
+        {"item_id": fx.ID_APPLE_BOB, "username": fx.USERNAME_BOB, "item_type": "login"},
         {"item_id": "note-apple", "username": None, "item_type": "secure_note"},
         {"item_id": "card-apple", "username": None, "item_type": "card"},
     ]
@@ -121,14 +121,14 @@ def test_plain_name_ambiguity_returns_structured_409_with_value_free_candidates(
 def test_same_name_and_username_twice_is_ambiguous_under_match_username(harness: TestHarness):
     keys = _setup(harness)
     harness.vault.add_login_item("dup-username", "apple.com", "fixture-pw-dup-5f7")
-    harness.vault._upstream_items[-1]["login"]["username"] = fx.USERNAME_N3.upper()
+    harness.vault._upstream_items[-1]["login"]["username"] = fx.USERNAME_BOB.upper()
     harness.clock.advance(1.0)
-    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_N3}, keys["star"])
+    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_BOB}, keys["star"])
     assert status == 409 and body["error"] == "ambiguous_item"
-    assert [c["item_id"] for c in body["candidates"]] == [fx.ID_APPLE_N3, "dup-username"]
-    assert all(c["username"] == fx.USERNAME_N3.upper() or c["item_id"] == fx.ID_APPLE_N3 for c in body["candidates"])
-    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_HENRY}, keys["star"])
-    assert status == 200 and body["value"] == fx.PW_APPLE_HENRY
+    assert [c["item_id"] for c in body["candidates"]] == [fx.ID_APPLE_BOB, "dup-username"]
+    assert all(c["username"] == fx.USERNAME_BOB.upper() or c["item_id"] == fx.ID_APPLE_BOB for c in body["candidates"])
+    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_ALICE}, keys["star"])
+    assert status == 200 and body["value"] == fx.PW_APPLE_ALICE
 
 
 def test_candidate_list_is_capped_at_25(harness: TestHarness):
@@ -156,26 +156,26 @@ def test_scope_check_runs_before_any_lookup_for_qualified_fetch(harness: TestHar
 
     monkeypatch.setattr(harness.vault, "fetch_field", spy)
     # Out-of-scope name, even with a real in-scope item id -> 404 scope_denied, no lookup.
-    status, _, body = fx.post(harness, FETCH, {"name": "env note", "item_id": fx.ID_APPLE_N3}, keys["one_apple"])
+    status, _, body = fx.post(harness, FETCH, {"name": "env note", "item_id": fx.ID_APPLE_BOB}, keys["one_apple"])
     assert status == 404 and body["error"] == {"code": "not_found"}
-    status, _, body = fx.post(harness, FETCH, {"name": "env note", "match_username": fx.USERNAME_N3}, keys["one_apple"])
+    status, _, body = fx.post(harness, FETCH, {"name": "env note", "match_username": fx.USERNAME_BOB}, keys["one_apple"])
     assert status == 404
-    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_N3}, keys["empty"])
+    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_BOB}, keys["empty"])
     assert status == 404
     assert calls == []
     records = [r for r in harness.read_all_audit_records() if r["operation"] == "fetch" and r["http_status"] == 404]
     assert [r["reason"] for r in records] == ["scope_denied"] * 3
     assert all(r["item_name"] is None for r in records)
     # In scope: the lookup runs with the selector.
-    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "item_id": fx.ID_APPLE_N3}, keys["one_apple"])
+    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "item_id": fx.ID_APPLE_BOB}, keys["one_apple"])
     assert status == 200
-    assert calls == [("apple.com", None, fx.ID_APPLE_N3)]
+    assert calls == [("apple.com", None, fx.ID_APPLE_BOB)]
 
 
 def test_fetch_body_validation_for_selectors(harness: TestHarness):
     keys = _setup(harness)
     bad_bodies = [
-        {"name": "apple.com", "match_username": fx.USERNAME_N3, "item_id": fx.ID_APPLE_N3},  # both
+        {"name": "apple.com", "match_username": fx.USERNAME_BOB, "item_id": fx.ID_APPLE_BOB},  # both
         {"name": "apple.com", "match_username": 5},
         {"name": "apple.com", "match_username": ""},
         {"name": "apple.com", "match_username": "   "},
@@ -223,14 +223,14 @@ def test_parse_fetch_request_contract():
 
 def test_qualified_fetch_success_audit_and_alerts(harness: TestHarness):
     keys = _setup(harness)
-    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_N3}, keys["narrow_ro"])
+    status, _, body = fx.post(harness, FETCH, {"name": "apple.com", "match_username": fx.USERNAME_BOB}, keys["narrow_ro"])
     assert status == 200
     ok = [r for r in harness.read_all_audit_records() if r["operation"] == "fetch" and r["result"] == "ok"]
     assert ok[-1]["request_id"] == body["request_id"]
     assert ok[-1]["item_name"] == "apple.com"
     assert "match_username" not in json.dumps(ok)
     fx.assert_no_secrets(json.dumps(harness.read_all_audit_records()), "audit")
-    assert fx.USERNAME_N3 not in json.dumps(harness.read_all_audit_records())
+    assert fx.USERNAME_BOB not in json.dumps(harness.read_all_audit_records())
 
 
 def test_qualified_fetch_never_leaks_values_in_error_surfaces(harness: TestHarness):
@@ -240,7 +240,7 @@ def test_qualified_fetch_never_leaks_values_in_error_surfaces(harness: TestHarne
     for body in (
         {"name": "apple.com"},
         {"name": "apple.com", "match_username": "nobody"},
-        {"name": "env note", "item_id": fx.ID_APPLE_HENRY},
+        {"name": "env note", "item_id": fx.ID_APPLE_ALICE},
         {"name": "hidden only", "match_username": "x"},
     ):
         status, _, resp = fx.post(harness, FETCH, body, keys["star"])

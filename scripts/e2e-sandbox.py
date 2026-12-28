@@ -45,12 +45,12 @@ from tests.bw_state_fixtures import BW_BLANK_DEFAULT_JSON, BW_STATE_VERSION  # n
 
 UUID_PREFIX = "11111111-1111-4111-8111-"
 PASSWORDS = {
-    "apple-henry": "SANDBOX-PW-apple-henry-9a1",
-    "apple-n3": "SANDBOX-PW-apple-n3-9a2",
+    "apple-alice": "SANDBOX-PW-apple-alice-9a1",
+    "apple-bob": "SANDBOX-PW-apple-bob-9a2",
     "amex": "SANDBOX-PW-amex-9a3",
     "env": "SANDBOX-ENV-VALUE-9a4",
 }
-USERNAMES = {"henry": "henryimascot@gmail.com", "n3": "henrino3@gmail.com", "amex": "amex.user@example.invalid"}
+USERNAMES = {"alice": "alice.user@example.invalid", "bob": "bob.user@example.invalid", "amex": "amex.user@example.invalid"}
 ENV_KEY = "SANDBOX_API_KEY"
 # The synthetic profile's credentials and account: never a real one, and never
 # allowed to reach an audit row, alert, log, or client output.
@@ -218,9 +218,9 @@ def main() -> int:
     state_path = vault_dir / "state.json"
     items = [
         {"id": UUID_PREFIX + f"{1:012d}", "type": 1, "name": "apple.com",
-         "login": {"username": USERNAMES["henry"], "password": PASSWORDS["apple-henry"]}, "folderId": "folder-personal"},
+         "login": {"username": USERNAMES["alice"], "password": PASSWORDS["apple-alice"]}, "folderId": "folder-personal"},
         {"id": UUID_PREFIX + f"{2:012d}", "type": 1, "name": "apple.com",
-         "login": {"username": USERNAMES["n3"], "password": PASSWORDS["apple-n3"]}, "folderId": "folder-personal"},
+         "login": {"username": USERNAMES["bob"], "password": PASSWORDS["apple-bob"]}, "folderId": "folder-personal"},
         {"id": UUID_PREFIX + f"{3:012d}", "type": 1, "name": "Amex UK",
          "login": {"username": USERNAMES["amex"], "password": PASSWORDS["amex"]}, "collectionIds": ["coll-work"]},
         {"id": UUID_PREFIX + f"{4:012d}", "type": 2, "name": "env note",
@@ -387,20 +387,20 @@ def main() -> int:
         # --- Capability 1: username-filtered fetch -------------------------------------
         code, out, err = cli("get", "apple.com", token=ro_t)
         checks.check("get duplicate name -> exit 4 (ambiguous)", code == 4 and out == "", err.splitlines()[0] if err else "no stderr")
-        checks.check("409 candidates printed to stderr", "candidate 1:" in err and "candidate 2:" in err and USERNAMES["n3"] in err)
-        code, out, err = cli("get", "apple.com", "--match-username", "HENRINO3@GMAIL.com", token=ro_t)
-        checks.check("get --match-username resolves the duplicate (case-insensitive)", code == 0 and out == PASSWORDS["apple-n3"])
-        code, out, err = cli("get", "apple.com", "--username", "--match-username", USERNAMES["henry"], token=ro_t)
-        checks.check("get --username --match-username returns the username", code == 0 and out == USERNAMES["henry"])
+        checks.check("409 candidates printed to stderr", "candidate 1:" in err and "candidate 2:" in err and USERNAMES["bob"] in err)
+        code, out, err = cli("get", "apple.com", "--match-username", "BOB.USER@EXAMPLE.INVALID", token=ro_t)
+        checks.check("get --match-username resolves the duplicate (case-insensitive)", code == 0 and out == PASSWORDS["apple-bob"])
+        code, out, err = cli("get", "apple.com", "--username", "--match-username", USERNAMES["alice"], token=ro_t)
+        checks.check("get --username --match-username returns the username", code == 0 and out == USERNAMES["alice"])
         code, out, err = cli("get", "apple.com", "--item-id", UUID_PREFIX + f"{1:012d}", token=ro_t)
-        checks.check("get --item-id resolves the duplicate", code == 0 and out == PASSWORDS["apple-henry"])
+        checks.check("get --item-id resolves the duplicate", code == 0 and out == PASSWORDS["apple-alice"])
         code, out, err = cli("get", "apple.com", "--match-username", "nobody@example.invalid", token=ro_t)
         checks.check("get name exists, username absent -> exit 4 not_found", code == 4 and err.startswith("not_found request_id="))
         code, out, err = cli("get", "env note", "--item-id", UUID_PREFIX + f"{2:012d}", token=ro_t)
         checks.check("get item_id pointing at an in-scope item with another name -> 404", code == 4 and err.startswith("not_found"))
         code, out, err = cli("get", "empty card", "--item-id", UUID_PREFIX + f"{5:012d}", token=ro_t)
         checks.check("get out-of-scope name with a real item_id -> 404 (scope before lookup)", code == 4 and err.startswith("not_found"))
-        code, out, err = cli("get", "apple.com", "--match-username", USERNAMES["n3"], "--check", token=ro_t)
+        code, out, err = cli("get", "apple.com", "--match-username", USERNAMES["bob"], "--check", token=ro_t)
         checks.check("get --match-username --check prints ok", code == 0 and out == "ok\n")
         code, out, err = cli("get", "apple.com", "--match-username", "a", "--item-id", UUID_PREFIX + f"{1:012d}", token=ro_t)
         checks.check("get with both selectors is a usage error", code == 2)
@@ -414,36 +414,36 @@ def main() -> int:
         checks.check("HTTP 409 ambiguous_item structured body", st == 409 and shape, json.dumps(body409)[:160])
 
         # --- Capability 2: rename --------------------------------------------------------
-        code, out, err = cli("rename", "apple.com", "apple.com (n3)", "--match-username", USERNAMES["n3"], token=ro_t)
+        code, out, err = cli("rename", "apple.com", "apple.com (bob)", "--match-username", USERNAMES["bob"], token=ro_t)
         checks.check("rename with read-only key -> exit 3 role_denied", code == 3 and err.startswith("role_denied request_id="))
         code, out, err = cli("rename", "Amex UK", "Amex UK (old)", token=rw_t)
         checks.check("rename out-of-scope old name -> exit 3 scope_denied", code == 3 and err.startswith("scope_denied request_id="))
-        code, out, err = cli("rename", "apple.com", "Amex UK", "--match-username", USERNAMES["n3"], token=star_t)
+        code, out, err = cli("rename", "apple.com", "Amex UK", "--match-username", USERNAMES["bob"], token=star_t)
         checks.check("rename to an existing name -> exit 4 target_name_exists", code == 4 and err.startswith("target_name_exists request_id="))
-        code, out, err = cli("rename", "apple.com", "apple.com (n3)", token=star_t)
+        code, out, err = cli("rename", "apple.com", "apple.com (bob)", token=star_t)
         checks.check("rename ambiguous source -> exit 4 with candidates", code == 4 and "ambiguous_item request_id=" in err and "candidate 1:" in err)
         code, out, err = cli("rename", "missing.example", "x", token=star_t)
         checks.check("rename missing source -> exit 4 not_found", code == 4 and err.startswith("not_found request_id="))
-        code, out, err = cli("rename", "apple.com", "apple.com (n3)", "--match-username", USERNAMES["n3"], token=star_t)
+        code, out, err = cli("rename", "apple.com", "apple.com (bob)", "--match-username", USERNAMES["bob"], token=star_t)
         checks.check("rename by --match-username with read-write key succeeds", code == 0 and out.startswith("renamed item_id=" + UUID_PREFIX + f"{2:012d}"), out.strip())
-        code, out, err = cli("get", "apple.com (n3)", token=star_t)
-        checks.check("post-rename fetch by the new unique name", code == 0 and out == PASSWORDS["apple-n3"])
-        code, out, err = cli("get", "apple.com (n3)", token=ro_t)
+        code, out, err = cli("get", "apple.com (bob)", token=star_t)
+        checks.check("post-rename fetch by the new unique name", code == 0 and out == PASSWORDS["apple-bob"])
+        code, out, err = cli("get", "apple.com (bob)", token=ro_t)
         checks.check("renamed name is out of the narrow key's scope -> 404", code == 4 and err.startswith("not_found"))
         code, out, err = cli("get", "apple.com", token=ro_t)
-        checks.check("post-rename the old name is now unique", code == 0 and out == PASSWORDS["apple-henry"])
+        checks.check("post-rename the old name is now unique", code == 0 and out == PASSWORDS["apple-alice"])
         st, body = http_post("/v1/secrets/rename", {"name": "Amex UK", "new_name": "Amex UK (renamed)", "match_username": None, "item_id": None}, star_t)
         checks.check("HTTP rename 200 body shape", st == 200 and set(body) == {"item_id", "old_name", "new_name", "request_id"}, json.dumps(body))
-        st, body = http_post("/v1/secrets/rename", {"name": "apple.com (n3)", "new_name": "apple.com (n3)", "match_username": None, "item_id": None}, ro_t)
+        st, body = http_post("/v1/secrets/rename", {"name": "apple.com (bob)", "new_name": "apple.com (bob)", "match_username": None, "item_id": None}, ro_t)
         checks.check("HTTP rename read-only -> 403 role_denied envelope", st == 403 and body == {"error": {"code": "role_denied"}, "request_id": body.get("request_id")})
-        st, body = http_post("/v1/secrets/rename", {"name": "apple.com (n3)", "new_name": "else", "match_username": None, "item_id": None}, rw_t)
+        st, body = http_post("/v1/secrets/rename", {"name": "apple.com (bob)", "new_name": "else", "match_username": None, "item_id": None}, rw_t)
         checks.check("HTTP rename out-of-scope new name -> 403 scope_denied", st == 403 and body["error"]["code"] == "scope_denied")
 
         # --- Capability 4: search ---------------------------------------------------------
         code, out, err = cli("search", "--query", "APPLE", "--json", token=star_t)
         parsed = json.loads(out) if code == 0 else {}
         checks.check("search --query is a case-insensitive substring", code == 0 and parsed.get("total_matched") == 2
-                     and [m["name"] for m in parsed.get("matches", [])] == ["apple.com", "apple.com (n3)"])
+                     and [m["name"] for m in parsed.get("matches", [])] == ["apple.com", "apple.com (bob)"])
         code, out, err = cli("search", "--tag", "PERSONAL", token=star_t)
         checks.check("search --tag matches folder name", code == 0 and out.count("apple.com") == 2 and "Amex" not in out)
         code, out, err = cli("search", "--tag", "work", token=star_t)
@@ -465,7 +465,7 @@ def main() -> int:
         summary = parsed.get("summary", {})
         checks.check("list --json summary for a * key", code == 0 and summary.get("visible_total") == 5 and summary.get("vault_total") == 5
                      and summary.get("readable_by_garak") == 4 and summary.get("login_with_username") == 3, json.dumps(summary))
-        checks.check("list items sorted by (name.casefold(), item_id)", [i["name"] for i in parsed.get("items", [])] == ["Amex UK (renamed)", "apple.com", "apple.com (n3)", "empty card", "env note"])
+        checks.check("list items sorted by (name.casefold(), item_id)", [i["name"] for i in parsed.get("items", [])] == ["Amex UK (renamed)", "apple.com", "apple.com (bob)", "empty card", "env note"])
         code, out, err = cli("list", "--json", token=ro_t)
         parsed = json.loads(out) if code == 0 else {}
         checks.check("list for a narrow key hides vault_total and out-of-scope items", code == 0 and parsed.get("summary", {}).get("vault_total") is None
@@ -535,8 +535,8 @@ def main() -> int:
         restores_before = audit_count("bw_profile", "lkg_restored")
 
         (vault_dir / "simulate-enospc").write_text("1")
-        code, out, err = cli("get", "apple.com", "--match-username", USERNAMES["henry"], token=ro_t)
-        checks.check("fetch survives a sync that ran out of disk space", code == 0 and out == PASSWORDS["apple-henry"], (err.splitlines() or [""])[-1] if code else "")
+        code, out, err = cli("get", "apple.com", "--match-username", USERNAMES["alice"], token=ro_t)
+        checks.check("fetch survives a sync that ran out of disk space", code == 0 and out == PASSWORDS["apple-alice"], (err.splitlines() or [""])[-1] if code else "")
         checks.check("data.json is valid again and identical to its backup after the ENOSPC sync",
                      authenticated(data_json) and data_json.read_bytes() == lkg_json.read_bytes())
         tail = profile_calls()[len(seen):]
@@ -548,7 +548,7 @@ def main() -> int:
         data_json.write_bytes(data_json.read_bytes()[:20])  # truncated while the daemon was idle
         os.chmod(data_json, 0o600)
         code, out, err = cli("get", "apple.com", token=ro_t)
-        checks.check("a profile truncated while idle is restored on the next fetch", code == 0 and out == PASSWORDS["apple-henry"] and authenticated(data_json),
+        checks.check("a profile truncated while idle is restored on the next fetch", code == 0 and out == PASSWORDS["apple-alice"] and authenticated(data_json),
                      (err.splitlines() or [""])[-1] if code else "")
         checks.check("audit records one bw_profile/lkg_restored row per repair", audit_count("bw_profile", "lkg_restored") - restores_before == 2)
 
@@ -559,7 +559,7 @@ def main() -> int:
                      metrics.get("min_free_disk_bytes") == 10737418240 and metrics.get("profile_restores") == 2
                      and metrics.get("profile_backup_age_seconds") is not None, json.dumps({k: metrics.get(k) for k in ("min_free_disk_bytes", "profile_restores", "profile_backup_age_seconds")}))
 
-        # --- v1.2.3 (Round 3): an unsafe data.json is refused before bw runs ----------
+        # --- v1.2.3 (review pass 3): an unsafe data.json is refused before bw runs ----------
         # The blocker of the third review: the guard never wrote over such a file, but bw was
         # still started against it, and the CLI's `status` would have created the symlink's target.
         seen = profile_calls()
@@ -590,7 +590,7 @@ def main() -> int:
         data_json.write_bytes(good_profile)
         os.chmod(data_json, 0o600)
         code, out, err = cli("get", "apple.com", token=ro_t)
-        checks.check("once the file is put back the next fetch succeeds", code == 0 and out == PASSWORDS["apple-henry"], (err.splitlines() or [""])[-1] if code else "")
+        checks.check("once the file is put back the next fetch succeeds", code == 0 and out == PASSWORDS["apple-alice"], (err.splitlines() or [""])[-1] if code else "")
         code, body = health()
         checks.check("and /health is 200 ready again", code == 200 and body.get("state") == "ready", json.dumps(body))
 
@@ -656,7 +656,7 @@ def main() -> int:
         checks.check("ambiguous rename audit rows carry candidate_count only", cands and all(r["candidate_count"] == 2 for r in cands))
         state_now = json.loads(state_path.read_text())["items"]
         renamed = next(i for i in state_now if i["id"] == UUID_PREFIX + f"{2:012d}")
-        checks.check("vault state: only the name changed on the renamed item", renamed["name"] == "apple.com (n3)" and renamed["login"] == {"username": USERNAMES["n3"], "password": PASSWORDS["apple-n3"]})
+        checks.check("vault state: only the name changed on the renamed item", renamed["name"] == "apple.com (bob)" and renamed["login"] == {"username": USERNAMES["bob"], "password": PASSWORDS["apple-bob"]})
         calls = [json.loads(l) for l in Path(str(state_path) + ".calls").read_text().splitlines() if l.strip()]
         checks.check("bw edit was issued exactly twice and only after a sync", sum(c[:2] == ["edit", "item"] for c in calls) == 2 and not any("SANDBOX-PW" in " ".join(c) for c in calls))
     finally:
